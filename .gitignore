@@ -1,0 +1,31 @@
+# Personal accounts, credentials, mail and runtime state
+/secrets/
+/state/
+/state-*/
+/backups/
+/.env
+/.env.*
+/config*.toml
+!/config.example.toml
+!/config.imap.example.toml
+client_secret*.json
+google-client.json
+gmail-oauth*.json
+gmail-app-password
+naver-password
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.eml
+!/tests/fixtures/korean-multipart.eml
+
+# Local builds and raw verification records can contain host and mailbox metadata.
+/target/
+/.build-cache/
+/evidence/
+__pycache__/
+*.pyc
+.DS_Store

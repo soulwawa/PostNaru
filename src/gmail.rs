@@ -1,0 +1,618 @@
+use crate::{
+    config::{Config, GmailTransport, secret},
+    error::{Error, Result},
+    hash, now,
+    state::Job,
+};
+use base64::{
+    Engine,
+    engine::general_purpose::{URL_SAFE, URL_SAFE_NO_PAD},
+};
+use reqwest::{Client, Method};
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::time::Duration;
+
+pub const SCOPES: [&str; 3] = [
+    "https://www.googleapis.com/auth/gmail.insert",
+    "https://www.googleapis.com/auth/gmail.readonly",
+    "https://www.googleapis.com/auth/gmail.labels",
+];
+
+#[derive(Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Credentials {
+    pub client_id: String,
+    pub client_secret: String,
+    pub refresh_token: String,
+    pub scopes: Vec<String>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Message {
+    pub id: String,
+    pub seen: bool,
+    pub trash: bool,
+    pub raw: Option<Vec<u8>>,
+}
+
+pub trait Destination {
+    async fn identity(&mut self) -> Result<String>;
+    async fn label(&mut self, name: &str) -> Result<String>;
+    async fn insert(&mut self, raw: &[u8], seen: bool, label: &str) -> Result<String>;
+    async fn get(&mut self, id: &str, raw: bool) -> Result<Option<Message>>;
+    async fn reconcile(&mut self, job: &Job) -> Result<Vec<Message>>;
+}
+
+pub enum Backend {
+    Api(Gmail),
+    Imap(crate::gmail_imap::GmailImap),
+}
+
+impl Backend {
+    pub fn new(config: &Config) -> Result<Self> {
+        match config.gmail_transport {
+            GmailTransport::Api => Ok(Self::Api(Gmail::new(config)?)),
+            GmailTransport::Imap => Ok(Self::Imap(crate::gmail_imap::GmailImap::new(config)?)),
+        }
+    }
+}
+
+impl Destination for Backend {
+    async fn identity(&mut self) -> Result<String> {
+        match self {
+            Self::Api(g) => g.identity().await,
+            Self::Imap(g) => g.identity().await,
+        }
+    }
+    async fn label(&mut self, name: &str) -> Result<String> {
+        match self {
+            Self::Api(g) => g.label(name).await,
+            Self::Imap(g) => g.label(name).await,
+        }
+    }
+    async fn insert(&mut self, raw: &[u8], seen: bool, label: &str) -> Result<String> {
+        match self {
+            Self::Api(g) => g.insert(raw, seen, label).await,
+            Self::Imap(g) => g.insert(raw, seen, label).await,
+        }
+    }
+    async fn get(&mut self, id: &str, raw: bool) -> Result<Option<Message>> {
+        match self {
+            Self::Api(g) => g.get(id, raw).await,
+            Self::Imap(g) => g.get(id, raw).await,
+        }
+    }
+    async fn reconcile(&mut self, job: &Job) -> Result<Vec<Message>> {
+        match self {
+            Self::Api(g) => g.reconcile(job).await,
+            Self::Imap(g) => g.reconcile(job).await,
+        }
+    }
+}
+
+pub fn marked(raw: &[u8], operation: &str) -> Result<Vec<u8>> {
+    let end = raw
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .ok_or(Error("non-crlf-mime"))?;
+    if raw[..end].split(|b| *b == b'\n').any(|line| {
+        line.get(..21)
+            .is_some_and(|p| p.eq_ignore_ascii_case(b"X-PostNaru-Operation:"))
+    }) {
+        return Err(Error("reserved-header-present"));
+    }
+    let mut result = format!("X-PostNaru-Operation: {operation}\r\n").into_bytes();
+    result.extend_from_slice(raw);
+    Ok(result)
+}
+
+pub fn owned(raw: &[u8], operation: &str, digest: &str) -> bool {
+    let marker = format!("X-PostNaru-Operation: {operation}\r\n");
+    let Some(headers_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let positions: Vec<_> = raw
+        .windows(marker.len())
+        .enumerate()
+        .filter_map(|(i, w)| {
+            (w == marker.as_bytes()
+                && i <= headers_end
+                && (i == 0 || (i >= 2 && &raw[i - 2..i] == b"\r\n")))
+                .then_some(i)
+        })
+        .collect();
+    positions.len() == 1 && hash(&raw[positions[0] + marker.len()..]) == digest
+}
+
+pub struct Gmail {
+    client: Client,
+    credentials: Credentials,
+    token: String,
+    expires: i64,
+    base: String,
+    token_url: String,
+}
+
+pub fn http_client() -> Result<Client> {
+    Client::builder()
+        .timeout(Duration::from_secs(60))
+        .connect_timeout(Duration::from_secs(15))
+        .redirect(reqwest::redirect::Policy::none())
+        .retry(reqwest::retry::never())
+        .user_agent("PostNaru/0.1")
+        .build()
+        .map_err(|_| Error("http-client"))
+}
+
+pub async fn response(mut r: reqwest::Response) -> Result<Value> {
+    let status = r.status().as_u16();
+    let mut bytes = Vec::new();
+    while let Some(part) = r.chunk().await.map_err(|_| Error("network"))? {
+        if bytes.len() + part.len() > 40_000_000 {
+            return Err(Error("response-too-large"));
+        }
+        bytes.extend_from_slice(&part);
+    }
+    let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
+    if !(200..300).contains(&status) {
+        return Err(classify(status, &value));
+    }
+    if value.is_null() {
+        return Err(Error("invalid-api-response"));
+    }
+    Ok(value)
+}
+
+pub fn classify(status: u16, value: &Value) -> Error {
+    let reason = value
+        .pointer("/error/errors/0/reason")
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    match (status, reason) {
+        (401, _) => Error("authentication"),
+        (_, "storageQuotaExceeded") | (507, _) => Error("capacity"),
+        (429, _)
+        | (
+            _,
+            "rateLimitExceeded" | "userRateLimitExceeded" | "quotaExceeded" | "dailyLimitExceeded",
+        ) => Error("rate-limit"),
+        (403, _) => Error("permission"),
+        (404, _) => Error("not-found"),
+        (500..=599, _) => Error("provider-transient"),
+        _ => Error("gmail-rejected"),
+    }
+}
+
+impl Gmail {
+    pub fn new(config: &Config) -> Result<Self> {
+        let credentials: Credentials = serde_json::from_str(&secret(&config.gmail_oauth_file)?)
+            .map_err(|_| Error("oauth-file-invalid"))?;
+        if credentials.refresh_token.is_empty()
+            || credentials.client_id.is_empty()
+            || !SCOPES
+                .iter()
+                .all(|s| credentials.scopes.iter().any(|v| v == s))
+        {
+            return Err(Error("oauth-scopes-or-token-missing"));
+        }
+        Ok(Self {
+            client: http_client()?,
+            credentials,
+            token: String::new(),
+            expires: 0,
+            base: "https://gmail.googleapis.com/gmail/v1/users/me".into(),
+            token_url: "https://oauth2.googleapis.com/token".into(),
+        })
+    }
+    async fn access_token(&mut self) -> Result<()> {
+        if now() + 60 < self.expires {
+            return Ok(());
+        }
+        let res = self
+            .client
+            .post(&self.token_url)
+            .form(&[
+                ("client_id", self.credentials.client_id.as_str()),
+                ("client_secret", self.credentials.client_secret.as_str()),
+                ("refresh_token", self.credentials.refresh_token.as_str()),
+                ("grant_type", "refresh_token"),
+            ])
+            .send()
+            .await
+            .map_err(|_| Error("network"))?;
+        if matches!(res.status().as_u16(), 400 | 401) {
+            return Err(Error("authentication"));
+        }
+        let body = response(res).await?;
+        self.token = body["access_token"]
+            .as_str()
+            .ok_or(Error("invalid-token-response"))?
+            .into();
+        self.expires = now() + body["expires_in"].as_i64().unwrap_or(300).clamp(1, 3600);
+        Ok(())
+    }
+    async fn request(
+        &mut self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<Value>,
+    ) -> Result<Value> {
+        self.access_token().await?;
+        let mut request = self
+            .client
+            .request(method, format!("{}{path}", self.base))
+            .bearer_auth(&self.token)
+            .query(query);
+        if let Some(body) = body {
+            request = request.json(&body);
+        }
+        let res = request.send().await.map_err(|_| Error("network"))?;
+        if res.status().as_u16() == 401 {
+            self.expires = 0;
+        }
+        response(res).await
+    }
+    fn message(value: Value) -> Result<Message> {
+        let empty = Vec::new();
+        let labels = match value.get("labelIds") {
+            Some(v) => v.as_array().ok_or(Error("invalid-api-response"))?,
+            None => &empty,
+        };
+        Ok(Message {
+            id: value["id"]
+                .as_str()
+                .ok_or(Error("invalid-api-response"))?
+                .into(),
+            seen: !labels.iter().any(|x| x == "UNREAD"),
+            trash: labels.iter().any(|x| x == "TRASH"),
+            raw: value["raw"]
+                .as_str()
+                .map(|s| {
+                    URL_SAFE_NO_PAD
+                        .decode(s)
+                        .or_else(|_| URL_SAFE.decode(s))
+                        .map_err(|_| Error("invalid-api-response"))
+                })
+                .transpose()?,
+        })
+    }
+}
+
+impl Destination for Gmail {
+    async fn identity(&mut self) -> Result<String> {
+        self.request(Method::GET, "/profile", &[], None).await?["emailAddress"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(Error("invalid-api-response"))
+    }
+    async fn label(&mut self, name: &str) -> Result<String> {
+        let list = self.request(Method::GET, "/labels", &[], None).await?;
+        let labels = list["labels"]
+            .as_array()
+            .ok_or(Error("invalid-api-response"))?;
+        if let Some(label) = labels.iter().find(|l| l["name"] == name) {
+            if label["type"] != "user" {
+                return Err(Error("label-not-user-label"));
+            }
+            return label["id"]
+                .as_str()
+                .map(str::to_owned)
+                .ok_or(Error("invalid-api-response"));
+        }
+        self.request(Method::POST,"/labels",&[],Some(json!({"name":name,"labelListVisibility":"labelShow","messageListVisibility":"show"}))).await?["id"]
+            .as_str().map(str::to_owned).ok_or(Error("invalid-api-response"))
+    }
+    async fn insert(&mut self, raw: &[u8], seen: bool, label: &str) -> Result<String> {
+        let mut labels = vec!["INBOX", label];
+        if !seen {
+            labels.push("UNREAD");
+        }
+        self.request(
+            Method::POST,
+            "/messages",
+            &[("internalDateSource", "receivedTime".into())],
+            Some(json!({"raw":URL_SAFE_NO_PAD.encode(raw),"labelIds":labels})),
+        )
+        .await?["id"]
+            .as_str()
+            .map(str::to_owned)
+            .ok_or(Error("invalid-api-response"))
+    }
+    async fn get(&mut self, id: &str, raw: bool) -> Result<Option<Message>> {
+        if id.is_empty()
+            || !id
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+        {
+            return Err(Error("invalid-message-id"));
+        }
+        match self
+            .request(
+                Method::GET,
+                &format!("/messages/{id}"),
+                &[("format", if raw { "raw" } else { "minimal" }.into())],
+                None,
+            )
+            .await
+        {
+            Ok(value) => Self::message(value).map(Some),
+            Err(Error("not-found")) => Ok(None),
+            Err(e) => Err(e),
+        }
+    }
+    async fn reconcile(&mut self, job: &Job) -> Result<Vec<Message>> {
+        let mut matches = Vec::new();
+        let mut page = String::new();
+        // receivedTime is set on insert; a generous overlap tolerates modest clock skew.
+        // shortcut: at most 10,000 recovery candidates, add history-based recovery if exceeded.
+        for _ in 0..20 {
+            let list = self
+                .request(
+                    Method::GET,
+                    "/messages",
+                    &[
+                        ("q", format!("after:{}", job.created.saturating_sub(86400))),
+                        ("includeSpamTrash", "true".into()),
+                        ("maxResults", "500".into()),
+                        ("pageToken", page.clone()),
+                    ],
+                    None,
+                )
+                .await?;
+            if let Some(messages) = list["messages"].as_array() {
+                for m in messages {
+                    let id = m["id"].as_str().ok_or(Error("invalid-api-response"))?;
+                    if let Some(message) = self.get(id, true).await?
+                        && message
+                            .raw
+                            .as_ref()
+                            .is_some_and(|raw| owned(raw, &job.operation, &job.digest))
+                    {
+                        matches.push(message);
+                        if matches.len() > 1 {
+                            return Ok(matches);
+                        }
+                    }
+                }
+            }
+            match list["nextPageToken"].as_str() {
+                Some(next) if next != page => page = next.into(),
+                Some(_) => return Err(Error("invalid-api-pagination")),
+                None => return Ok(matches),
+            }
+        }
+        Err(Error("reconciliation-too-large"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
+        net::TcpListener,
+    };
+
+    struct Request {
+        line: String,
+        body: Vec<u8>,
+        auth: bool,
+    }
+    async fn server(
+        replies: Vec<Option<(u16, Value)>>,
+    ) -> (Gmail, tokio::task::JoinHandle<Vec<Request>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let mut requests = Vec::new();
+            for reply in replies {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut line = String::new();
+                stream.read_line(&mut line).await.unwrap();
+                let mut size = 0;
+                let mut auth = false;
+                loop {
+                    let mut header = String::new();
+                    stream.read_line(&mut header).await.unwrap();
+                    if header == "\r\n" {
+                        break;
+                    }
+                    if let Some(value) = header.to_lowercase().strip_prefix("content-length:") {
+                        size = value.trim().parse().unwrap();
+                    }
+                    if header
+                        .to_lowercase()
+                        .starts_with("authorization: bearer synthetic-access")
+                    {
+                        auth = true;
+                    }
+                }
+                let mut body = vec![0; size];
+                stream.read_exact(&mut body).await.unwrap();
+                requests.push(Request { line, body, auth });
+                if let Some((status, body)) = reply {
+                    let body = serde_json::to_vec(&body).unwrap();
+                    stream.get_mut().write_all(format!("HTTP/1.1 {status} Test\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",body.len()).as_bytes()).await.unwrap();
+                    stream.get_mut().write_all(&body).await.unwrap();
+                }
+            }
+            requests
+        });
+        (
+            Gmail {
+                client: http_client().unwrap(),
+                credentials: Credentials {
+                    client_id: "synthetic-client".into(),
+                    client_secret: "synthetic-secret".into(),
+                    refresh_token: "synthetic-refresh".into(),
+                    scopes: SCOPES.iter().map(|s| s.to_string()).collect(),
+                },
+                token: String::new(),
+                expires: 0,
+                base: format!("http://{address}"),
+                token_url: format!("http://{address}/token"),
+            },
+            task,
+        )
+    }
+    fn ok(value: Value) -> Option<(u16, Value)> {
+        Some((200, value))
+    }
+    fn token() -> Option<(u16, Value)> {
+        ok(json!({"access_token":"synthetic-access","expires_in":3600}))
+    }
+
+    #[test]
+    fn raw_accepts_padded_and_unpadded_base64url_but_rejects_invalid_encoding() {
+        for raw in [b"a".as_slice(), b"ab", b"abc", b"\xfb\xff"] {
+            for encoded in [URL_SAFE.encode(raw), URL_SAFE_NO_PAD.encode(raw)] {
+                let message = Gmail::message(json!({"id":"synthetic","raw":encoded})).unwrap();
+                assert_eq!(message.raw.as_deref(), Some(raw));
+            }
+        }
+        for invalid in ["YQ===", "YQ=", "YR==", "Y!", "+/8="] {
+            assert_eq!(
+                Gmail::message(json!({"id":"synthetic","raw":invalid})).err(),
+                Some(Error("invalid-api-response"))
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn real_http_client_refreshes_inserts_and_uses_message_ids_only() {
+        let raw = marked(
+            include_bytes!("../tests/fixtures/korean-multipart.eml"),
+            "operation",
+        )
+        .unwrap();
+        let (mut gmail,task)=server(vec![token(),ok(json!({"emailAddress":"synthetic@gmail.com"})),
+            ok(json!({"labels":[]})),ok(json!({"id":"Label_1"})),ok(json!({"id":"abc"})),
+            ok(json!({"id":"abc","threadId":"same-thread","labelIds":["INBOX","UNREAD","Label_1"],"raw":URL_SAFE.encode(&raw)})),
+            ok(json!({"id":"abc","threadId":"same-thread"})),
+            ok(json!({"id":"def","threadId":"same-thread","labelIds":["UNREAD","STARRED"]}))]).await;
+        assert_eq!(gmail.identity().await.unwrap(), "synthetic@gmail.com");
+        let label = gmail.label("PostNaru").await.unwrap();
+        assert_eq!(gmail.insert(&raw, false, &label).await.unwrap(), "abc");
+        assert_eq!(
+            gmail.get("abc", true).await.unwrap().unwrap().raw,
+            Some(raw.clone())
+        );
+        assert!(gmail.get("abc", false).await.unwrap().unwrap().seen);
+        assert!(!gmail.get("def", false).await.unwrap().unwrap().seen);
+        let requests = task.await.unwrap();
+        assert!(requests[0].line.starts_with("POST /token "));
+        assert!(String::from_utf8_lossy(&requests[0].body).contains("grant_type=refresh_token"));
+        assert!(requests[1..].iter().all(|r| r.auth));
+        assert!(
+            requests[4]
+                .line
+                .starts_with("POST /messages?internalDateSource=receivedTime ")
+        );
+        let body: Value = serde_json::from_slice(&requests[4].body).unwrap();
+        assert_eq!(body["labelIds"], json!(["INBOX", "Label_1", "UNREAD"]));
+        assert!(body.get("threadId").is_none());
+        assert_eq!(
+            URL_SAFE_NO_PAD
+                .decode(body["raw"].as_str().unwrap())
+                .unwrap(),
+            raw
+        );
+        assert!(
+            requests[5]
+                .line
+                .starts_with("GET /messages/abc?format=raw ")
+        );
+        assert!(
+            requests[6]
+                .line
+                .starts_with("GET /messages/abc?format=minimal ")
+        );
+    }
+
+    #[tokio::test]
+    async fn recovery_pages_include_trash_and_require_owned_content() {
+        let source = include_bytes!("../tests/fixtures/korean-multipart.eml");
+        let raw = marked(source, "operation").unwrap();
+        let (mut gmail, task) = server(vec![
+            token(),
+            ok(json!({"messages":[{"id":"old"}],"nextPageToken":"page2"})),
+            ok(json!({"id":"old","labelIds":[],"raw":URL_SAFE_NO_PAD.encode(source)})),
+            ok(json!({"messages":[{"id":"ours"}]})),
+            ok(json!({"id":"ours","labelIds":["TRASH"],"raw":URL_SAFE.encode(raw)})),
+        ])
+        .await;
+        let job = Job {
+            id: 1,
+            folder: "INBOX".into(),
+            epoch: 1,
+            uid: 1,
+            operation: "operation".into(),
+            stage: "in_flight".into(),
+            digest: hash(source),
+            internal_date: Some(1_800_000_000),
+            initial_seen: false,
+            gmail_id: None,
+            last_seen: false,
+            created: 1_800_000_000,
+            attempts: 0,
+        };
+        let result = gmail.reconcile(&job).await.unwrap();
+        assert_eq!(result.len(), 1);
+        assert_eq!(result[0].id, "ours");
+        let requests = task.await.unwrap();
+        assert!(requests[1].line.contains("includeSpamTrash=true"));
+        assert!(requests[3].line.contains("pageToken=page2"));
+    }
+
+    #[tokio::test]
+    async fn missing_message_and_lost_post_response_are_not_retried() {
+        let (mut gmail, task) = server(vec![token(), Some((404, json!({"error":{}}))), None]).await;
+        assert!(gmail.get("abc", false).await.unwrap().is_none());
+        assert_eq!(
+            gmail.insert(b"synthetic", false, "label").await.err(),
+            Some(Error("network"))
+        );
+        assert_eq!(task.await.unwrap().len(), 3);
+    }
+
+    #[test]
+    fn errors_are_classified_without_provider_text() {
+        for (status, reason, expected) in [
+            (401, "", "authentication"),
+            (403, "userRateLimitExceeded", "rate-limit"),
+            (429, "", "rate-limit"),
+            (403, "storageQuotaExceeded", "capacity"),
+            (403, "forbidden", "permission"),
+            (503, "", "provider-transient"),
+        ] {
+            let error = classify(
+                status,
+                &json!({"error":{"message":"PRIVATE SENTINEL","errors":[{"reason":reason}]}}),
+            );
+            assert_eq!(error.0, expected);
+            assert!(!format!("{error:?} {error}").contains("PRIVATE"));
+        }
+    }
+
+    #[test]
+    fn marker_verification_preserves_bytes_and_rejects_forgery_or_rewrites() {
+        let raw = include_bytes!("../tests/fixtures/korean-multipart.eml");
+        let rendered = marked(raw, "abc").unwrap();
+        let mut provider = b"Received: synthetic provider\r\n".to_vec();
+        provider.extend_from_slice(&rendered);
+        assert!(owned(&provider, "abc", &hash(raw)));
+        assert!(!owned(&provider, "other", &hash(raw)));
+        provider.push(b'!');
+        assert!(!owned(&provider, "abc", &hash(raw)));
+        assert_eq!(
+            marked(&rendered, "next").err(),
+            Some(Error("reserved-header-present"))
+        );
+        assert!(!owned(b"xX-PostNaru-Operation: abc\r\n\r\n", "abc", "none"));
+        let body_marker = b"From: a@example.invalid\r\n\r\nX-PostNaru-Operation: abc\r\n";
+        assert!(!owned(body_marker, "abc", "none"));
+    }
+}

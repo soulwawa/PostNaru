@@ -1,0 +1,4 @@
+# The MIME fixture is compared byte for byte, including CRLF line endings.
+/tests/fixtures/*.eml -text whitespace=cr-at-eol
+# Preserve upstream license text verbatim.
+/THIRD_PARTY_NOTICES.txt -whitespace

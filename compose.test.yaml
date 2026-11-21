@@ -1,0 +1,17 @@
+services:
+  synthetic:
+    build:
+      context: .
+      target: integration
+    platform: linux/arm64
+    network_mode: none
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    environment:
+      POSTNARU_SYNTHETIC_STATE: /state
+    volumes:
+      - synthetic-state:/state
+    command: [--ignored, --test-threads=1]
+volumes:
+  synthetic-state:

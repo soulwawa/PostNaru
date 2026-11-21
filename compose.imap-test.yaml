@@ -1,0 +1,23 @@
+name: postnaru-imap-test
+services:
+  imap-test:
+    build:
+      context: .
+      target: runtime
+    image: postnaru:imap-test
+    platform: linux/arm64
+    user: "${POSTNARU_UID:-10001}:${POSTNARU_GID:-10001}"
+    restart: "no"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 64
+    ulimits:
+      core: 0
+    volumes:
+      - ./config.imap-test.toml:/etc/postnaru/config.toml:ro
+      - ./state-canary/gmail-imap:/state
+      - ./secrets:/run/secrets:ro
+    command: [check]

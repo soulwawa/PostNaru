@@ -1,0 +1,28 @@
+name: Checks
+on: [push, pull_request]
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Check public files for credentials
+        run: ./scripts/check-public.sh
+      - name: Check setup, formatting, Clippy and Rust tests
+        run: ./scripts/verify.sh
+      - name: Build and test container persistence
+        run: ./scripts/container-test.sh
+      - name: Validate both example configurations
+        run: |
+          docker build --target runtime -t postnaru-ci:local .
+          docker run --rm --network none --entrypoint sh postnaru-ci:local -ec \
+            'test -r /usr/share/doc/postnaru/LICENSE && test -r /usr/share/doc/postnaru/THIRD_PARTY_NOTICES.txt'
+          for config in config.example.toml config.imap.example.toml; do
+            docker run --rm --network none --read-only --cap-drop ALL \
+              -v "$PWD/$config:/etc/postnaru/config.toml:ro" postnaru-ci:local check-config
+          done

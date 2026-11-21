@@ -1,0 +1,4 @@
+# Use only after explicit continuous-operation approval.
+services:
+  bridge:
+    restart: unless-stopped

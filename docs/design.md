@@ -1,0 +1,78 @@
+# 설계와 구현 결정
+
+현재 상태: 독립 Rust MVP와 Gmail API의 승인된 제한 실계정 시험 완료, 상시 운영 미실행. Gmail IMAP 대안은 별도 시험 경로로 추가했다. 경로별 실제 실행 결과는 [검증 기록](verification.md)에 둔다.
+
+## 확정 계약과 기본값
+
+- 네이버 한 계정 → Gmail 한 계정, INBOX 허용 목록, 60초 폴링, 주기당 최대 25건.
+- Gmail 받는편지함 + `PostNaru` 라벨. 최초 읽음은 원본 상태, 이후 관측한 안 읽음 → 읽음만 원본에 추가.
+- 삭제·별표·폴더 구조·발신·AI 런타임·GUI는 구현 범위에서 제외한다.
+
+## 선택
+
+`gmail_transport = "imap"`은 앱 비밀번호를 쓰는 시험 경로다. 생략 시 기존 `api`를 유지한다. Gmail의 `X-GM-EXT-1`, `X-GM-MSGID`, 특수 폴더 LIST 속성은 잠긴 async-imap의 기존 파서를 재사용하며 새 Rust 의존성은 없다. 기존 `Destination`과 엔진·상태 처리를 그대로 호출한다. 변경 범위는 설정/CLI 백엔드 선택, TLS 접속 함수 재사용, Gmail IMAP 구현과 wire 시험, 기존 canary의 백엔드 선택, 별도 준비 도구/Compose/문서다.
+
+IMAP은 앱 비밀번호로 로그인하며 OAuth JSON을 읽지 않는다. 계정은 IMAP LOGIN으로 확인하고 OAuth profile 주소를 조회하지 않는다. DB binding에는 `gmail-imap`을 넣어 기존 `gmail-api` 상태의 암묵적 재사용을 거부한다. 새 메일은 INBOX APPEND 뒤 같은 세션에서 작업 표식·원문 해시를 검증하고 그 UID에만 전용 라벨을 추가한다. 응답 유실·부분 성공은 재복사하지 않으며 라벨 부착이 확인되지 않으면 보류한다. 조회는 전체보관함/스팸/휴지통에서 영구 Gmail 메시지 ID를 찾고, 추가 직전·직후의 UIDNEXT 범위를 원문으로 확인하고, 복구는 기존 API와 같은 최근 시간 기준의 후보를 원문으로 재검증한다. 사용자 정의 헤더 검색에는 의존하지 않는다. 불확실한 라벨을 자동 복원하지 않는다. 특수 폴더 미노출은 중단한다. [시험 방법과 한계](gmail-imap-test.md).
+
+기존 설정의 기본 전송 방식은 Gmail API다. IMAP의 전체 메일 권한보다 좁은 `gmail.insert`, `gmail.readonly`, `gmail.labels`의 조합을 요청한다. insert는 추가, readonly는 profile/list/get 및 원문 검증, labels는 전용 라벨 생성에 필요하다. `gmail.insert`만으로 조회·라벨 생성이 가능하다고 가정하지 않는다. 메시지별 Gmail ID만 저장하고 thread ID는 사용하지 않는다. 변경 이력의 만료·복구 복잡도 대신 관리 메시지 ID의 현재 상태를 폴링한다. 주기 사이의 왕복 변경은 관측할 수 없다.
+
+네이버는 TLS 검증을 하는 `imap.naver.com:993`, 공식 IMAP와 애플리케이션 비밀번호를 사용한다. async-imap 0.12를 재사용하고, 프로토콜·MIME 파서를 새로 만들지 않는다. 원문은 BODY.PEEK[]로 읽고, 쓰기 명령은 검증 후 UID STORE +FLAGS.SILENT (\\Seen) 하나로 제한한다.
+
+## 신규 경계와 작업 상태
+
+메일함마다 EXAMINE 응답의 UIDVALIDITY/UIDNEXT를 활성화 경계로 영속 저장한다. 그 스냅샷 뒤 DB 저장 중 도착한 UID도 다음 조회에 포함한다. 스냅샷 전에 존재하던 UID는 읽음과 관계없이 제외한다. 새 폴더는 명시적으로 별도 활성화한다. 재시작은 기존 기준을 사용하며 DB 누락·손상·계정 변경 때 자동 초기화하지 않는다.
+
+실제 네이버에서 관측한 UIDVALIDITY 0은 다른 값으로 치환하지 않고 보존한다. 누락된 UIDVALIDITY를 0으로 간주하지 않으며 UIDNEXT는 여전히 양수여야 한다. 0을 포함한 epoch 값 변경은 폴더를 동결한다. 발견 커서와 별도로 관측한 UIDNEXT 최댓값을 기존 SQLite `meta`에 저장하여, 미처리 구간이 남거나 재시작한 뒤에도 최댓값 아래로 후퇴하면 동결한다. 해당 주기의 메일함 조회·검증이 실패하면 새 복사와 읽음 쓰기를 유예하고, 쓰기 없는 목적지 복구 조회만 허용한다.
+
+UIDVALIDITY 0은 메일함 재생성 감지의 신뢰 근거로 삼지 않는다. 복사 준비 때 저장한 원문 해시와 INTERNALDATE를 재시도와 읽음 쓰기 직전에 모두 비교한다. 같은 원문을 다시 수신해 동일 UID가 배정돼도 수신 시각이 다르면 보류한다. 다만 서버가 UID·원문·INTERNALDATE를 전부 동일하게 재사용하고 UIDNEXT 후퇴도 관측되지 않으면 IMAP 관측값만으로 구별할 수 없다. 이 경우까지 재생성 감지를 보장하지 않으며, 의도적인 메일함 복원/재삽입 후에는 기존 대응 관계로 자동 재개하지 않는다.
+
+서버 INTERNALDATE가 활성화 시각과 같거나 이전인 새 UID는 이동된 과거 메일일 수 있어 보류한다. 초 단위 경계에서 실제 새 메일도 보류될 수 있다. Date 헤더를 신규 판단에 쓰지 않는다. 같은 원문 해시와 INTERNALDATE가 이미 다른 UID에 있으면 이동/반복 수신이 모호하므로 보류 기록을 남긴다. 해시 또는 Message-ID만으로 정상 반복 수신을 삭제하거나 기존 Gmail 메일을 연결하지 않는다. 서버가 과거 메일을 이동하며 INTERNALDATE까지 현재로 재작성하면 표준 IMAP만으로 새 수신과 구별할 수 없다는 한계가 있다. 경계 이전 수신을 현재 시각으로 재작성하는 수동 업로드/재삽입은 운영 중 피해야 한다.
+
+UID 발견과 큐 등록·커서 전진을 같은 SQLite 트랜잭션으로 처리한다. 원격 복사 전에 operation UUID·해시·초기 읽음과 작업 의도를 FULL 동기화로 저장한다. 원문은 메모리에만 두고 재시도 시 원본에서 다시 읽는다.
+
+복사에는 `X-PostNaru-Operation` 헤더 한 줄만 앞에 추가한다. 원본 바이트는 재직렬화하지 않는다. Gmail의 성공 응답 뒤에도 raw를 다시 읽어 해당 표식 뒤 원본 바이트의 SHA-256을 검증한다. 공급자가 앞에 헤더를 추가하는 경우는 허용하되 원본 재작성은 추정 보정하지 않고 보류한다.
+
+IMAP의 RFC822.SIZE와 받은 원문 길이도 비교하며 잘린 원문을 성공으로 확정하지 않는다. 원문은 재시도용 디스크/DB에 저장하지 않으며 한 건씩 메모리에만 유지한다. MIME은 CRLF 헤더 구분을 요구한다. 기존에 같은 예약 헤더가 있거나 LF만 쓰는 비정상 원문은 보류한다. Gmail은 `internalDateSource=receivedTime`으로 넣어 복구 검색의 시간 기준을 정하며 Date 헤더 자체는 보존한다. Gmail 표시 정렬 시각은 브리지 삽입 시각이 될 수 있다. Gmail의 추가 헤더/정규화/중복 취급은 실계정 인수 시험에서 별도로 확인해야 한다.
+
+전송 의도 이후 장애는 재전송하지 않는다. includeSpamTrash=true로 목적지를 페이지 순회해 operation 표식과 해시가 일치하는 유일한 메시지만 확정한다. 0건·다수·조회 실패는 불확실 상태로 유지한다. 검색 0건은 미전송 증거가 아니다. 기존 importer가 만든 유사 메일은 이 표식이 없어 관리 대상으로 편입되지 않지만 중복 표시될 수 있다. 기존 가져오기/전달 설정은 변경하지 않는다.
+
+복구 조회는 큐 등록 시각에서 하루 전부터 최대 10,000 후보까지다. 일치해도 모든 페이지를 확인해야 유일하다고 확정한다. 후보 한도를 넘거나 검색 색인 지연/장시간 시계 오차가 있으면 보류되며 다시 보내지 않는다. 정상 조회는 관리 ID의 minimal 응답만 읽는다. Gmail의 thread ID, 기존 메시지 유사도, Message-ID는 대응 관계 생성에 사용하지 않는다. Trash 상태에서는 읽음 이벤트를 만들지 않고 현재 기준만 갱신한다.
+
+읽음 전환은 별도 이벤트로 먼저 저장한다. 원본 UIDVALIDITY/UID와 해시·서버 수신 시각을 같은 IMAP 세션에서 재검증한 뒤 Seen만 추가한다. STORE 실행 직전 의도를 기록한 이벤트는 응답/DB 기록이 유실돼도 자동 재실행하지 않는다. 성공 이후 사용자가 원본을 다시 안 읽음으로 바꾼 것을 과거 이벤트로 덮어쓰지 않기 위함이다. 이후 새로 관측한 Gmail 전환은 별도 이벤트다. 불확실 이벤트는 사람이 확인해야 한다. 정확히 한 번 처리를 보장하지 않는다.
+
+읽음 의도는 인증/조회보다도 먼저 저장한다. 따라서 연결 전에 종료된 경우에도 해당 이벤트를 자동 재시도하지 않아 읽음 누락이 남을 수 있다. 그 대신 성공 여부가 불명확한 과거 이벤트로 사용자의 후속 안 읽음을 덮지 않는다. 이벤트 테이블에 보류 근거를 남긴다. 쓰기 중 연결을 재생성하거나 다른 UID를 찾는 경로는 없다. 이미 Deleted 플래그가 붙은 원본에도 쓰지 않는다.
+
+## 저장, 부하, 권한
+
+SQLite WAL + synchronous=FULL, 계정/라벨 결합 해시, DB와 별도 identity, OS 파일 잠금을 사용한다. 파일 0600/디렉터리 0700이며 원문·제목·첨부·비밀번호는 DB에 없다. DB/identity 손실·불일치·지원하지 않는 스키마는 중지한다. 물리적으로 유효한 오래된 백업까지 자동 검출하지는 못하므로 복원 절차에 별도 제한이 있다.
+
+Gmail API는 전용 라벨 생성과 메시지 추가를 사용하고, Gmail IMAP은 라벨용 CREATE, 메시지 APPEND, 검증된 복사본의 라벨 지정을 사용한다. 네이버에 쓰는 동작은 검증된 UID에 +Seen을 추가하는 것뿐이다. 네이버 SELECT는 쓰기 직전, 읽기 점검은 EXAMINE을 쓴다. CLOSE/EXPUNGE/MOVE/COPY/DELETE는 호출하지 않는다. HTTP redirect와 자동 재전송도 끈다. 로그는 고정 오류 코드와 건수이며 공급자 오류 문자열을 출력하지 않는다.
+
+주기당 메일함별 500 UID 구간을 발견하고 최대 25건 복사한다. 불확실 복구 및 관리 ID 읽음 폴링은 별도라 전체 API 호출 수가 25회로 제한되지는 않는다. 관리 메시지가 늘면 매 주기 조회 비용이 선형으로 늘어난다. IDLE/history 최적화는 초기 범위 밖이며 폴링 주기·처리 지연을 관측해 결정한다. Gmail history가 만료될 경우의 전체 재스캔 경로는 이번 MVP에 없다.
+
+Neverest의 범용 원장/동기화 설계와 참고 mirror 시험의 재시작·플래그 반복·잘린 본문 사례를 검토했다. 이 프로젝트에서는 별표/삭제/양방향 상태 병합, 크기 초과 stub 생성, UIDVALIDITY 이후 유사도 재연결을 채택하지 않았다. 원본 코드나 테스트 본문을 복사하지 않았다.
+
+## 의존성 결정
+
+공개 crates.io 메타데이터·배포된 소스/API를 확인했으며 Cargo.lock을 포함한다. 주요 직접 의존성은 다음과 같다. 최신 버전이라는 표현을 모든 의존성에 적용하지 않는다.
+
+| 라이브러리 | 잠금 버전 | 용도 / 라이선스 / 확인 |
+|---|---|---|
+| async-imap | 0.12.0 | IMAP 파싱/명령, MIT 또는 Apache-2.0; 2026-09-30 안정 릴리스, 이전 imap 2.4.1 대신 선택 |
+| reqwest | 0.13.5 | HTTP·OAuth, MIT 또는 Apache-2.0; 2026-09-08 릴리스 |
+| rusqlite | 0.42.0 | SQLite bundled/backup, MIT; 2026-11-11 릴리스, 현재 빌드/장애 시험 수행 |
+| tokio | 1.54.1 | 타이머·종료·I/O, MIT; 2026-10-21 릴리스 |
+| native-tls / tokio-native-tls | 0.2.18 / 0.3.1 | 검증된 IMAP TLS, MIT/Apache-2.0 및 MIT; 어댑터 0.3.1은 2023 릴리스이며 현재 Tokio와 빌드 확인 |
+| sha2 / uuid | 0.11.1 / 1.29.2 | 원문 무결성·작업 식별, MIT 또는 Apache-2.0 |
+| clap / serde / serde_json | 4.6.7 / 1.0.229 / 1.0.154 | CLI·설정/응답, MIT 또는 Apache-2.0 |
+| toml / base64 / futures-util | 0.9.12 / 0.22.1 / 0.3.34 | 설정·API 인코딩·IMAP 스트림, MIT 또는 Apache-2.0; 해당 안정 API 계열을 잠금 |
+| tempfile (시험 전용) | 3.27.0 | 재생성 가능한 합성 DB 격리, MIT 또는 Apache-2.0 |
+
+전체 잠금 의존성의 라이선스/저장소는 [목록](dependency-licenses.tsv), 원문 고지는 [THIRD_PARTY_NOTICES](../THIRD_PARTY_NOTICES.txt)에 보존한다. target/dev 의존성도 목록에 포함되므로 Linux 배포에 모두 링크된다는 뜻은 아니다. Debian/OpenSSL 패키지 고지는 이미지의 `/usr/share/doc`에 유지한다. 정적 검사 통과를 취약점 전수 검사나 장기 유지보수 보증으로 해석하지 않는다.
+
+## 공식 근거 (2026-11-12 확인)
+
+- [네이버 IMAP 안내](https://help.naver.com/service/30029/contents/21344?lang=ko&osType=COMMONOS)
+- [Gmail insert](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/insert), [list](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.messages/list), [labels.create](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.labels/create), [scopes](https://developers.google.com/workspace/gmail/api/auth/scopes)
+- [동기화](https://developers.google.com/workspace/gmail/api/guides/sync), [history 만료](https://developers.google.com/workspace/gmail/api/reference/rest/v1/users.history/list), [IMAP OAuth 권한](https://developers.google.com/workspace/gmail/imap/xoauth2-protocol), [Desktop OAuth/PKCE](https://developers.google.com/identity/protocols/oauth2/native-app)
+- [async-imap](https://docs.rs/async-imap/0.12.0/async_imap/), [Neverest](https://github.com/pimalaya/neverest), [참고 읽음 시험](https://github.com/evanshawtech/chatgpt-mail-bridge/blob/2bf30d56e15de78ab47f7ba6b2f95729d419c7fb/tests/test_mirror.py). 참고 프로젝트의 정책·코드는 복제하지 않는다.

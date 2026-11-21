@@ -1,0 +1,28 @@
+From: Synthetic Sender <sender@example.invalid>
+To: synthetic@example.invalid
+Subject: =?UTF-8?B?7ZWc6riAIOyLnO2XmCDrrpTsnYw=?=
+Date: Tue, 1 Jan 2002 00:00:00 +0000
+Message-ID: <repeated@example.invalid>
+MIME-Version: 1.0
+Content-Type: multipart/mixed; boundary="synthetic-boundary"
+
+--synthetic-boundary
+Content-Type: multipart/alternative; boundary="inner"
+
+--inner
+Content-Type: text/plain; charset=utf-8
+Content-Transfer-Encoding: 8bit
+
+한글 본문: 합성 자료입니다.
+--inner
+Content-Type: text/html; charset=utf-8
+
+<p>한글 <b>본문</b></p>
+--inner--
+--synthetic-boundary
+Content-Type: application/octet-stream
+Content-Disposition: attachment; filename="sample.bin"
+Content-Transfer-Encoding: base64
+
+AAECA/7/
+--synthetic-boundary--

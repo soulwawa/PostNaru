@@ -1,0 +1,36 @@
+[package]
+name = "postnaru"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.89"
+description = "A conservative Naver IMAP to Gmail bridge"
+license = "MIT"
+publish = false
+include = [
+    "/src/*.rs", "/tests/*.rs", "/tests/fixtures/korean-multipart.eml",
+    "/config.example.toml", "/Cargo.toml", "/Cargo.lock",
+    "/README.md", "/LICENSE", "/THIRD_PARTY_NOTICES.txt",
+]
+
+[dependencies]
+async-imap = { version = "0.12", default-features = false, features = ["runtime-tokio"] }
+base64 = "0.22"
+clap = { version = "4.6", features = ["derive"] }
+futures-util = "0.3"
+native-tls = "0.2"
+reqwest = { version = "0.13", default-features = false, features = ["rustls", "json", "form", "query"] }
+rusqlite = { version = "0.42", features = ["bundled", "backup"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.11"
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "net", "io-util", "time", "signal"] }
+tokio-native-tls = "0.3"
+toml = "0.9"
+uuid = { version = "1", features = ["v4"] }
+
+[dev-dependencies]
+tempfile = "3"
+
+[profile.release]
+strip = true
+lto = "thin"

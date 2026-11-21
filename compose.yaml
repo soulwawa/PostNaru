@@ -1,0 +1,29 @@
+name: postnaru
+services:
+  bridge:
+    profiles: [live]
+    build:
+      context: .
+      target: runtime
+    image: postnaru:local
+    platform: linux/arm64
+    user: "${POSTNARU_UID:-10001}:${POSTNARU_GID:-10001}"
+    restart: "no"
+    init: true
+    read_only: true
+    cap_drop: [ALL]
+    security_opt: [no-new-privileges:true]
+    mem_limit: 512m
+    pids_limit: 64
+    ulimits:
+      core: 0
+    stop_grace_period: 20s
+    volumes:
+      - ./config.toml:/etc/postnaru/config.toml:ro
+      - ./state:/state
+      - ./secrets:/run/secrets:ro
+    logging:
+      driver: json-file
+      options:
+        max-size: 5m
+        max-file: "2"

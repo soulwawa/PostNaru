@@ -1,0 +1,334 @@
+use crate::{
+    config::private_write_new,
+    error::{Error, Result},
+};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
+use serde::Serialize;
+use std::{
+    fs::{self, File, OpenOptions},
+    os::unix::fs::{OpenOptionsExt, PermissionsExt},
+    path::Path,
+};
+
+pub struct State {
+    pub db: Connection,
+}
+
+#[derive(Debug, Clone)]
+pub struct Folder {
+    pub name: String,
+    pub epoch: u32,
+    pub next_uid: u32,
+    pub activated: i64,
+    pub blocked: bool,
+}
+
+#[derive(Debug, Clone)]
+pub struct Job {
+    pub id: i64,
+    pub folder: String,
+    pub epoch: u32,
+    pub uid: u32,
+    pub operation: String,
+    pub stage: String,
+    pub digest: String,
+    pub internal_date: Option<i64>,
+    pub initial_seen: bool,
+    pub gmail_id: Option<String>,
+    pub last_seen: bool,
+    pub created: i64,
+    pub attempts: u32,
+}
+
+pub fn lock(dir: &Path) -> Result<File> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .mode(0o600)
+        .open(dir.join("instance.lock"))?;
+    file.try_lock().map_err(|_| Error("instance-locked"))?;
+    Ok(file)
+}
+
+pub fn is_running(dir: &Path) -> Result<bool> {
+    let file = OpenOptions::new()
+        .read(true)
+        .write(true)
+        .open(dir.join("instance.lock"))?;
+    match file.try_lock() {
+        Ok(()) => Ok(false),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(true),
+        Err(_) => Err(Error("lock-check-failed")),
+    }
+}
+
+pub fn prepare_dir(dir: &Path) -> Result<()> {
+    if !dir.exists() {
+        fs::create_dir_all(dir)?;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))?;
+    }
+    if fs::symlink_metadata(dir)?.file_type().is_symlink()
+        || fs::metadata(dir)?.permissions().mode() & 0o077 != 0
+    {
+        return Err(Error("state-directory-permissions"));
+    }
+    Ok(())
+}
+
+impl State {
+    pub fn create(dir: &Path, binding: &str) -> Result<Self> {
+        for entry in fs::read_dir(dir)? {
+            if entry?.file_name() != "instance.lock" {
+                return Err(Error("state-already-exists"));
+            }
+        }
+        let identity = uuid::Uuid::new_v4().to_string();
+        private_write_new(&dir.join("identity"), identity.as_bytes())?;
+        private_write_new(&dir.join("postnaru.db"), &[])?;
+        let state = Self {
+            db: Connection::open(dir.join("postnaru.db"))?,
+        };
+        state.db.execute_batch("PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL;
+            PRAGMA foreign_keys=ON;
+            CREATE TABLE meta(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE folders(name TEXT PRIMARY KEY, epoch INTEGER NOT NULL,
+              next_uid INTEGER NOT NULL, activated INTEGER NOT NULL, blocked INTEGER NOT NULL DEFAULT 0);
+            CREATE TABLE copies(id INTEGER PRIMARY KEY, folder TEXT NOT NULL REFERENCES folders(name),
+              epoch INTEGER NOT NULL, uid INTEGER NOT NULL, operation TEXT NOT NULL UNIQUE,
+              stage TEXT NOT NULL DEFAULT 'pending', digest TEXT NOT NULL DEFAULT '',
+              initial_seen INTEGER NOT NULL DEFAULT 0, gmail_id TEXT UNIQUE,
+              last_seen INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL,
+              internal_date INTEGER, attempts INTEGER NOT NULL DEFAULT 0,
+              retry_at INTEGER NOT NULL DEFAULT 0, error TEXT,
+              UNIQUE(folder,epoch,uid));
+            CREATE TABLE events(id INTEGER PRIMARY KEY, copy_id INTEGER NOT NULL REFERENCES copies(id),
+              stage TEXT NOT NULL DEFAULT 'pending', created INTEGER NOT NULL, error TEXT);
+            CREATE INDEX copies_retry ON copies(stage,retry_at);
+            CREATE INDEX copies_identity ON copies(digest,internal_date);
+            CREATE INDEX events_pending ON events(stage);")?;
+        for (k, v) in [
+            ("identity", identity.as_str()),
+            ("binding", binding),
+            ("schema", "1"),
+            ("active", "0"),
+        ] {
+            state.set(k, v)?;
+        }
+        Ok(state)
+    }
+
+    pub fn open(dir: &Path, binding: &str, readonly: bool) -> Result<Self> {
+        if !dir.join("identity").is_file() || !dir.join("postnaru.db").is_file() {
+            return Err(Error("state-missing-restore-required"));
+        }
+        let flags = if readonly {
+            OpenFlags::SQLITE_OPEN_READ_ONLY
+        } else {
+            OpenFlags::SQLITE_OPEN_READ_WRITE
+        };
+        let db = Connection::open_with_flags(dir.join("postnaru.db"), flags)?;
+        db.busy_timeout(std::time::Duration::from_secs(5))?;
+        let state = Self { db };
+        let check: String = state.db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
+        if check != "ok" || state.get("schema")?.as_deref() != Some("1") {
+            return Err(Error("state-corrupt"));
+        }
+        if state.get("identity")?.as_deref()
+            != Some(fs::read_to_string(dir.join("identity"))?.as_str())
+        {
+            return Err(Error("state-identity-mismatch"));
+        }
+        if state.get("binding")?.as_deref() != Some(binding) {
+            return Err(Error("account-or-label-changed"));
+        }
+        if state.get("active")?.as_deref() != Some("1") {
+            return Err(Error("activation-incomplete"));
+        }
+        if !readonly {
+            state
+                .db
+                .execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+        }
+        Ok(state)
+    }
+
+    pub fn get(&self, key: &str) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row("SELECT value FROM meta WHERE key=?", [key], |r| r.get(0))
+            .optional()?)
+    }
+    pub fn set(&self, key: &str, value: &str) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO meta VALUES(?,?) ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+            [key, value],
+        )?;
+        Ok(())
+    }
+    pub fn add_folder(&self, name: &str, epoch: u32, next_uid: u32, activated: i64) -> Result<()> {
+        self.db.execute(
+            "INSERT INTO folders(name,epoch,next_uid,activated) VALUES(?,?,?,?)",
+            params![name, epoch, next_uid, activated],
+        )?;
+        Ok(())
+    }
+    pub fn folder(&self, name: &str) -> Result<Option<Folder>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT name,epoch,next_uid,activated,blocked FROM folders WHERE name=?",
+                [name],
+                |r| {
+                    Ok(Folder {
+                        name: r.get(0)?,
+                        epoch: r.get(1)?,
+                        next_uid: r.get(2)?,
+                        activated: r.get(3)?,
+                        blocked: r.get(4)?,
+                    })
+                },
+            )
+            .optional()?)
+    }
+    pub fn observe_uidnext(&self, folder: &Folder, next_uid: u32) -> Result<()> {
+        let key = format!("uidnext-high-water:{}", folder.name);
+        let previous = self
+            .get(&key)?
+            .map(|s| s.parse::<u32>().map_err(|_| Error("state-corrupt")))
+            .transpose()?
+            .unwrap_or(folder.next_uid)
+            .max(folder.next_uid);
+        if next_uid < previous {
+            return Err(Error("uidnext-regressed"));
+        }
+        // The discovery cursor can lag behind this value when the mailbox has a backlog.
+        self.set(&key, &next_uid.to_string())
+    }
+    pub fn enqueue(
+        &mut self,
+        folder: &Folder,
+        uids: &[u32],
+        next_uid: u32,
+        now: i64,
+    ) -> Result<()> {
+        let tx = self.db.transaction()?;
+        for uid in uids {
+            tx.execute("INSERT OR IGNORE INTO copies(folder,epoch,uid,operation,created) VALUES(?,?,?,?,?)",
+                params![folder.name, folder.epoch, uid, uuid::Uuid::new_v4().to_string(), now])?;
+        }
+        tx.execute(
+            "UPDATE folders SET next_uid=? WHERE name=?",
+            params![next_uid, folder.name],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn jobs(&self, condition: &str, now: i64) -> Result<Vec<Job>> {
+        let mut stmt = self.db.prepare(&format!("SELECT id,folder,epoch,uid,operation,stage,digest,initial_seen,gmail_id,last_seen,created,attempts,internal_date FROM copies WHERE ({condition}) AND retry_at<=? ORDER BY id"))?;
+        Ok(stmt
+            .query_map([now], |r| {
+                Ok(Job {
+                    id: r.get(0)?,
+                    folder: r.get(1)?,
+                    epoch: r.get(2)?,
+                    uid: r.get(3)?,
+                    operation: r.get(4)?,
+                    stage: r.get(5)?,
+                    digest: r.get(6)?,
+                    initial_seen: r.get(7)?,
+                    gmail_id: r.get(8)?,
+                    last_seen: r.get(9)?,
+                    created: r.get(10)?,
+                    attempts: r.get(11)?,
+                    internal_date: r.get(12)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?)
+    }
+    pub fn stage(&self, id: i64, stage: &str, error: Option<&str>) -> Result<()> {
+        self.db.execute(
+            "UPDATE copies SET stage=?,error=? WHERE id=?",
+            params![stage, error, id],
+        )?;
+        Ok(())
+    }
+    pub fn retry(&self, job: &Job, error: Error, now: i64) -> Result<()> {
+        self.db.execute(
+            "UPDATE copies SET attempts=attempts+1,retry_at=?,error=? WHERE id=?",
+            params![now + error.delay(job.attempts), error.0, job.id],
+        )?;
+        Ok(())
+    }
+    pub fn finish_copy(&self, job: &Job, gmail_id: &str) -> Result<()> {
+        self.db.execute("UPDATE copies SET stage='done',gmail_id=?,last_seen=initial_seen,retry_at=0,error=NULL WHERE id=?",
+            params![gmail_id,job.id])?;
+        Ok(())
+    }
+    pub fn observe(&mut self, job: &Job, seen: bool, trash: bool, now: i64) -> Result<()> {
+        let tx = self.db.transaction()?;
+        if !trash && !job.last_seen && seen {
+            tx.execute(
+                "INSERT INTO events(copy_id,created) VALUES(?,?)",
+                params![job.id, now],
+            )?;
+        }
+        tx.execute(
+            "UPDATE copies SET last_seen=?,attempts=0,retry_at=0,error=NULL WHERE id=?",
+            params![seen, job.id],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub fn recover_events(&self) -> Result<()> {
+        self.db.execute("UPDATE events SET stage='uncertain',error='read-write-outcome-unknown' WHERE stage='in_flight'", [])?;
+        Ok(())
+    }
+    pub fn status(&self, running: bool) -> Result<Status> {
+        let mut stages = self
+            .db
+            .prepare("SELECT stage,count(*) FROM copies GROUP BY stage")?;
+        let copies = stages
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut issues = self.db.prepare(
+            "SELECT id,stage,error FROM copies WHERE error IS NOT NULL ORDER BY id LIMIT 100",
+        )?;
+        let issues = issues
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut events = self
+            .db
+            .prepare("SELECT stage,count(*) FROM events GROUP BY stage")?;
+        let events = events
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Status {
+            running,
+            last_cycle: self.get("last_cycle")?,
+            last_success: self.get("last_success")?,
+            last_error: self.get("last_error")?,
+            copies,
+            events,
+            issues,
+            blocked_folders: self.db.query_row(
+                "SELECT count(*) FROM folders WHERE blocked=1",
+                [],
+                |r| r.get(0),
+            )?,
+        })
+    }
+}
+
+#[derive(Serialize)]
+pub struct Status {
+    pub running: bool,
+    pub last_cycle: Option<String>,
+    pub last_success: Option<String>,
+    pub last_error: Option<String>,
+    pub copies: Vec<(String, i64)>,
+    pub events: Vec<(String, i64)>,
+    pub issues: Vec<(i64, String, String)>,
+    pub blocked_folders: i64,
+}

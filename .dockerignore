@@ -1,0 +1,10 @@
+**
+!Cargo.toml
+!Cargo.lock
+!src/*.rs
+!tests/*.rs
+!tests/fixtures/korean-multipart.eml
+!config.example.toml
+!Dockerfile
+!THIRD_PARTY_NOTICES.txt
+!LICENSE

@@ -1,0 +1,521 @@
+use crate::{
+    config::{Config, secret},
+    error::{Error, Result},
+    hash,
+};
+use async_imap::{
+    Session,
+    types::{Flag, Mailbox},
+};
+use futures_util::TryStreamExt;
+use std::{fmt::Debug, future::Future, time::Duration};
+use tokio::io::{AsyncRead, AsyncWrite};
+
+#[derive(Clone, Copy, Debug)]
+pub struct Snapshot {
+    pub epoch: u32,
+    pub next_uid: u32,
+}
+
+#[derive(Clone, Debug)]
+pub struct Mail {
+    pub raw: Vec<u8>,
+    pub seen: bool,
+    pub internal_date: i64,
+}
+
+pub trait Source {
+    async fn snapshot(&mut self, folder: &str) -> Result<Snapshot>;
+    async fn uids(&mut self, folder: &str, epoch: u32, start: u32, end: u32) -> Result<Vec<u32>>;
+    async fn fetch(&mut self, folder: &str, epoch: u32, uid: u32) -> Result<Option<Mail>>;
+    async fn add_seen(
+        &mut self,
+        folder: &str,
+        epoch: u32,
+        uid: u32,
+        digest: &str,
+        internal_date: i64,
+    ) -> Result<()>;
+}
+
+pub struct Naver {
+    account: String,
+    password: String,
+    max_bytes: usize,
+}
+
+impl Naver {
+    pub fn new(config: &Config) -> Result<Self> {
+        let password = secret(&config.naver_password_file)?
+            .trim_end_matches(['\r', '\n'])
+            .to_owned();
+        if password.is_empty() || password.chars().any(char::is_control) {
+            return Err(Error("secret-invalid"));
+        }
+        Ok(Self {
+            account: config.naver_account.clone(),
+            password,
+            max_bytes: config.max_message_bytes,
+        })
+    }
+
+    async fn connect(&self) -> Result<Session<tokio_native_tls::TlsStream<tokio::net::TcpStream>>> {
+        connect("imap.naver.com", &self.account, &self.password).await
+    }
+}
+
+pub(crate) async fn connect(
+    host: &str,
+    account: &str,
+    password: &str,
+) -> Result<Session<tokio_native_tls::TlsStream<tokio::net::TcpStream>>> {
+    let tcp = tokio::net::TcpStream::connect((host, 993))
+        .await
+        .map_err(|_| Error("network"))?;
+    let tls = native_tls::TlsConnector::new().map_err(|_| Error("tls"))?;
+    let stream = tokio_native_tls::TlsConnector::from(tls)
+        .connect(host, tcp)
+        .await
+        .map_err(|_| Error("tls"))?;
+    let mut client = async_imap::Client::new(stream);
+    if client
+        .read_response()
+        .await
+        .map_err(|_| Error("network"))?
+        .is_none()
+    {
+        return Err(Error("network"));
+    }
+    client
+        .login(account, password)
+        .await
+        .map_err(|(e, _)| match e {
+            async_imap::error::Error::No(_) => Error("authentication"),
+            other => imap_error(other),
+        })
+}
+
+pub(crate) async fn timed<T>(f: impl Future<Output = Result<T>>) -> Result<T> {
+    tokio::time::timeout(Duration::from_secs(60), f)
+        .await
+        .map_err(|_| Error("network-timeout"))?
+}
+
+pub(crate) fn imap_error(e: async_imap::error::Error) -> Error {
+    match e {
+        async_imap::error::Error::Io(_) | async_imap::error::Error::ConnectionLost => {
+            Error("network")
+        }
+        async_imap::error::Error::No(_) => Error("imap-rejected"),
+        _ => Error("imap-protocol"),
+    }
+}
+
+fn snapshot(m: Mailbox) -> Result<Snapshot> {
+    match (m.uid_validity, m.uid_next) {
+        // Naver reports zero; preserve it, without treating missing UIDVALIDITY as zero.
+        (Some(epoch), Some(next_uid)) if next_uid > 0 => Ok(Snapshot { epoch, next_uid }),
+        _ => Err(Error("imap-missing-uid-metadata")),
+    }
+}
+
+async fn select<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    folder: &str,
+    epoch: u32,
+    writable: bool,
+) -> Result<()> {
+    let m = if writable {
+        s.select(folder).await
+    } else {
+        s.examine(folder).await
+    }
+    .map_err(imap_error)?;
+    if writable && !m.permanent_flags.is_empty() && !m.permanent_flags.contains(&Flag::Seen) {
+        return Err(Error("seen-not-permanent"));
+    }
+    if snapshot(m)?.epoch != epoch {
+        return Err(Error("uidvalidity-changed"));
+    }
+    Ok(())
+}
+
+async fn fetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    uid: u32,
+    max: usize,
+) -> Result<Option<Mail>> {
+    let set = uid.to_string();
+    let metadata: Vec<_> = s
+        .uid_fetch(&set, "(UID RFC822.SIZE)")
+        .await
+        .map_err(imap_error)?
+        .try_collect()
+        .await
+        .map_err(imap_error)?;
+    let Some(meta) = metadata.iter().find(|m| m.uid == Some(uid)) else {
+        return Ok(None);
+    };
+    let size = meta.size.ok_or(Error("imap-missing-size"))? as usize;
+    if size > max {
+        return Err(Error("message-too-large"));
+    }
+    let messages: Vec<_> = s
+        .uid_fetch(&set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
+        .await
+        .map_err(imap_error)?
+        .try_collect()
+        .await
+        .map_err(imap_error)?;
+    let Some(m) = messages.iter().find(|m| m.uid == Some(uid)) else {
+        return Ok(None);
+    };
+    if m.flags().any(|flag| flag == Flag::Deleted) {
+        return Ok(None);
+    }
+    let raw = m.body().ok_or(Error("imap-missing-body"))?;
+    if raw.len() > max {
+        return Err(Error("message-too-large"));
+    }
+    if raw.len() != size {
+        return Err(Error("incomplete-source-body"));
+    }
+    Ok(Some(Mail {
+        raw: raw.to_vec(),
+        seen: m.flags().any(|f| f == Flag::Seen),
+        internal_date: m
+            .internal_date()
+            .ok_or(Error("imap-missing-date"))?
+            .timestamp(),
+    }))
+}
+
+async fn verified_seen<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    folder: &str,
+    epoch: u32,
+    uid: u32,
+    digest: &str,
+    internal_date: i64,
+    max: usize,
+) -> Result<()> {
+    select(s, folder, epoch, true).await?;
+    let mail = fetch(s, uid, max).await?.ok_or(Error("source-missing"))?;
+    // shortcut: identical UID/content/date reuse with an unchanged epoch is undetectable; use a provider-stable ID if available.
+    if hash(&mail.raw) != digest || mail.internal_date != internal_date {
+        return Err(Error("source-content-changed"));
+    }
+    if !mail.seen {
+        // UID, content and receive time were checked on this connection; never reconnect here.
+        let _: Vec<_> = s
+            .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Seen)")
+            .await
+            .map_err(imap_error)?
+            .try_collect()
+            .await
+            .map_err(imap_error)?;
+    }
+    Ok(())
+}
+
+impl Source for Naver {
+    async fn snapshot(&mut self, folder: &str) -> Result<Snapshot> {
+        timed(async {
+            let mut s = self.connect().await?;
+            snapshot(s.examine(folder).await.map_err(imap_error)?)
+        })
+        .await
+    }
+    async fn uids(&mut self, folder: &str, epoch: u32, start: u32, end: u32) -> Result<Vec<u32>> {
+        timed(async {
+            let mut s = self.connect().await?;
+            select(&mut s, folder, epoch, false).await?;
+            let mut uids: Vec<_> = s
+                .uid_search(format!("UID {start}:{end}"))
+                .await
+                .map_err(imap_error)?
+                .into_iter()
+                .filter(|uid| *uid >= start && *uid <= end)
+                .collect();
+            uids.sort_unstable();
+            Ok(uids)
+        })
+        .await
+    }
+    async fn fetch(&mut self, folder: &str, epoch: u32, uid: u32) -> Result<Option<Mail>> {
+        timed(async {
+            let mut s = self.connect().await?;
+            select(&mut s, folder, epoch, false).await?;
+            fetch(&mut s, uid, self.max_bytes).await
+        })
+        .await
+    }
+    async fn add_seen(
+        &mut self,
+        folder: &str,
+        epoch: u32,
+        uid: u32,
+        digest: &str,
+        internal_date: i64,
+    ) -> Result<()> {
+        timed(async {
+            let mut s = self.connect().await?;
+            verified_seen(
+                &mut s,
+                folder,
+                epoch,
+                uid,
+                digest,
+                internal_date,
+                self.max_bytes,
+            )
+            .await
+        })
+        .await
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tokio::{
+        io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+        net::{TcpListener, TcpStream},
+    };
+    const INTERNAL_DATE: i64 = 1_794_445_200; // 12-Nov-2026 10:00:00 +0900, below.
+
+    async fn session(
+        script: Vec<(String, Vec<u8>)>,
+    ) -> (Session<TcpStream>, tokio::task::JoinHandle<()>) {
+        let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = server.local_addr().unwrap();
+        let task = tokio::spawn(async move {
+            let (socket, _) = server.accept().await.unwrap();
+            let mut socket = BufReader::new(socket);
+            socket
+                .get_mut()
+                .write_all(b"* OK synthetic IMAP\r\n")
+                .await
+                .unwrap();
+            for (expected, reply) in script {
+                let mut line = String::new();
+                socket.read_line(&mut line).await.unwrap();
+                let (tag, command) = line.trim_end().split_once(' ').unwrap();
+                assert_eq!(command, expected);
+                socket.get_mut().write_all(&reply).await.unwrap();
+                socket
+                    .get_mut()
+                    .write_all(format!("{tag} OK complete\r\n").as_bytes())
+                    .await
+                    .unwrap();
+            }
+            let mut rest = String::new();
+            socket.read_line(&mut rest).await.unwrap();
+            assert!(rest.is_empty(), "unexpected write after scripted commands");
+        });
+        let mut client = async_imap::Client::new(TcpStream::connect(addr).await.unwrap());
+        client.read_response().await.unwrap();
+        let s = client
+            .login("synthetic", "fake-password")
+            .await
+            .map_err(|(e, _)| e)
+            .unwrap();
+        (s, task)
+    }
+    fn login() -> (String, Vec<u8>) {
+        ("LOGIN \"synthetic\" \"fake-password\"".into(), vec![])
+    }
+    fn selection(command: &str, epoch: u32) -> (String, Vec<u8>) {
+        (format!("{command} \"INBOX\""),format!("* FLAGS (\\Seen \\Flagged \\Deleted)\r\n* 1 EXISTS\r\n* 0 RECENT\r\n* OK [UIDVALIDITY {epoch}] epoch\r\n* OK [UIDNEXT 8] next\r\n* OK [PERMANENTFLAGS (\\Seen \\Flagged \\Deleted)] flags\r\n").into_bytes())
+    }
+    fn fetches(raw: &[u8], flags: &str) -> Vec<(String, Vec<u8>)> {
+        let mut reply=format!("* 1 FETCH (UID 7 FLAGS ({flags}) INTERNALDATE \"12-Nov-2026 10:00:00 +0900\" BODY[] {{{}}}\r\n",raw.len()).into_bytes();
+        reply.extend_from_slice(raw);
+        reply.extend_from_slice(b")\r\n");
+        vec![
+            (
+                "UID FETCH 7 (UID RFC822.SIZE)".into(),
+                format!("* 1 FETCH (UID 7 RFC822.SIZE {})\r\n", raw.len()).into_bytes(),
+            ),
+            (
+                "UID FETCH 7 (UID FLAGS INTERNALDATE BODY.PEEK[])".into(),
+                reply,
+            ),
+        ]
+    }
+
+    #[tokio::test]
+    async fn real_imap_parser_reads_with_peek_and_only_adds_seen() {
+        for epoch in [0, 42] {
+            let raw = include_bytes!("../tests/fixtures/korean-multipart.eml");
+            let mut script = vec![login(), selection("EXAMINE", epoch)];
+            script.extend(fetches(raw, "\\Flagged"));
+            script.push(selection("SELECT", epoch));
+            script.extend(fetches(raw, "\\Flagged"));
+            script.push(("UID STORE 7 +FLAGS.SILENT (\\Seen)".into(), vec![]));
+            let (mut s, task) = session(script).await;
+            select(&mut s, "INBOX", epoch, false).await.unwrap();
+            let mail = fetch(&mut s, 7, 25_000_000).await.unwrap().unwrap();
+            assert_eq!(mail.raw, raw);
+            assert!(!mail.seen);
+            assert_eq!(mail.internal_date, INTERNAL_DATE);
+            verified_seen(
+                &mut s,
+                "INBOX",
+                epoch,
+                7,
+                &hash(raw),
+                mail.internal_date,
+                25_000_000,
+            )
+            .await
+            .unwrap();
+            drop(s);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn epoch_change_and_changed_body_prevent_store_on_the_wire() {
+        let raw = include_bytes!("../tests/fixtures/korean-multipart.eml");
+        for (expected, actual) in [(42, 43), (0, 42), (42, 0)] {
+            let (mut s, task) = session(vec![login(), selection("SELECT", actual)]).await;
+            assert_eq!(
+                verified_seen(
+                    &mut s,
+                    "INBOX",
+                    expected,
+                    7,
+                    &hash(raw),
+                    INTERNAL_DATE,
+                    25_000_000
+                )
+                .await,
+                Err(Error("uidvalidity-changed"))
+            );
+            drop(s);
+            task.await.unwrap();
+        }
+        let mut script = vec![login(), selection("SELECT", 42)];
+        script.extend(fetches(raw, ""));
+        let (mut s, task) = session(script).await;
+        assert_eq!(
+            verified_seen(
+                &mut s,
+                "INBOX",
+                42,
+                7,
+                "wrong-hash",
+                INTERNAL_DATE,
+                25_000_000
+            )
+            .await,
+            Err(Error("source-content-changed"))
+        );
+        drop(s);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn deleted_source_is_not_marked_and_size_checked_before_body() {
+        let raw = include_bytes!("../tests/fixtures/korean-multipart.eml");
+        let mut script = vec![login(), selection("SELECT", 42)];
+        script.extend(fetches(raw, "\\Deleted"));
+        let (mut s, task) = session(script).await;
+        assert_eq!(
+            verified_seen(
+                &mut s,
+                "INBOX",
+                42,
+                7,
+                &hash(raw),
+                INTERNAL_DATE,
+                25_000_000
+            )
+            .await,
+            Err(Error("source-missing"))
+        );
+        drop(s);
+        task.await.unwrap();
+        let mut script = vec![login()];
+        script.push(fetches(raw, "").remove(0));
+        let (mut s, task) = session(script).await;
+        assert_eq!(
+            fetch(&mut s, 7, 1).await.err(),
+            Some(Error("message-too-large"))
+        );
+        drop(s);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn truncated_body_is_rejected_even_with_valid_imap_literal() {
+        let raw = include_bytes!("../tests/fixtures/korean-multipart.eml");
+        let mut commands = fetches(raw, "");
+        commands[0].1 =
+            format!("* 1 FETCH (UID 7 RFC822.SIZE {})\r\n", raw.len() + 20).into_bytes();
+        let mut script = vec![login()];
+        script.extend(commands);
+        let (mut s, task) = session(script).await;
+        assert_eq!(
+            fetch(&mut s, 7, 25_000_000).await.err(),
+            Some(Error("incomplete-source-body"))
+        );
+        drop(s);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn zero_epoch_is_preserved_but_missing_metadata_is_rejected() {
+        for (reply, valid) in [
+            (
+                "* OK [UIDVALIDITY 0] epoch\r\n* OK [UIDNEXT 8] next\r\n",
+                true,
+            ),
+            ("* OK [UIDNEXT 8] next\r\n", false),
+            ("* OK [UIDVALIDITY 0] epoch\r\n", false),
+            (
+                "* OK [UIDVALIDITY 0] epoch\r\n* OK [UIDNEXT 0] next\r\n",
+                false,
+            ),
+        ] {
+            let (mut s, task) = session(vec![
+                login(),
+                ("EXAMINE \"INBOX\"".into(), reply.as_bytes().to_vec()),
+            ])
+            .await;
+            let result = snapshot(s.examine("INBOX").await.unwrap());
+            if valid {
+                let value = result.unwrap();
+                assert_eq!((value.epoch, value.next_uid), (0, 8));
+            } else {
+                assert_eq!(result.err(), Some(Error("imap-missing-uid-metadata")));
+            }
+            drop(s);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn reused_zero_epoch_uid_with_identical_bytes_and_new_date_never_stores() {
+        let raw = include_bytes!("../tests/fixtures/korean-multipart.eml");
+        let mut script = vec![login(), selection("SELECT", 0)];
+        script.extend(fetches(raw, ""));
+        let (mut s, task) = session(script).await;
+        assert_eq!(
+            verified_seen(
+                &mut s,
+                "INBOX",
+                0,
+                7,
+                &hash(raw),
+                INTERNAL_DATE - 1,
+                25_000_000
+            )
+            .await,
+            Err(Error("source-content-changed"))
+        );
+        drop(s);
+        task.await.unwrap();
+    }
+}
