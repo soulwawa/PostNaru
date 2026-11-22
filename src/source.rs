@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, secret},
+    config::{Config, app_password},
     error::{Error, Result},
     hash,
 };
@@ -46,10 +46,12 @@ pub struct Naver {
 
 impl Naver {
     pub fn new(config: &Config) -> Result<Self> {
-        let password = secret(&config.naver_password_file)?
-            .trim_end_matches(['\r', '\n'])
-            .to_owned();
-        if password.is_empty() || password.chars().any(char::is_control) {
+        let password = app_password(
+            config.naver_password_file.as_deref(),
+            "NAVER_APP_PASSWORD",
+            "naver-app-password-missing",
+        )?;
+        if password.is_empty() || password.len() > 16384 || password.chars().any(char::is_control) {
             return Err(Error("secret-invalid"));
         }
         Ok(Self {

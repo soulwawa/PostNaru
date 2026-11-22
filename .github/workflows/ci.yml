@@ -17,12 +17,15 @@ jobs:
         run: ./scripts/verify.sh
       - name: Build and test container persistence
         run: ./scripts/container-test.sh
-      - name: Validate both example configurations
+      - name: Validate the fresh-clone Compose configuration
         run: |
-          docker build --target runtime -t postnaru-ci:local .
-          docker run --rm --network none --entrypoint sh postnaru-ci:local -ec \
+          umask 077
+          cat > .env <<'ENV'
+          NAVER_EMAIL='synthetic@naver.com'
+          NAVER_APP_PASSWORD='synthetic#$naver'
+          GMAIL_EMAIL='synthetic@gmail.com'
+          GMAIL_APP_PASSWORD='aaaa bbbb cccc dddd'
+          ENV
+          docker compose run --build --rm bridge check-config
+          docker run --rm --network none --entrypoint sh postnaru:local -ec \
             'test -r /usr/share/doc/postnaru/LICENSE && test -r /usr/share/doc/postnaru/THIRD_PARTY_NOTICES.txt'
-          for config in config.example.toml config.imap.example.toml; do
-            docker run --rm --network none --read-only --cap-drop ALL \
-              -v "$PWD/$config:/etc/postnaru/config.toml:ro" postnaru-ci:local check-config
-          done

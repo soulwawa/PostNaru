@@ -7,7 +7,7 @@ services:
       target: runtime
     image: postnaru:local
     platform: linux/arm64
-    user: "${POSTNARU_UID:-10001}:${POSTNARU_GID:-10001}"
+    env_file: .env
     restart: "no"
     init: true
     read_only: true
@@ -19,11 +19,11 @@ services:
       core: 0
     stop_grace_period: 20s
     volumes:
-      - ./config.toml:/etc/postnaru/config.toml:ro
-      - ./state:/state
-      - ./secrets:/run/secrets:ro
+      - state:/state
     logging:
       driver: json-file
       options:
         max-size: 5m
         max-file: "2"
+volumes:
+  state:

@@ -44,8 +44,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     groupadd --gid 10001 postnaru && useradd --uid 10001 --gid 10001 --no-create-home postnaru && \
     install -d -m 0700 -o 10001 -g 10001 /state
 COPY --from=build /out/postnaru /usr/local/bin/postnaru
+COPY --chmod=0644 config.example.toml /etc/postnaru/config.toml
 COPY --chmod=0644 THIRD_PARTY_NOTICES.txt LICENSE /usr/share/doc/postnaru/
-RUN chmod 0755 /usr/share/doc/postnaru
+RUN chmod 0755 /etc/postnaru /usr/share/doc/postnaru
 USER 10001:10001
 VOLUME ["/state"]
 ENTRYPOINT ["postnaru"]

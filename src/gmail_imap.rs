@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, secret, valid_imap_label},
+    config::{Config, app_password, valid_imap_label},
     error::{Error, Result},
     gmail::{Destination, Message, owned},
     hash,
@@ -24,15 +24,12 @@ pub struct GmailImap {
 impl GmailImap {
     pub fn new(config: &Config) -> Result<Self> {
         config.validate()?;
-        let value = secret(
-            config
-                .gmail_password_file
-                .as_ref()
-                .ok_or(Error("gmail-password-missing"))?,
+        let value = app_password(
+            config.gmail_password_file.as_deref(),
+            "GMAIL_APP_PASSWORD",
+            "gmail-app-password-missing",
         )?;
-        let password = value
-            .trim_end_matches(['\r', '\n'])
-            .replace([' ', '\u{00a0}', '\u{202f}'], "");
+        let password = value.replace([' ', '\u{00a0}', '\u{202f}'], "");
         if password.len() != 16 || !password.bytes().all(|c| c.is_ascii_alphanumeric()) {
             return Err(Error("gmail-app-password-invalid"));
         }
@@ -830,8 +827,9 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let password = dir.path().join("password");
         let mut config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
-        config.gmail_transport = crate::config::GmailTransport::Imap;
-        config.gmail_oauth_file = Default::default();
+        config.naver_account = "synthetic@naver.com".into();
+        config.gmail_account = "synthetic@gmail.com".into();
+        config.naver_password_file = Some(dir.path().join("naver"));
         config.gmail_password_file = Some(password.clone());
         let grouped = "aaaa bbbb\u{00a0}cccc\u{202f}dddd\n";
         crate::config::private_write_new(&password, grouped.as_bytes()).unwrap();

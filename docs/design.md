@@ -1,6 +1,6 @@
 # 설계와 구현 결정
 
-현재 상태: 독립 Rust MVP와 Gmail API의 승인된 제한 실계정 시험 완료, 상시 운영 미실행. Gmail IMAP 대안은 별도 시험 경로로 추가했다. 경로별 실제 실행 결과는 [검증 기록](verification.md)에 둔다.
+현재 상태: 독립 Rust MVP와 Gmail API의 승인된 제한 실계정 시험 완료, 상시 운영 미실행. 새 설치의 기본 전송 방식은 Gmail IMAP이며 실제 계정 검증은 남아 있다. 경로별 실제 실행 결과는 [검증 기록](verification.md)에 둔다.
 
 ## 확정 계약과 기본값
 
@@ -10,7 +10,7 @@
 
 ## 선택
 
-`gmail_transport = "imap"`은 앱 비밀번호를 쓰는 시험 경로다. 생략 시 기존 `api`를 유지한다. Gmail의 `X-GM-EXT-1`, `X-GM-MSGID`, 특수 폴더 LIST 속성은 잠긴 async-imap의 기존 파서를 재사용하며 새 Rust 의존성은 없다. 기존 `Destination`과 엔진·상태 처리를 그대로 호출한다. 변경 범위는 설정/CLI 백엔드 선택, TLS 접속 함수 재사용, Gmail IMAP 구현과 wire 시험, 기존 canary의 백엔드 선택, 별도 준비 도구/Compose/문서다.
+기본 이미지는 `gmail_transport = "imap"` 설정을 사용한다. Compose가 `.env`에서 두 계정의 주소·앱 비밀번호를 전달한다. 기존 파일 기반 API 설정에서 전송 방식을 생략했을 때의 동작과 상태 결합은 보존한다. Gmail IMAP 구현은 기존 `Destination`과 엔진을 사용하며 Gmail 확장과 특수 폴더 속성은 async-imap으로 처리한다.
 
 IMAP은 앱 비밀번호로 로그인하며 OAuth JSON을 읽지 않는다. 계정은 IMAP LOGIN으로 확인하고 OAuth profile 주소를 조회하지 않는다. DB binding에는 `gmail-imap`을 넣어 기존 `gmail-api` 상태의 암묵적 재사용을 거부한다. 새 메일은 INBOX APPEND 뒤 같은 세션에서 작업 표식·원문 해시를 검증하고 그 UID에만 전용 라벨을 추가한다. 응답 유실·부분 성공은 재복사하지 않으며 라벨 부착이 확인되지 않으면 보류한다. 조회는 전체보관함/스팸/휴지통에서 영구 Gmail 메시지 ID를 찾고, 추가 직전·직후의 UIDNEXT 범위를 원문으로 확인하고, 복구는 기존 API와 같은 최근 시간 기준의 후보를 원문으로 재검증한다. 사용자 정의 헤더 검색에는 의존하지 않는다. 불확실한 라벨을 자동 복원하지 않는다. 특수 폴더 미노출은 중단한다. [시험 방법과 한계](gmail-imap-test.md).
 

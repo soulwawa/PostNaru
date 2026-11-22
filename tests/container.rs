@@ -8,9 +8,9 @@ fn config() -> postnaru::config::Config {
         folders: vec!["INBOX".into()],
         gmail_label: "PostNaru".into(),
         state_dir: dir(),
-        naver_password_file: dir().join("synthetic-password"),
-        gmail_oauth_file: dir().join("synthetic-oauth.json"),
-        gmail_transport: Default::default(),
+        naver_password_file: None,
+        gmail_oauth_file: PathBuf::new(),
+        gmail_transport: postnaru::config::GmailTransport::Imap,
         gmail_password_file: None,
         poll_seconds: 30,
         max_copies_per_cycle: 1,
@@ -47,22 +47,6 @@ fn seed() {
     postnaru::config::private_write_new(
         &dir.join("synthetic-config.toml"),
         toml::to_string(&config).unwrap().as_bytes(),
-    )
-    .unwrap();
-    postnaru::config::private_write_new(&config.naver_password_file, b"fake-test-password")
-        .unwrap();
-    let oauth = postnaru::gmail::Credentials {
-        client_id: "synthetic-client".into(),
-        client_secret: "synthetic-client-secret".into(),
-        refresh_token: "synthetic-refresh".into(),
-        scopes: postnaru::gmail::SCOPES
-            .iter()
-            .map(|s| s.to_string())
-            .collect(),
-    };
-    postnaru::config::private_write_new(
-        &config.gmail_oauth_file,
-        &serde_json::to_vec(&oauth).unwrap(),
     )
     .unwrap();
 }

@@ -21,12 +21,14 @@ pub enum GmailTransport {
 #[derive(Clone, Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
+    #[serde(default)]
     pub naver_account: String,
+    #[serde(default)]
     pub gmail_account: String,
     pub folders: Vec<String>,
     pub gmail_label: String,
     pub state_dir: PathBuf,
-    pub naver_password_file: PathBuf,
+    pub naver_password_file: Option<PathBuf>,
     #[serde(default)]
     pub gmail_transport: GmailTransport,
     #[serde(default)]
@@ -40,13 +42,33 @@ pub struct Config {
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
-        let c: Self =
+        let mut c: Self =
             toml::from_str(&fs::read_to_string(path)?).map_err(|_| Error("config-invalid"))?;
+        if c.uses_env_credentials() {
+            c.naver_account = required_env("NAVER_EMAIL", "naver-email-missing")?;
+            c.gmail_account = required_env("GMAIL_EMAIL", "gmail-email-missing")?;
+        }
         c.validate()?;
         Ok(c)
     }
+    pub fn uses_env_credentials(&self) -> bool {
+        self.gmail_transport == GmailTransport::Imap
+            && self.naver_password_file.is_none()
+            && self.gmail_password_file.is_none()
+    }
     pub fn validate(&self) -> Result<()> {
         let safe = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
+        let credential_files = self
+            .naver_password_file
+            .as_deref()
+            .is_some_and(Path::is_absolute)
+            && match self.gmail_transport {
+                GmailTransport::Api => self.gmail_oauth_file.is_absolute(),
+                GmailTransport::Imap => self
+                    .gmail_password_file
+                    .as_deref()
+                    .is_some_and(Path::is_absolute),
+            };
         if !safe(&self.naver_account)
             || !self.naver_account.ends_with("@naver.com")
             || !safe(&self.gmail_account)
@@ -64,17 +86,9 @@ impl Config {
             || self.max_message_bytes < 1024
             || self.max_message_bytes > 25_000_000
             || !self.state_dir.is_absolute()
-            || !self.naver_password_file.is_absolute()
-            || match self.gmail_transport {
-                GmailTransport::Api => !self.gmail_oauth_file.is_absolute(),
-                GmailTransport::Imap => {
-                    !self
-                        .gmail_password_file
-                        .as_ref()
-                        .is_some_and(|p| p.is_absolute())
-                        || !valid_imap_label(&self.gmail_label)
-                }
-            }
+            || (self.gmail_transport == GmailTransport::Imap
+                && !valid_imap_label(&self.gmail_label))
+            || !(self.uses_env_credentials() || credential_files)
         {
             return Err(Error("config-invalid"));
         }
@@ -115,6 +129,24 @@ pub fn secret(path: &Path) -> Result<String> {
     fs::read_to_string(path).map_err(Into::into)
 }
 
+fn required_env(key: &str, missing: &'static str) -> Result<String> {
+    std::env::var(key)
+        .ok()
+        .filter(|v| !v.is_empty())
+        .ok_or(Error(missing))
+}
+
+pub(crate) fn app_password(
+    path: Option<&Path>,
+    key: &str,
+    missing: &'static str,
+) -> Result<String> {
+    match path {
+        Some(path) => Ok(secret(path)?.trim_end_matches(['\r', '\n']).to_owned()),
+        None => required_env(key, missing),
+    }
+}
+
 pub fn private_write_new(path: &Path, bytes: &[u8]) -> Result<()> {
     use std::io::Write;
     let mut f = fs::OpenOptions::new()
@@ -134,7 +166,21 @@ mod tests {
 
     #[test]
     fn old_api_config_keeps_binding_and_imap_requires_its_own_secret_path() {
-        let mut config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        let mut config: Config = toml::from_str(
+            r#"
+            naver_account = "synthetic@naver.com"
+            gmail_account = "synthetic@gmail.com"
+            naver_password_file = "/private/naver"
+            gmail_oauth_file = "/private/oauth"
+            folders = ["INBOX"]
+            gmail_label = "PostNaru"
+            state_dir = "/state"
+            poll_seconds = 60
+            max_copies_per_cycle = 25
+            max_message_bytes = 25000000
+        "#,
+        )
+        .unwrap();
         config.validate().unwrap();
         let original = hash(
             format!(

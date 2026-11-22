@@ -2,31 +2,31 @@
 
 PostNaru는 활성화 이후 네이버에 도착한 메일을 Gmail 받은편지함에 복사하는 Rust 프로그램입니다. Gmail에서 그 메시지를 읽으면 대응하는 네이버 원본에도 읽음을 표시합니다. 자기 컴퓨터의 Docker에서 실행하며 메일을 중계하는 별도 서버는 필요하지 않습니다.
 
-| Gmail 연결 방식 | 준비할 것 | 확인한 범위 |
-| --- | --- | --- |
-| **IMAP · 앱 비밀번호** | 개인 Gmail의 2단계 인증과 앱 비밀번호 | 로컬 모의 서버 시험 통과. 실계정 복사·읽음 반영은 아직 검증 전 |
-| Gmail API · OAuth | 자신의 Google Cloud 프로젝트와 Desktop OAuth 클라이언트 | 실제 네이버 INBOX의 새 합성 메일 3건으로 복사·읽음 반영 확인 |
+## 클론 후 설정하기
 
-## 클론 후 Gmail 앱 비밀번호로 연결하기
+Docker Compose를 사용합니다. 두 메일 계정 모두 IMAP 앱 비밀번호로 연결합니다. 개인 Gmail에는 2단계 인증이 필요하고 네이버 메일에는 IMAP 사용을 허용해야 합니다. [네이버 IMAP 설정](https://help.naver.com/service/30029/contents/21344?lang=ko&osType=COMMONOS) · [네이버 앱 비밀번호](https://help.naver.com/service/5640/contents/8584?lang=ko&osType=COMMONOS) · [Google 앱 비밀번호](https://myaccount.google.com/apppasswords)
 
-Apple Silicon Mac의 Docker Desktop(Linux arm64 컨테이너), Docker Compose, Python 3.11 이상을 사용합니다. Rust는 Docker 안에서 빌드합니다.
+1. 새로 클론한 저장소 루트에서 `(umask 077; cp -n .env.example .env)`로 나만 읽고 쓸 수 있는 `.env`를 만듭니다.
+2. 편집기로 `.env`를 열고 아래 네 값을 작은따옴표 안에 채웁니다. 두 계정 모두 각각 발급한 **앱 비밀번호**를 사용합니다. Google이 네 글자씩 띄워 보여주면 공백까지 그대로 붙여넣으세요.
 
-1. 네이버 메일에서 IMAP을 허용하고 네이버 계정의 앱 비밀번호를 만듭니다. [네이버 설정 안내](https://help.naver.com/service/30029/contents/21344?lang=ko&osType=COMMONOS)
-2. Google 계정에서 2단계 인증을 켜고 PostNaru용 16자리 앱 비밀번호를 하나 만듭니다. 일부 회사·학교 계정과 고급 보호 계정에서는 발급이 제한됩니다. [앱 비밀번호 발급](https://myaccount.google.com/apppasswords) · [Google 안내](https://support.google.com/accounts/answer/185833?hl=ko)
-3. Mac의 Finder에서 저장소의 `scripts/prepare-imap-test.command`를 더블클릭합니다. 터미널을 사용한다면 저장소 루트에서 `python3 scripts/prepare-imap-test.py`를 실행해도 됩니다. 이미 저장한 계정 주소와 앱 비밀번호는 다시 묻지 않습니다.
-4. Google 앱 비밀번호가 `abcd efgh ijkl mnop`처럼 보이면 **공백까지 그대로 붙여넣고 Enter를 누르세요.** 입력 중에는 글자가 보이지 않습니다. 도구가 묶음 사이 공백을 제거하고 16자리를 확인합니다.
-
-준비 도구가 `secrets/`를 만들고 네이버 비밀번호는 `secrets/naver-password`, Gmail 비밀번호는 `secrets/gmail-app-password`에 저장합니다. 두 파일 모두 현재 사용자만 읽고 쓸 수 있습니다. `.env`에는 Docker 실행용 사용자·그룹 번호만 설정합니다.
-
-설정 후 저장소 루트에서 양쪽 연결을 한 번 확인합니다.
-
-```sh
-docker compose -f compose.imap-test.yaml run --build --rm imap-test check
+```dotenv
+NAVER_EMAIL=''
+NAVER_APP_PASSWORD=''
+GMAIL_EMAIL=''
+GMAIL_APP_PASSWORD=''
 ```
 
-`check` 결과에 `"read_only_check":"passed"`가 표시되면 양쪽 연결에 성공한 것입니다. 이 명령은 메일·라벨·읽음 상태를 바꾸거나 동기화를 시작하지 않습니다.
+3. 저장소 루트에서 연결을 한 번 확인합니다.
 
-실계정 없이 빌드·시험하려면 [기여 및 자동 시험](CONTRIBUTING.md)을, 실제 복사를 시험할 때는 [별도 메일함을 사용하는 절차](docs/gmail-imap-test.md)를 따르세요. Gmail API를 사용하려면 [OAuth 설정과 운영](docs/operations.md)을 참고하세요.
+```sh
+docker compose run --build --rm bridge check
+```
+
+`"read_only_check":"passed"`가 나오면 두 계정에 로그인해 메일함을 조회한 것입니다. `check`는 메일·라벨·읽음 상태를 바꾸지 않고 종료합니다. 외부 연결 없이 입력 형식만 검사하려면 마지막 명령의 `check`를 `check-config`로 바꾸세요. 새 설치에는 Google Cloud 설정이나 별도 입력 프로그램이 필요 없습니다.
+
+`.env`는 로컬에 평문으로 저장하며 Git과 이미지 빌드에서 제외됩니다. Docker 접근 권한이 있는 사용자는 실행 중인 컨테이너의 환경을 조회할 수 있으므로 실제 계정으로 실행한 `docker inspect`나 `docker compose config` 출력을 공유하지 마세요.
+
+앱 비밀번호 방식의 복사·읽음 반영은 로컬 모의 서버에서 검증했습니다. 이전 실계정 결과와 현재 시험 절차는 각각 별도로 기록했습니다. [검증 범위](docs/verification.md) · [제한된 실제 메일 시험](docs/gmail-imap-test.md) · [이전 Google Cloud 프로젝트 정리](docs/operations.md#이전-google-cloud-프로젝트-정리)
 
 ## 어떤 메일이 바뀌나요?
 

@@ -10,6 +10,10 @@ services:
     security_opt: [no-new-privileges:true]
     environment:
       POSTNARU_SYNTHETIC_STATE: /state
+      NAVER_EMAIL: synthetic@naver.com
+      NAVER_APP_PASSWORD: synthetic-naver
+      GMAIL_EMAIL: synthetic@gmail.com
+      GMAIL_APP_PASSWORD: aaaa bbbb cccc dddd
     volumes:
       - synthetic-state:/state
     command: [--ignored, --test-threads=1]

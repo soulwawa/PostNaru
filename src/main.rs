@@ -79,13 +79,17 @@ async fn execute(cli: Cli) -> Result<()> {
     let config = Config::load(&cli.config)?;
     match cli.command {
         Command::CheckConfig => {
+            if config.uses_env_credentials() {
+                Naver::new(&config)?;
+                Backend::new(&config)?;
+            }
             println!("{{\"config\":\"valid\"}}");
             Ok(())
         }
         Command::Check => {
+            let mut source = Naver::new(&config)?;
             let mut dest = Backend::new(&config)?;
             engine::check_identity(&mut dest, &config).await?;
-            let mut source = Naver::new(&config)?;
             let mut zero_uidvalidity_folders = 0;
             for name in &config.folders {
                 if source.snapshot(name).await?.epoch == 0 {

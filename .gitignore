@@ -5,9 +5,9 @@
 /backups/
 /.env
 /.env.*
+!/.env.example
 /config*.toml
 !/config.example.toml
-!/config.imap.example.toml
 client_secret*.json
 google-client.json
 gmail-oauth*.json

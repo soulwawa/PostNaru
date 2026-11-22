@@ -198,7 +198,7 @@ impl Rig {
             folders: vec!["INBOX".into()],
             gmail_label: "PostNaru".into(),
             state_dir: dir.path().join("state"),
-            naver_password_file: dir.path().join("password"),
+            naver_password_file: Some(dir.path().join("password")),
             gmail_oauth_file: dir.path().join("oauth"),
             gmail_transport: Default::default(),
             gmail_password_file: None,
@@ -692,7 +692,7 @@ async fn process_lock_config_check_and_backup_restore() {
             .unwrap()
     };
     assert!(run(&["check-config"]).status.success());
-    assert!(!r.config.naver_password_file.exists());
+    assert!(!r.config.naver_password_file.as_ref().unwrap().exists());
     let backup = r.dir.path().join("backup");
     assert!(
         run(&["backup", "--output", backup.to_str().unwrap()])

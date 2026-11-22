@@ -1,12 +1,8 @@
-# MVP: one Naver account → one Gmail account. This file contains no secrets.
-naver_account = "YOUR_NAVER_ID@naver.com"
-# Use the canonical address returned by Gmail profile, not a forwarding alias.
-gmail_account = "YOUR_GMAIL_ID@gmail.com"
+# The image includes these defaults. Set both accounts and app passwords in .env.
+gmail_transport = "imap"
 folders = ["INBOX"]
 gmail_label = "PostNaru"
 state_dir = "/state"
-naver_password_file = "/run/secrets/naver-password"
-gmail_oauth_file = "/run/secrets/gmail-oauth.json"
 poll_seconds = 60
 max_copies_per_cycle = 25
 max_message_bytes = 25000000
