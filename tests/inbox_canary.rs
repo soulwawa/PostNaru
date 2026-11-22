@@ -177,6 +177,7 @@ async fn guard_excludes_other_arrivals_and_rejects_changed_fixture_identity() {
             Ok(Snapshot {
                 epoch: 0,
                 next_uid: 15,
+                exists: 5,
             })
         }
         async fn uids(&mut self, _: &str, _: u32, _: u32, _: u32) -> Result<Vec<u32>> {

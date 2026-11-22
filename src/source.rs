@@ -15,6 +15,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub struct Snapshot {
     pub epoch: u32,
     pub next_uid: u32,
+    pub exists: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -116,7 +117,11 @@ pub(crate) fn imap_error(e: async_imap::error::Error) -> Error {
 fn snapshot(m: Mailbox) -> Result<Snapshot> {
     match (m.uid_validity, m.uid_next) {
         // Naver reports zero; preserve it, without treating missing UIDVALIDITY as zero.
-        (Some(epoch), Some(next_uid)) if next_uid > 0 => Ok(Snapshot { epoch, next_uid }),
+        (Some(epoch), Some(next_uid)) if next_uid > 0 => Ok(Snapshot {
+            epoch,
+            next_uid,
+            exists: m.exists,
+        }),
         _ => Err(Error("imap-missing-uid-metadata")),
     }
 }

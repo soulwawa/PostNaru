@@ -83,12 +83,23 @@ pub async fn cycle<S: Source, D: Destination>(
             }
             state.observe_uidnext(&folder, snapshot.next_uid)?;
             if snapshot.next_uid > folder.next_uid {
-                // Finite ranges avoid IMAP's n:* edge case and unbounded catch-up batches.
-                let end = (folder.next_uid.saturating_add(499)).min(snapshot.next_uid - 1);
+                const BATCH: u32 = 500;
+                // A small mailbox has at most EXISTS matches below its observed UIDNEXT,
+                // even when the assigned UIDs are far apart. Later arrivals are above this range.
+                let end = if snapshot.exists <= BATCH {
+                    snapshot.next_uid - 1
+                } else {
+                    folder
+                        .next_uid
+                        .saturating_add(BATCH - 1)
+                        .min(snapshot.next_uid - 1)
+                };
                 let uids = source
                     .uids(name, folder.epoch, folder.next_uid, end)
                     .await?;
-                if uids.iter().any(|uid| *uid < folder.next_uid || *uid > end) {
+                if uids.len() > snapshot.exists.min(BATCH) as usize
+                    || uids.iter().any(|uid| *uid < folder.next_uid || *uid > end)
+                {
                     return Err(Error("invalid-source-uids"));
                 }
                 state.enqueue(&folder, &uids, end + 1, now)?;

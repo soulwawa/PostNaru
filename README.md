@@ -26,7 +26,7 @@ docker compose run --build --rm bridge check
 
 `.env`는 로컬에 평문으로 저장하며 Git과 이미지 빌드에서 제외됩니다. Docker 접근 권한이 있는 사용자는 실행 중인 컨테이너의 환경을 조회할 수 있으므로 실제 계정으로 실행한 `docker inspect`나 `docker compose config` 출력을 공유하지 마세요.
 
-앱 비밀번호 방식의 복사·읽음 반영은 로컬 모의 서버에서 검증했습니다. 이전 실계정 결과와 현재 시험 절차는 각각 별도로 기록했습니다. [검증 범위](docs/verification.md) · [제한된 실제 메일 시험](docs/gmail-imap-test.md) · [이전 Google Cloud 프로젝트 정리](docs/operations.md#이전-google-cloud-프로젝트-정리)
+실제 두 계정에서 앱 비밀번호로 로그인해 네이버 전용 폴더의 새 시험 메일 2건을 Gmail에 복사했습니다. 한글 본문과 첨부가 일치했고, Gmail에서 읽은 한 건만 네이버에서도 읽음으로 바뀌었습니다. [검증 범위](docs/verification.md) · [제한된 실제 메일 시험](docs/gmail-imap-test.md) · [이전 Google Cloud 프로젝트 정리](docs/operations.md#이전-google-cloud-프로젝트-정리)
 
 ## 어떤 메일이 바뀌나요?
 

@@ -47,10 +47,15 @@ impl Source for FakeSource {
             return Err(e);
         }
         let (epoch, next_uid) = *self.folders.entry(folder.into()).or_insert((1, 1));
+        let exists = self.mail.keys().filter(|(name, _)| name == folder).count() as u32;
         if let Some(mail) = self.after_snapshot.take() {
             self.add(folder, mail);
         }
-        Ok(Snapshot { epoch, next_uid })
+        Ok(Snapshot {
+            epoch,
+            next_uid,
+            exists,
+        })
     }
     async fn uids(&mut self, folder: &str, epoch: u32, start: u32, end: u32) -> Result<Vec<u32>> {
         self.check(folder, epoch)?;
@@ -579,14 +584,30 @@ async fn zero_epoch_new_mail_and_one_way_read_survive_restart() {
 }
 
 #[tokio::test]
+async fn sparse_uids_in_a_small_mailbox_are_discovered_in_one_cycle() {
+    let mut r = Rig::with_epoch(0).await;
+    r.source.folders.get_mut("INBOX").unwrap().1 = 80_000;
+    r.source.add("INBOX", mail(false, START + 1));
+    r.source.add("INBOX", mail(false, START + 2));
+    r.source.after_snapshot = Some(mail(false, START + 3));
+    assert_eq!(r.cycle(START + 4).await.unwrap().copied, 2);
+    assert_eq!(r.state.folder("INBOX").unwrap().unwrap().next_uid, 80_002);
+    assert_eq!(r.cycle(START + 5).await.unwrap().copied, 1);
+}
+
+#[tokio::test]
 async fn uidnext_regression_above_discovery_cursor_blocks_writes_after_restart() {
     for epoch in [0, 1] {
         let mut r = Rig::with_epoch(epoch).await;
         r.source.add("INBOX", mail(false, START + 1));
-        r.source.folders.get_mut("INBOX").unwrap().1 = 1000;
+        r.source.folders.get_mut("INBOX").unwrap().1 = 502;
+        for _ in 0..499 {
+            r.source.add("INBOX", mail(false, START + 1));
+        }
         r.cycle(START + 2).await.unwrap();
         assert_eq!(r.state.folder("INBOX").unwrap().unwrap().next_uid, 502);
         r.reopen();
+        r.source.mail.retain(|(_, uid), _| *uid < 900);
         r.source.folders.get_mut("INBOX").unwrap().1 = 900;
         r.source.add("INBOX", mail(false, START + 3));
         r.gmail.mail.get_mut("new1").unwrap().seen = true;
