@@ -5,6 +5,7 @@ use crate::{
 };
 use async_imap::{
     Session,
+    imap_proto::{AttributeValue, Response, Status},
     types::{Flag, Mailbox},
 };
 use futures_util::TryStreamExt;
@@ -27,6 +28,15 @@ pub struct Mail {
 
 pub trait Source {
     async fn snapshot(&mut self, folder: &str) -> Result<Snapshot>;
+    /// Visit pre-activation UIDs and receive times, returning the UIDNEXT observed during the scan.
+    async fn history(
+        &mut self,
+        _folder: &str,
+        _boundary: Snapshot,
+        _visit: impl FnMut(u32, i64) -> Result<()>,
+    ) -> Result<u32> {
+        Err(Error("initial-import-unsupported"))
+    }
     async fn uids(&mut self, folder: &str, epoch: u32, start: u32, end: u32) -> Result<Vec<u32>>;
     async fn fetch(&mut self, folder: &str, epoch: u32, uid: u32) -> Result<Option<Mail>>;
     async fn add_seen(
@@ -131,7 +141,7 @@ async fn select<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     folder: &str,
     epoch: u32,
     writable: bool,
-) -> Result<()> {
+) -> Result<Snapshot> {
     let m = if writable {
         s.select(folder).await
     } else {
@@ -141,10 +151,85 @@ async fn select<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     if writable && !m.permanent_flags.is_empty() && !m.permanent_flags.contains(&Flag::Seen) {
         return Err(Error("seen-not-permanent"));
     }
-    if snapshot(m)?.epoch != epoch {
+    let selected = snapshot(m)?;
+    if selected.epoch != epoch {
         return Err(Error("uidvalidity-changed"));
     }
-    Ok(())
+    Ok(selected)
+}
+
+async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<S>,
+    folder: &str,
+    boundary: Snapshot,
+    mut visit: impl FnMut(u32, i64) -> Result<()>,
+) -> Result<u32> {
+    let current = timed(select(session, folder, boundary.epoch, false)).await?;
+    if current.next_uid < boundary.next_uid {
+        return Err(Error("uidnext-regressed"));
+    }
+    if boundary.next_uid <= 1 || current.exists == 0 {
+        return Ok(current.next_uid);
+    }
+    // The high-level FETCH stream ends on both OK and NO. Only a tagged OK seals the list.
+    let command = timed(async {
+        session
+            .run_command(format!(
+                "UID FETCH 1:{} (UID FLAGS INTERNALDATE)",
+                boundary.next_uid - 1
+            ))
+            .await
+            .map_err(imap_error)
+    })
+    .await?;
+    loop {
+        let row = timed(async { session.read_response().await.map_err(|_| Error("network")) })
+            .await?
+            .ok_or(Error("network"))?;
+        match row.parsed() {
+            Response::Done { tag, status, .. } if tag == &command => {
+                return if *status == Status::Ok {
+                    Ok(current.next_uid)
+                } else {
+                    Err(Error("imap-rejected"))
+                };
+            }
+            Response::Data {
+                status: Status::Bye,
+                ..
+            } => return Err(Error("network")),
+            Response::Fetch(_, attrs) => {
+                if let Some((uid, received)) = history_entry(attrs, boundary.next_uid)? {
+                    visit(uid, received)?;
+                }
+            }
+            _ => (),
+        }
+    }
+}
+
+fn history_entry(attrs: &[AttributeValue<'_>], next_uid: u32) -> Result<Option<(u32, i64)>> {
+    let (mut uid, mut date, mut deleted) = (None, None, None);
+    for attr in attrs {
+        match attr {
+            AttributeValue::Uid(value) => uid = Some(*value),
+            AttributeValue::InternalDate(value) => date = Some(value.as_ref()),
+            AttributeValue::Flags(flags) => {
+                deleted = Some(flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")))
+            }
+            _ => (),
+        }
+    }
+    let uid = uid
+        .filter(|&uid| uid > 0 && uid < next_uid)
+        .ok_or(Error("invalid-source-uids"))?;
+    if deleted.ok_or(Error("imap-missing-flags"))? {
+        return Ok(None);
+    }
+    let date = date.ok_or(Error("imap-missing-date"))?;
+    let received = chrono::DateTime::parse_from_str(date.trim(), "%d-%b-%Y %H:%M:%S %z")
+        .map_err(|_| Error("imap-missing-date"))?;
+    Ok(Some((uid, received.timestamp())))
 }
 
 async fn fetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -233,6 +318,15 @@ impl Source for Naver {
         })
         .await
     }
+    async fn history(
+        &mut self,
+        folder: &str,
+        boundary: Snapshot,
+        visit: impl FnMut(u32, i64) -> Result<()>,
+    ) -> Result<u32> {
+        let mut session = timed(self.connect()).await?;
+        history_metadata(&mut session, folder, boundary, visit).await
+    }
     async fn uids(&mut self, folder: &str, epoch: u32, start: u32, end: u32) -> Result<Vec<u32>> {
         timed(async {
             let mut s = self.connect().await?;
@@ -294,6 +388,12 @@ mod tests {
     async fn session(
         script: Vec<(String, Vec<u8>)>,
     ) -> (Session<TcpStream>, tokio::task::JoinHandle<()>) {
+        session_ending(script, Some("OK complete")).await
+    }
+    async fn session_ending(
+        script: Vec<(String, Vec<u8>)>,
+        last_status: Option<&'static str>,
+    ) -> (Session<TcpStream>, tokio::task::JoinHandle<()>) {
         let server = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = server.local_addr().unwrap();
         let task = tokio::spawn(async move {
@@ -304,15 +404,22 @@ mod tests {
                 .write_all(b"* OK synthetic IMAP\r\n")
                 .await
                 .unwrap();
-            for (expected, reply) in script {
+            let mut script = script.into_iter().peekable();
+            while let Some((expected, reply)) = script.next() {
                 let mut line = String::new();
                 socket.read_line(&mut line).await.unwrap();
                 let (tag, command) = line.trim_end().split_once(' ').unwrap();
                 assert_eq!(command, expected);
                 socket.get_mut().write_all(&reply).await.unwrap();
+                let status = if script.peek().is_some() {
+                    Some("OK complete")
+                } else {
+                    last_status
+                };
+                let Some(status) = status else { return };
                 socket
                     .get_mut()
-                    .write_all(format!("{tag} OK complete\r\n").as_bytes())
+                    .write_all(format!("{tag} {status}\r\n").as_bytes())
                     .await
                     .unwrap();
             }
@@ -349,6 +456,71 @@ mod tests {
                 reply,
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn history_reads_only_metadata_below_the_original_uid_boundary() {
+        let mut examined = selection("EXAMINE", 0);
+        examined.1 =
+            b"* 3 EXISTS\r\n* OK [UIDVALIDITY 0] epoch\r\n* OK [UIDNEXT 15] next\r\n".to_vec();
+        let (mut s, task) = session(vec![
+            login(), examined,
+            ("UID FETCH 1:7 (UID FLAGS INTERNALDATE)".into(),
+             b"* 1 FETCH (UID 2 FLAGS (\\Deleted) INTERNALDATE \"12-Nov-2026 10:00:00 +0900\")\r\n* 2 FETCH (UID 7 FLAGS () INTERNALDATE \"12-Nov-2026 10:00:00 +0900\")\r\n".to_vec()),
+        ]).await;
+        let boundary = Snapshot {
+            epoch: 0,
+            next_uid: 8,
+            exists: 2,
+        };
+        let mut selected = Vec::new();
+        history_metadata(&mut s, "INBOX", boundary, |uid, received| {
+            selected.push((uid, received));
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(selected, [(7, INTERNAL_DATE)]);
+        drop(s);
+        task.await.unwrap();
+
+        let (mut s, task) = session(vec![login(), selection("EXAMINE", 0)]).await;
+        let regressed = Snapshot {
+            next_uid: 9,
+            ..boundary
+        };
+        assert_eq!(
+            history_metadata(&mut s, "INBOX", regressed, |_, _| unreachable!()).await,
+            Err(Error("uidnext-regressed"))
+        );
+        drop(s);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incomplete_history_is_rejected_even_after_valid_rows() {
+        for (ending, error) in [(Some("NO unavailable"), "imap-rejected"), (None, "network")] {
+            let (mut s, task) = session_ending(vec![
+                login(), selection("EXAMINE", 0),
+                ("UID FETCH 1:7 (UID FLAGS INTERNALDATE)".into(),
+                 b"* 1 FETCH (UID 7 FLAGS () INTERNALDATE \"12-Nov-2026 10:00:00 +0900\")\r\n".to_vec()),
+            ], ending).await;
+            let boundary = Snapshot {
+                epoch: 0,
+                next_uid: 8,
+                exists: 1,
+            };
+            let mut rows = 0;
+            let result = history_metadata(&mut s, "INBOX", boundary, |_, _| {
+                rows += 1;
+                Ok(())
+            })
+            .await;
+            assert_eq!(rows, 1);
+            assert_eq!(result, Err(Error(error)));
+            drop(s);
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]

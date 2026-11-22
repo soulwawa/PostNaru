@@ -1,5 +1,5 @@
 use crate::{
-    config::Config,
+    config::{Config, InitialImport},
     error::{Error, Result},
     gmail::{Destination, marked, owned},
     hash,
@@ -8,7 +8,10 @@ use crate::{
 };
 use rusqlite::params;
 use serde::Serialize;
-use std::collections::HashSet;
+use std::{
+    cmp::Reverse,
+    collections::{BinaryHeap, HashSet},
+};
 
 #[derive(Default, Serialize)]
 pub struct Report {
@@ -48,10 +51,59 @@ pub async fn activate<S: Source>(
     config: &Config,
     now: i64,
 ) -> Result<()> {
-    for folder in &config.folders {
-        add_folder(state, source, folder, now).await?;
+    let tx = state.db.unchecked_transaction()?;
+    if state.get("active")?.as_deref() != Some("0") {
+        return Err(Error("state-already-exists"));
     }
-    state.set("active", "1")
+    let mut boundaries = Vec::with_capacity(config.folders.len());
+    for name in &config.folders {
+        let boundary = source.snapshot(name).await?;
+        state.add_folder(name, boundary.epoch, boundary.next_uid, now)?;
+        boundaries.push((name, boundary));
+    }
+    let earliest = match config.initial_import {
+        InitialImport::NewOnly => None,
+        InitialImport::Count(_) => Some(i64::MIN),
+        InitialImport::Days(days) => Some(now.saturating_sub(i64::from(days) * 86_400)),
+        InitialImport::Since(timestamp) => Some(timestamp),
+    };
+    if let Some(earliest) = earliest.filter(|&t| t <= now) {
+        // Keep only the newest N across all folders. Date selections stream straight to SQLite.
+        let mut latest = BinaryHeap::new();
+        for (index, &(name, boundary)) in boundaries.iter().enumerate() {
+            if boundary.exists == 0 || boundary.next_uid <= 1 {
+                continue;
+            }
+            let observed_next = source
+                .history(name, boundary, |uid, received| {
+                    if uid == 0 || uid >= boundary.next_uid {
+                        return Err(Error("invalid-source-uids"));
+                    }
+                    if !(earliest..=now).contains(&received) {
+                        return Ok(());
+                    }
+                    if let InitialImport::Count(n) = config.initial_import {
+                        latest.push(Reverse((received, uid, index)));
+                        if latest.len() > n as usize {
+                            latest.pop();
+                        }
+                    } else {
+                        state.enqueue_initial(name, boundary.epoch, uid, received, now)?;
+                    }
+                    Ok(())
+                })
+                .await?;
+            let folder = state.folder(name)?.ok_or(Error("state-corrupt"))?;
+            state.observe_uidnext(&folder, observed_next)?;
+        }
+        for Reverse((received, uid, index)) in latest.into_sorted_vec() {
+            let (name, boundary) = boundaries[index];
+            state.enqueue_initial(name, boundary.epoch, uid, received, now)?;
+        }
+    }
+    state.set("active", "1")?;
+    tx.commit()?;
+    Ok(())
 }
 
 pub async fn cycle<S: Source, D: Destination>(
@@ -123,7 +175,7 @@ pub async fn cycle<S: Source, D: Destination>(
         }
     }
 
-    let jobs = state.jobs("stage IN ('pending','prepared','in_flight')", now)?;
+    let jobs = state.due_copies(&checked_folders, now, max_copies)?;
     let mut dispatched = 0;
     let mut destination_limited = false;
     for job in jobs {
@@ -300,12 +352,18 @@ async fn copy<S: Source, D: Destination>(
         return Err(Error("message-too-large"));
     }
     let digest = hash(&mail.raw);
-    if !job.digest.is_empty()
-        && (job.digest != digest || job.internal_date != Some(mail.internal_date))
-    {
+    if !job.digest.is_empty() && job.digest != digest {
         return Err(Error("source-content-changed"));
     }
-    if mail.internal_date <= folder.activated {
+    // Initial-import jobs have an observed receive time before their first fetch.
+    // Ordinary jobs only acquire one after passing the activation boundary below.
+    if let Some(expected) = job.internal_date {
+        if expected != mail.internal_date {
+            return Err(Error("source-content-changed"));
+        }
+    } else if !job.digest.is_empty() {
+        return Err(Error("source-content-changed"));
+    } else if mail.internal_date <= folder.activated {
         return Err(Error("ambiguous-arrival"));
     }
     let collisions: i64 = state.db.query_row(

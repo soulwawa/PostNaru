@@ -131,7 +131,7 @@ async fn execute(cli: Cli) -> Result<()> {
             let mut dest = Backend::new(&config)?;
             engine::check_identity(&mut dest, &config).await?;
             let mut source = Naver::new(&config)?;
-            let state = State::create(&config.state_dir, &config.binding())?;
+            let state = State::for_activation(&config.state_dir, &config.binding())?;
             engine::activate(&state, &mut source, &config, now()).await?;
             println!("{{\"activation\":\"saved\",\"remote_writes\":0}}");
             Ok(())

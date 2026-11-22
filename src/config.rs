@@ -2,6 +2,7 @@ use crate::{
     error::{Error, Result},
     hash,
 };
+use chrono::NaiveDate;
 use serde::Deserialize;
 use std::{
     collections::HashSet,
@@ -16,6 +17,51 @@ pub enum GmailTransport {
     #[default]
     Api,
     Imap,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum InitialImport {
+    #[default]
+    NewOnly,
+    Count(u32),
+    Days(u32),
+    Since(i64),
+}
+
+impl std::str::FromStr for InitialImport {
+    type Err = Error;
+
+    fn from_str(value: &str) -> Result<Self> {
+        let value = value.trim();
+        if value.is_empty() {
+            return Ok(Self::NewOnly);
+        }
+        let invalid = Error("initial-import-invalid");
+        let (mode, arg) = value.split_once(':').ok_or(invalid)?;
+        match mode {
+            "count" | "days" => {
+                let n: u32 = arg.parse().map_err(|_| invalid)?;
+                if n == 0 || !arg.bytes().all(|b| b.is_ascii_digit()) {
+                    return Err(invalid);
+                }
+                Ok(if mode == "count" {
+                    Self::Count(n)
+                } else {
+                    Self::Days(n)
+                })
+            }
+            "since" => {
+                let date = NaiveDate::parse_from_str(arg, "%Y-%m-%d").map_err(|_| invalid)?;
+                if arg.len() != 10 || date.to_string() != arg {
+                    return Err(invalid);
+                }
+                // The public date format denotes midnight in Korea (UTC+09:00).
+                let midnight = date.and_hms_opt(0, 0, 0).ok_or(invalid)?;
+                Ok(Self::Since(midnight.and_utc().timestamp() - 9 * 3600))
+            }
+            _ => Err(invalid),
+        }
+    }
 }
 
 #[derive(Clone, Deserialize, serde::Serialize)]
@@ -38,12 +84,19 @@ pub struct Config {
     pub poll_seconds: u64,
     pub max_copies_per_cycle: usize,
     pub max_message_bytes: usize,
+    #[serde(skip)]
+    pub initial_import: InitialImport,
 }
 
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let mut c: Self =
             toml::from_str(&fs::read_to_string(path)?).map_err(|_| Error("config-invalid"))?;
+        match std::env::var("INITIAL_IMPORT") {
+            Ok(value) => c.initial_import = value.parse()?,
+            Err(std::env::VarError::NotPresent) => (),
+            Err(std::env::VarError::NotUnicode(_)) => return Err(Error("initial-import-invalid")),
+        }
         if c.uses_env_credentials() {
             c.naver_account = required_env("NAVER_EMAIL", "naver-email-missing")?;
             c.gmail_account = required_env("GMAIL_EMAIL", "gmail-email-missing")?;

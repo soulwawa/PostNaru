@@ -65,6 +65,23 @@ impl Source for FakeSource {
             .filter_map(|(f, u)| (f == folder && *u >= start && *u <= end).then_some(*u))
             .collect())
     }
+    async fn history(
+        &mut self,
+        folder: &str,
+        boundary: Snapshot,
+        mut visit: impl FnMut(u32, i64) -> Result<()>,
+    ) -> Result<u32> {
+        self.check(folder, boundary.epoch)?;
+        for ((name, uid), mail) in &self.mail {
+            if name == folder && *uid < boundary.next_uid {
+                if self.fail_fetch_uid == Some(*uid) {
+                    return Err(Error("network"));
+                }
+                visit(*uid, mail.internal_date)?;
+            }
+        }
+        Ok(self.folders[folder].1)
+    }
     async fn fetch(&mut self, folder: &str, epoch: u32, uid: u32) -> Result<Option<Mail>> {
         self.check(folder, epoch)?;
         if self.fail_fetch_uid == Some(uid) {
@@ -196,6 +213,13 @@ impl Rig {
         Self::with_epoch(1).await
     }
     async fn with_epoch(epoch: u32) -> Self {
+        let mut r = Self::inactive();
+        r.source.add("INBOX", mail(false, START - 500));
+        r.source.folders.get_mut("INBOX").unwrap().0 = epoch;
+        r.activate(START).await.unwrap();
+        r
+    }
+    fn inactive() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
             naver_account: "synthetic@naver.com".into(),
@@ -210,22 +234,20 @@ impl Rig {
             poll_seconds: 60,
             max_copies_per_cycle: 25,
             max_message_bytes: 25_000_000,
+            initial_import: Default::default(),
         };
         state::prepare_dir(&config.state_dir).unwrap();
         let state = State::create(&config.state_dir, &config.binding()).unwrap();
-        let mut source = FakeSource::default();
-        source.add("INBOX", mail(false, START - 500));
-        source.folders.get_mut("INBOX").unwrap().0 = epoch;
-        engine::activate(&state, &mut source, &config, START)
-            .await
-            .unwrap();
         Self {
             dir,
             config,
             state,
-            source,
+            source: FakeSource::default(),
             gmail: FakeGmail::default(),
         }
+    }
+    async fn activate(&mut self, time: i64) -> Result<()> {
+        engine::activate(&self.state, &mut self.source, &self.config, time).await
     }
     async fn cycle(&mut self, time: i64) -> Result<engine::Report> {
         engine::cycle(
@@ -234,7 +256,7 @@ impl Rig {
             &mut self.gmail,
             &self.config,
             time,
-            25,
+            self.config.max_copies_per_cycle,
         )
         .await
     }
@@ -251,6 +273,122 @@ impl Rig {
     fn reopen(&mut self) {
         self.state = State::open(&self.config.state_dir, &self.config.binding(), false).unwrap();
     }
+}
+
+#[tokio::test]
+async fn initial_count_is_global_and_resumes_with_new_mail_and_read_sync() {
+    let mut r = Rig::inactive();
+    r.config.initial_import = "count:2".parse().unwrap();
+    r.config.max_copies_per_cycle = 1;
+    r.config.folders.push("Lists".into());
+    r.source.add("INBOX", mail(false, START - 1));
+    // This larger UID is an older delivery. The two latest are in different folders.
+    r.source.add("INBOX", mail(false, START - 50));
+    r.source.folders.get_mut("INBOX").unwrap().0 = 0;
+    r.source.add("Lists", mail(true, START - 2));
+    r.source.add("Lists", mail(false, START - 3));
+    r.source.after_snapshot = Some(mail(false, START + 1));
+    r.activate(START).await.unwrap();
+    assert_eq!(r.count("copies", "stage='pending'"), 2);
+    assert_eq!(r.count("copies", "uid=2"), 0);
+    assert!(r.gmail.mail.is_empty() && r.source.writes.is_empty());
+
+    assert_eq!(r.cycle(START + 2).await.unwrap().copied, 1);
+    assert_eq!(
+        r.count("copies", "folder='INBOX' AND uid=3 AND stage='done'"),
+        1
+    );
+    assert_eq!(r.cycle(START + 3).await.unwrap().copied, 1);
+    assert_eq!(
+        r.count("copies", "folder='INBOX' AND uid=1 AND gmail_id='new2'"),
+        1
+    );
+    r.reopen();
+    r.config.initial_import = "count:100".parse().unwrap();
+    assert!(!r.gmail.mail["new2"].seen);
+    r.gmail.mail.get_mut("new2").unwrap().seen = true;
+    let report = r.cycle(START + 4).await.unwrap();
+    assert_eq!(
+        (report.copied, report.read_events, report.problems),
+        (1, 1, 0)
+    );
+    assert!(r.gmail.mail["new3"].seen);
+    assert_eq!(r.source.writes, [("INBOX".to_owned(), 1)]);
+    assert_eq!(r.cycle(START + 100).await.unwrap().copied, 0);
+    assert_eq!(r.count("copies", "stage='done'"), 3);
+}
+
+#[tokio::test]
+async fn history_keeps_the_uidnext_seen_while_reading_metadata() {
+    let mut r = Rig::inactive();
+    r.config.initial_import = "count:1".parse().unwrap();
+    r.source.add("INBOX", mail(false, START - 10));
+    r.source.folders.get_mut("INBOX").unwrap().0 = 0;
+    r.source.after_snapshot = Some(mail(false, START + 1));
+    r.activate(START).await.unwrap();
+    r.reopen();
+    r.source.mail.remove(&("INBOX".into(), 2));
+    r.source.folders.get_mut("INBOX").unwrap().1 = 2;
+    let report = r.cycle(START + 2).await.unwrap();
+    assert_eq!((report.copied, report.problems), (0, 1));
+    assert!(r.state.folder("INBOX").unwrap().unwrap().blocked);
+    assert!(r.gmail.mail.is_empty());
+}
+
+#[tokio::test]
+async fn initial_dates_include_exact_received_boundaries_and_are_frozen() {
+    let midnight_kst = 1_793_458_800; // 2026-11-01 00:00 +09:00
+    for (option, lower) in [
+        ("days:2", START - 2 * 86_400),
+        ("since:2026-11-01", midnight_kst),
+    ] {
+        let mut r = Rig::inactive();
+        r.config.initial_import = option.parse().unwrap();
+        for date in [lower - 1, lower, lower + 1, START, START + 1] {
+            r.source.add("INBOX", mail(false, date));
+        }
+        r.activate(START).await.unwrap();
+        assert_eq!(r.count("copies", "1=1"), 3);
+        r.reopen();
+        assert_eq!(r.cycle(START + 31 * 86_400).await.unwrap().copied, 3);
+        assert_eq!(r.count("copies", "uid IN (2,3,4) AND stage='done'"), 3);
+        // A later UID with an old receive date still goes through the ordinary arrival guard.
+        r.source.add("INBOX", mail(false, lower + 2));
+        assert_eq!(r.cycle(START + 32 * 86_400).await.unwrap().problems, 1);
+        assert_eq!(r.count("copies", "uid=6 AND error='ambiguous-arrival'"), 1);
+    }
+}
+
+#[tokio::test]
+async fn failed_initial_scan_rolls_back_and_changed_historical_source_is_held() {
+    let mut r = Rig::inactive();
+    r.config.initial_import = "days:1".parse().unwrap();
+    r.source.add("INBOX", mail(false, START - 10));
+    r.source.add("INBOX", mail(false, START - 20));
+    r.source.fail_fetch_uid = Some(2);
+    assert_eq!(r.activate(START).await, Err(Error("network")));
+    assert!(r.state.folder("INBOX").unwrap().is_none());
+    assert_eq!(r.count("copies", "1=1"), 0);
+    assert!(State::open(&r.config.state_dir, &r.config.binding(), false).is_err());
+    r.state = State::for_activation(&r.config.state_dir, &r.config.binding()).unwrap();
+    r.source.fail_fetch_uid = None;
+    r.activate(START + 1).await.unwrap();
+    assert!(State::for_activation(&r.config.state_dir, &r.config.binding()).is_err());
+    r.source
+        .mail
+        .get_mut(&("INBOX".into(), 1))
+        .unwrap()
+        .internal_date += 1;
+    let report = r.cycle(START + 2).await.unwrap();
+    assert_eq!((report.copied, report.problems), (1, 1));
+    assert_eq!(
+        r.count(
+            "copies",
+            "uid=1 AND stage='held' AND error='source-content-changed'"
+        ),
+        1
+    );
+    assert!(r.source.writes.is_empty());
 }
 
 #[tokio::test]

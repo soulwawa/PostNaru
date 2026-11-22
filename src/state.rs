@@ -5,6 +5,7 @@ use crate::{
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
 use std::{
+    collections::HashSet,
     fs::{self, File, OpenOptions},
     os::unix::fs::{OpenOptionsExt, PermissionsExt},
     path::Path,
@@ -120,6 +121,35 @@ impl State {
     }
 
     pub fn open(dir: &Path, binding: &str, readonly: bool) -> Result<Self> {
+        let state = Self::open_checked(dir, binding, readonly)?;
+        if state.get("active")?.as_deref() != Some("1") {
+            return Err(Error("activation-incomplete"));
+        }
+        Ok(state)
+    }
+
+    pub fn for_activation(dir: &Path, binding: &str) -> Result<Self> {
+        if !dir.join("postnaru.db").exists() {
+            return Self::create(dir, binding);
+        }
+        let state = Self::open_checked(dir, binding, false)?;
+        match state.get("active")?.as_deref() {
+            Some("1") => return Err(Error("state-already-exists")),
+            Some("0") => (),
+            _ => return Err(Error("state-corrupt")),
+        }
+        // Only an empty, rolled-back activation may be retried. Preserve older partial states.
+        let occupied: bool = state.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM folders) OR EXISTS(SELECT 1 FROM copies) OR EXISTS(SELECT 1 FROM events)",
+            [], |r| r.get(0),
+        )?;
+        if occupied {
+            return Err(Error("activation-incomplete"));
+        }
+        Ok(state)
+    }
+
+    fn open_checked(dir: &Path, binding: &str, readonly: bool) -> Result<Self> {
         if !dir.join("identity").is_file() || !dir.join("postnaru.db").is_file() {
             return Err(Error("state-missing-restore-required"));
         }
@@ -142,9 +172,6 @@ impl State {
         }
         if state.get("binding")?.as_deref() != Some(binding) {
             return Err(Error("account-or-label-changed"));
-        }
-        if state.get("active")?.as_deref() != Some("1") {
-            return Err(Error("activation-incomplete"));
         }
         if !readonly {
             state
@@ -225,10 +252,41 @@ impl State {
         tx.commit()?;
         Ok(())
     }
+    pub fn enqueue_initial(
+        &self,
+        folder: &str,
+        epoch: u32,
+        uid: u32,
+        received: i64,
+        now: i64,
+    ) -> Result<()> {
+        self.db.prepare_cached(
+            "INSERT INTO copies(folder,epoch,uid,operation,created,internal_date) VALUES(?,?,?,?,?,?)"
+        )?.execute(params![folder, epoch, uid, uuid::Uuid::new_v4().to_string(), now, received])?;
+        Ok(())
+    }
     pub fn jobs(&self, condition: &str, now: i64) -> Result<Vec<Job>> {
-        let mut stmt = self.db.prepare(&format!("SELECT id,folder,epoch,uid,operation,stage,digest,initial_seen,gmail_id,last_seen,created,attempts,internal_date FROM copies WHERE ({condition}) AND retry_at<=? ORDER BY id"))?;
+        self.query_jobs(
+            &format!("WHERE ({condition}) AND retry_at<=? ORDER BY id"),
+            [now],
+        )
+    }
+    pub fn due_copies(&self, folders: &HashSet<&str>, now: i64, limit: usize) -> Result<Vec<Job>> {
+        let mut jobs = self.jobs("stage='in_flight'", now)?;
+        for folder in folders {
+            jobs.extend(self.query_jobs(
+                "WHERE folder=? AND retry_at<=? AND stage IN ('pending','prepared')
+                 ORDER BY (stage='pending' AND internal_date IS NOT NULL),id LIMIT ?",
+                params![folder, now, i64::try_from(limit).unwrap_or(i64::MAX)],
+            )?);
+        }
+        jobs.sort_by_key(|j| (j.stage == "pending" && j.internal_date.is_some(), j.id));
+        Ok(jobs)
+    }
+    fn query_jobs(&self, clause: &str, params: impl rusqlite::Params) -> Result<Vec<Job>> {
+        let mut stmt = self.db.prepare_cached(&format!("SELECT id,folder,epoch,uid,operation,stage,digest,initial_seen,gmail_id,last_seen,created,attempts,internal_date FROM copies {clause}"))?;
         Ok(stmt
-            .query_map([now], |r| {
+            .query_map(params, |r| {
                 Ok(Job {
                     id: r.get(0)?,
                     folder: r.get(1)?,

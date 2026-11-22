@@ -12,6 +12,23 @@ fn imap_setup_uses_both_env_accounts_and_passwords_without_contacting_mailboxes(
         ("GMAIL_EMAIL", "", Some("gmail-email-missing")),
         ("NAVER_APP_PASSWORD", "", Some("naver-app-password-missing")),
         ("GMAIL_APP_PASSWORD", "", Some("gmail-app-password-missing")),
+        ("INITIAL_IMPORT", "", None),
+        ("INITIAL_IMPORT", "count:1", None),
+        ("INITIAL_IMPORT", "days:30", None),
+        ("INITIAL_IMPORT", "since:2028-02-29", None),
+        ("INITIAL_IMPORT", "count:0", Some("initial-import-invalid")),
+        ("INITIAL_IMPORT", "days:-1", Some("initial-import-invalid")),
+        (
+            "INITIAL_IMPORT",
+            "since:2026-02-29",
+            Some("initial-import-invalid"),
+        ),
+        (
+            "INITIAL_IMPORT",
+            "since:2026-2-1",
+            Some("initial-import-invalid"),
+        ),
+        ("INITIAL_IMPORT", "all", Some("initial-import-invalid")),
         (
             "GMAIL_APP_PASSWORD",
             "too short",

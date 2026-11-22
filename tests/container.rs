@@ -15,6 +15,7 @@ fn config() -> postnaru::config::Config {
         poll_seconds: 30,
         max_copies_per_cycle: 1,
         max_message_bytes: 25000000,
+        initial_import: Default::default(),
     }
 }
 
@@ -43,6 +44,7 @@ fn seed() {
         .execute("UPDATE copies SET internal_date=101 WHERE id=?", [job.id])
         .unwrap();
     state.finish_copy(&job, "synthetic-gmail-id").unwrap();
+    state.enqueue_initial("INBOX", 0, 12, 85, 100).unwrap();
     assert!(state::lock(&dir).is_err());
     postnaru::config::private_write_new(
         &dir.join("synthetic-config.toml"),
@@ -64,6 +66,9 @@ fn verify_after_recreation() {
     assert_eq!(job.gmail_id.as_deref(), Some("synthetic-gmail-id"));
     assert_eq!(job.uid, 42);
     assert_eq!(job.internal_date, Some(101));
+    let pending = state.due_copies(&["INBOX"].into(), 200, 1).unwrap();
+    assert_eq!(pending.len(), 1);
+    assert_eq!((pending[0].uid, pending[0].internal_date), (12, Some(85)));
     assert_eq!(
         state.observe_uidnext(&folder, 99),
         Err(postnaru::error::Error("uidnext-regressed"))

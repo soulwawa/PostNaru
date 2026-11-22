@@ -5,6 +5,7 @@
 | 대상 | 시험한 내용 | 범위 |
 | --- | --- | --- |
 | Rust 엔진·CLI | 활성화 경계 이전 메일 제외, 초기 읽음 보존, 개별 메시지의 단방향 읽음, 재시작·응답 유실·DB 실패·중복 후보·원본 변경 처리 | 합성 메일, SQLite, 로컬 HTTP·IMAP 서버 |
+| 최초 과거 메일 가져오기 | 여러 폴더의 최근 N통 합산, 최근 N일과 한국 시간 시작일 경계 포함, 새 메일 우선 처리, 재시작 후 남은 목록과 읽음 반영, 선택 도중 서버 거부·연결 종료 시 부분 목록 폐기 | 합성 수신 시각·메일함, 실제 SQLite, 읽기 전용 명령을 검사하는 로컬 IMAP 서버 |
 | 네이버 IMAP | 읽음 표시 없는 원문 조회, UID·원문·수신 시각 대조 후 읽음 반영 | 실계정 전용 폴더 및 이전 Gmail API의 INBOX 시험. UIDNEXT 후퇴 차단과 동시 도착 경계는 로컬 회귀 시험 |
 | Gmail IMAP | 앱 비밀번호 로그인, 받은편지함 복사·라벨 지정, 원문·첨부와 초기 읽음 보존, 읽음 전환 및 반복 주기 | 실계정 합성 메일 2건. 응답 유실·복구, 보관·휴지통 조회, 라벨 지정 중 동시 수신은 모의 서버 시험 |
 | 계정 설정 | 두 계정의 주소·앱 비밀번호 누락, Gmail 네 글자 묶음과 잘못된 길이, 이전 파일 기반 설정의 상태 결합 | 별도 프로세스의 합성 환경과 네트워크 차단 컨테이너 |
@@ -33,6 +34,6 @@
 
 ## 공개 소스 점검 (2026-11-22)
 
-현재 설치판에서 Rust 시험 53개와 컨테이너 영속성 시험 2개를 통과했습니다. 네트워크를 차단한 새 Compose 프로젝트에서 `.env` 네 항목만으로 설정 검사를 통과하고, 비밀번호를 하나씩 비우면 해당 계정의 오류로 중지하는 것을 확인했습니다. GitHub Actions의 호스팅된 실행 결과는 아직 없습니다.
+현재 설치판에서 Rust 시험 59개와 컨테이너 영속성 시험 2개를 통과했습니다. 컨테이너 교체 후 완료한 Gmail 대응 기록과 대기 중인 과거 메일의 UID·수신 시각을 확인했습니다. 네트워크를 차단한 새 Compose 프로젝트에서 `.env` 네 필수 항목으로 설정 검사가 통과했고, 잘못된 과거 범위는 고정 오류 코드로 거부했습니다. GitHub Actions의 호스팅된 실행 결과는 아직 없습니다.
 
-잠긴 외부 패키지 247개의 라이선스 목록을 대조했습니다. 공개 파일을 Gitleaks로 검사한 결과 탐지 0건이었습니다. 같은 날 RustSec 공개 권고 DB와 `Cargo.lock`을 대조한 결과 알려진 취약점 일치 0건, 유지보수 중단 안내 2건이었습니다. 두 패키지 모두 `async-imap`을 통해 사용하며, 이 점검에는 배포 철회(yank) 여부와 운영체제 패키지는 포함하지 않았습니다. [chrono 권고](https://github.com/RustSec/advisory-db/blob/55e1c3dfbd834237a05bbbf7b50ba3b5be27b662/crates/chrono/RUSTSEC-2026-0543.md) · [pin-utils 권고](https://github.com/RustSec/advisory-db/blob/55e1c3dfbd834237a05bbbf7b50ba3b5be27b662/crates/pin-utils/RUSTSEC-2026-0441.md)
+잠긴 외부 패키지 247개의 라이선스 목록을 대조했습니다. 공개 파일을 Gitleaks로 검사한 결과 탐지 0건이었습니다. 같은 날 RustSec 공개 권고 DB와 `Cargo.lock`을 대조한 결과 알려진 취약점 일치 0건, 유지보수 중단 안내 2건이었습니다. 두 패키지 모두 `async-imap`의 의존성이며, `chrono`는 시작 날짜 검증에도 직접 사용합니다. 이 점검에는 배포 철회(yank) 여부와 운영체제 패키지는 포함하지 않았습니다. [chrono 권고](https://github.com/RustSec/advisory-db/blob/55e1c3dfbd834237a05bbbf7b50ba3b5be27b662/crates/chrono/RUSTSEC-2026-0543.md) · [pin-utils 권고](https://github.com/RustSec/advisory-db/blob/55e1c3dfbd834237a05bbbf7b50ba3b5be27b662/crates/pin-utils/RUSTSEC-2026-0441.md)
