@@ -30,11 +30,9 @@ impl GmailImap {
                 .as_ref()
                 .ok_or(Error("gmail-password-missing"))?,
         )?;
-        let password: String = value
+        let password = value
             .trim_end_matches(['\r', '\n'])
-            .chars()
-            .filter(|c| *c != ' ')
-            .collect();
+            .replace([' ', '\u{00a0}', '\u{202f}'], "");
         if password.len() != 16 || !password.bytes().all(|c| c.is_ascii_alphanumeric()) {
             return Err(Error("gmail-app-password-invalid"));
         }
@@ -835,7 +833,8 @@ mod tests {
         config.gmail_transport = crate::config::GmailTransport::Imap;
         config.gmail_oauth_file = Default::default();
         config.gmail_password_file = Some(password.clone());
-        crate::config::private_write_new(&password, b"aaaa bbbb cccc dddd\n").unwrap();
+        let grouped = "aaaa bbbb\u{00a0}cccc\u{202f}dddd\n";
+        crate::config::private_write_new(&password, grouped.as_bytes()).unwrap();
         let client = GmailImap::new(&config).unwrap();
         assert_eq!(client.password, "aaaabbbbccccdddd");
         use std::os::unix::fs::PermissionsExt;

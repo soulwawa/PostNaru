@@ -4,24 +4,26 @@
 
 ## 처음 연결할 때
 
-1. 네이버에서 IMAP을 허용하고 네이버 앱 비밀번호를 준비합니다. 개인 Gmail에서 2단계 인증을 켜고 [앱 비밀번호](https://myaccount.google.com/apppasswords)를 하나 발급합니다.
-2. 클론한 저장소의 루트에서 아래 첫 명령을 실행합니다. 새 설치에서는 양쪽 메일 주소와 앱 비밀번호를 차례로 입력합니다. 도구가 폴더를 만들며 비밀번호는 터미널에 표시되지 않습니다. 기존 `config.toml`의 주소와 이미 저장한 비밀번호는 다시 묻지 않습니다.
-3. 나머지 두 명령으로 설정 형식과 연결을 확인합니다.
+1. 네이버에서 IMAP을 허용하고 네이버 앱 비밀번호를 준비합니다. 개인 Gmail에서 2단계 인증을 켠 뒤 PostNaru용 앱 비밀번호를 하나 발급합니다. [Google 앱 비밀번호 발급](https://myaccount.google.com/apppasswords)
+2. Mac의 Finder에서 저장소의 `scripts/prepare-imap-test.command`를 더블클릭하거나 저장소 루트에서 `python3 scripts/prepare-imap-test.py`를 실행합니다. 새 설치에서는 양쪽 주소와 앱 비밀번호를 차례로 묻습니다. 기존 설정에 주소가 있고 네이버 비밀번호도 저장했다면 Gmail 앱 비밀번호만 묻습니다.
+3. Google 화면에서 `abcd efgh ijkl mnop`처럼 네 글자씩 나뉜 값을 **공백까지 그대로 복사해 붙여넣고 Enter를 누릅니다.** 화면에는 입력한 글자가 보이지 않습니다. 도구가 그룹 사이 공백을 제거하고 영문·숫자 16자리인지 확인합니다. 공백 없이 입력해도 됩니다.
+4. 아래 명령으로 설정 형식과 연결을 확인합니다.
 
 ```sh
-python3 scripts/prepare-imap-test.py
 docker compose -f compose.imap-test.yaml run --build --rm imap-test check-config
 docker compose -f compose.imap-test.yaml run --rm imap-test check
 ```
 
-Python 3.11 이상이 필요합니다. 계정 없이 설정만 살펴보려면 첫 명령에 `--prepare-only`를 붙이고 `check-config`까지만 실행하세요. 새 설치에서 자동 생성한 `config.imap-test.toml`에 예시 주소가 있다면, 연결 전 실제 주소로 바꾸고 준비 도구를 다시 실행해 비밀번호를 입력합니다.
+Python 3.11 이상이 필요합니다. 계정 없이 설정만 살펴보려면 `python3 scripts/prepare-imap-test.py --prepare-only`와 `check-config`를 실행하세요. 새 설치에서 자동 생성한 `config.imap-test.toml`에 예시 주소가 있다면, 연결 전 실제 주소로 바꾸고 준비 도구를 다시 실행해 비밀번호를 입력합니다.
 
 `check`는 네이버 대상 폴더와 Gmail 확장 기능·전체보관함·스팸·휴지통·INBOX를 조회합니다. 접속 기록은 남을 수 있지만 메일·라벨·플래그·기준 DB는 쓰지 않습니다. Compose의 기본 명령도 `check`입니다. `gmail-imap-special-folders-missing`이면 특수 폴더가 IMAP에 노출되는지 확인하세요. `authentication`이면 계정, 앱 비밀번호, 조직 정책을 확인하세요.
 
 | 로컬 파일 | 용도 |
 | --- | --- |
 | `config.imap-test.toml` | 계정 주소, 허용 폴더, 시험마다 구별할 Gmail 라벨 이름 |
-| `secrets/naver-password`, `secrets/gmail-app-password` | 각 계정의 앱 비밀번호. 생성 시 파일 권한 0600 |
+| `secrets/naver-password` | 네이버 앱 비밀번호. 도구가 폴더와 파일을 만들고 파일 권한을 0600으로 설정 |
+| `secrets/gmail-app-password` | Gmail 앱 비밀번호. 네이버와 마찬가지로 현재 사용자만 읽고 쓸 수 있는 파일에 저장 |
+| `.env` | Docker가 이 파일들을 읽을 때 사용할 사용자 번호(`POSTNARU_UID`)와 그룹 번호(`POSTNARU_GID`) |
 | `state-canary/gmail-imap/` | 시험 전용 상태. 설정·연결 검사만 하면 비어 있음 |
 
 **Gmail API와 IMAP은 별도 상태를 사용합니다.** 기존 DB를 복사하거나 전송 방식만 바꿔 기존 이력으로 재개하지 마세요.

@@ -52,9 +52,10 @@ def prepare(root, prepare_only=False):
         elif not prepare_only:
             if not sys.stdin.isatty():
                 raise ValueError("비밀번호 입력은 로컬 터미널에서 실행하세요.")
-            password = getpass.getpass(f"{label} (화면에 표시되지 않음): ")
+            hint = "네 글자씩 띄운 그대로 붙여넣기, 입력 숨김" if filename == "gmail-app-password" else "입력 숨김"
+            password = getpass.getpass(f"{label} ({hint}): ")
             if filename == "gmail-app-password":
-                password = password.replace(" ", "")
+                password = password.translate(str.maketrans("", "", " \u00a0\u202f"))
                 if len(password) != 16 or not password.isascii() or not password.isalnum():
                     raise ValueError("Google 앱 비밀번호 16자리를 입력하세요.")
             if not password or any(ord(c) < 32 or ord(c) == 127 for c in password):

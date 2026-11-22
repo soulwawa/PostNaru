@@ -51,7 +51,8 @@ class SetupTest(unittest.TestCase):
             (state / "preserve").write_text("synthetic-state")
             SETUP.private_new(root / "secrets/naver-password", "synthetic-existing\n")
             SETUP.private_new(root / "secrets/gmail-oauth.json", "synthetic-oauth\n")
-            with patch.object(SETUP.sys.stdin, "isatty", return_value=True), patch.object(SETUP.getpass, "getpass", return_value="aaaa bbbb cccc dddd") as prompt:
+            grouped = "aaaa bbbb\u00a0cccc\u202fdddd"
+            with patch.object(SETUP.sys.stdin, "isatty", return_value=True), patch.object(SETUP.getpass, "getpass", return_value=grouped) as prompt:
                 SETUP.prepare(root)
                 self.assertEqual(prompt.call_count, 1)
             self.assertEqual((root / "secrets/gmail-app-password").read_text(), "aaaabbbbccccdddd\n")

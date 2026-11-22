@@ -13,14 +13,18 @@ Apple Silicon Mac의 Docker Desktop(Linux arm64 컨테이너), Docker Compose, P
 
 1. 네이버 메일에서 IMAP을 허용하고 네이버 계정의 앱 비밀번호를 만듭니다. [네이버 설정 안내](https://help.naver.com/service/30029/contents/21344?lang=ko&osType=COMMONOS)
 2. Google 계정에서 2단계 인증을 켜고 PostNaru용 16자리 앱 비밀번호를 하나 만듭니다. 일부 회사·학교 계정과 고급 보호 계정에서는 발급이 제한됩니다. [앱 비밀번호 발급](https://myaccount.google.com/apppasswords) · [Google 안내](https://support.google.com/accounts/answer/185833?hl=ko)
-3. 클론한 저장소의 루트에서 실행합니다.
+3. Mac의 Finder에서 저장소의 `scripts/prepare-imap-test.command`를 더블클릭합니다. 터미널을 사용한다면 저장소 루트에서 `python3 scripts/prepare-imap-test.py`를 실행해도 됩니다. 이미 저장한 계정 주소와 앱 비밀번호는 다시 묻지 않습니다.
+4. Google 앱 비밀번호가 `abcd efgh ijkl mnop`처럼 보이면 **공백까지 그대로 붙여넣고 Enter를 누르세요.** 입력 중에는 글자가 보이지 않습니다. 도구가 묶음 사이 공백을 제거하고 16자리를 확인합니다.
+
+준비 도구가 `secrets/`를 만들고 네이버 비밀번호는 `secrets/naver-password`, Gmail 비밀번호는 `secrets/gmail-app-password`에 저장합니다. 두 파일 모두 현재 사용자만 읽고 쓸 수 있습니다. `.env`에는 Docker 실행용 사용자·그룹 번호만 설정합니다.
+
+설정 후 저장소 루트에서 양쪽 연결을 한 번 확인합니다.
 
 ```sh
-python3 scripts/prepare-imap-test.py
 docker compose -f compose.imap-test.yaml run --build --rm imap-test check
 ```
 
-준비 도구가 `secrets/` 폴더를 만들고 양쪽 주소와 앱 비밀번호를 로컬 터미널에서 입력받습니다. 비밀번호는 화면에 표시되지 않습니다. 이미 이 프로젝트에 설정한 주소·비밀번호는 재사용합니다. `check` 결과에 `"read_only_check":"passed"`가 표시되면 양쪽 연결에 성공한 것입니다. 이 명령은 메일·라벨·읽음 상태를 바꾸거나 동기화를 시작하지 않습니다.
+`check` 결과에 `"read_only_check":"passed"`가 표시되면 양쪽 연결에 성공한 것입니다. 이 명령은 메일·라벨·읽음 상태를 바꾸거나 동기화를 시작하지 않습니다.
 
 실계정 없이 빌드·시험하려면 [기여 및 자동 시험](CONTRIBUTING.md)을, 실제 복사를 시험할 때는 [별도 메일함을 사용하는 절차](docs/gmail-imap-test.md)를 따르세요. Gmail API를 사용하려면 [OAuth 설정과 운영](docs/operations.md)을 참고하세요.
 
