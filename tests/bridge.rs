@@ -122,6 +122,8 @@ struct FakeGmail {
     mail: BTreeMap<String, Message>,
     inserts: usize,
     labels: usize,
+    insert_labels: Vec<Option<String>>,
+    recovery_labels: Vec<Option<String>>,
     lose_response: bool,
     reject_before_insert: bool,
     error: Option<Error>,
@@ -138,14 +140,14 @@ impl Destination for FakeGmail {
             self.identity.clone()
         })
     }
-    async fn label(&mut self, _: &str) -> Result<String> {
+    async fn label(&mut self, name: &str) -> Result<String> {
         self.labels += 1;
         if let Some(e) = self.label_error {
             return Err(e);
         }
-        Ok("project-label".into())
+        Ok(name.into())
     }
-    async fn insert(&mut self, raw: &[u8], seen: bool, _: &str) -> Result<String> {
+    async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String> {
         if self.hang_insert {
             std::future::pending::<()>().await;
         }
@@ -153,6 +155,7 @@ impl Destination for FakeGmail {
             return Err(Error("network"));
         }
         self.inserts += 1;
+        self.insert_labels.push(label.map(str::to_owned));
         let id = format!("new{}", self.inserts);
         self.mail.insert(
             id.clone(),
@@ -178,7 +181,8 @@ impl Destination for FakeGmail {
         }
         Ok(self.mail.get(id).cloned())
     }
-    async fn reconcile(&mut self, job: &Job) -> Result<Vec<Message>> {
+    async fn reconcile(&mut self, job: &Job, label: Option<&str>) -> Result<Vec<Message>> {
+        self.recovery_labels.push(label.map(str::to_owned));
         if let Some(e) = self.error {
             return Err(e);
         }
@@ -226,6 +230,7 @@ impl Rig {
             gmail_account: "synthetic@gmail.com".into(),
             folders: vec!["INBOX".into()],
             gmail_label: "PostNaru".into(),
+            gmail_label_override: None,
             state_dir: dir.path().join("state"),
             naver_password_file: Some(dir.path().join("password")),
             gmail_oauth_file: dir.path().join("oauth"),
@@ -237,7 +242,7 @@ impl Rig {
             initial_import: Default::default(),
         };
         state::prepare_dir(&config.state_dir).unwrap();
-        let state = State::create(&config.state_dir, &config.binding()).unwrap();
+        let state = State::create(&config.state_dir, &config).unwrap();
         Self {
             dir,
             config,
@@ -271,7 +276,7 @@ impl Rig {
             .unwrap()
     }
     fn reopen(&mut self) {
-        self.state = State::open(&self.config.state_dir, &self.config.binding(), false).unwrap();
+        self.state = State::open(&self.config.state_dir, &self.config, false).unwrap();
     }
 }
 
@@ -369,11 +374,11 @@ async fn failed_initial_scan_rolls_back_and_changed_historical_source_is_held() 
     assert_eq!(r.activate(START).await, Err(Error("network")));
     assert!(r.state.folder("INBOX").unwrap().is_none());
     assert_eq!(r.count("copies", "1=1"), 0);
-    assert!(State::open(&r.config.state_dir, &r.config.binding(), false).is_err());
-    r.state = State::for_activation(&r.config.state_dir, &r.config.binding()).unwrap();
+    assert!(State::open(&r.config.state_dir, &r.config, false).is_err());
+    r.state = State::for_activation(&r.config.state_dir, &r.config).unwrap();
     r.source.fail_fetch_uid = None;
     r.activate(START + 1).await.unwrap();
-    assert!(State::for_activation(&r.config.state_dir, &r.config.binding()).is_err());
+    assert!(State::for_activation(&r.config.state_dir, &r.config).is_err());
     r.source
         .mail
         .get_mut(&("INBOX".into(), 1))
@@ -466,6 +471,42 @@ async fn initial_seen_is_a_baseline_not_a_read_event() {
 }
 
 #[tokio::test]
+async fn changing_or_disabling_the_label_preserves_existing_mail_and_read_tracking() {
+    let mut r = Rig::new().await;
+    for (i, setting) in [None, Some("Naver"), Some("")].into_iter().enumerate() {
+        r.config.gmail_label_override = setting.map(str::to_owned);
+        r.reopen();
+        let timestamp = START + i as i64 + 1;
+        r.source.add("INBOX", mail(false, timestamp));
+        assert_eq!(r.cycle(timestamp).await.unwrap().copied, 1);
+    }
+    assert_eq!(r.gmail.labels, 2);
+    assert_eq!(
+        r.gmail.insert_labels,
+        [Some("PostNaru".into()), Some("Naver".into()), None]
+    );
+    r.config.gmail_label_override = None;
+    r.reopen();
+    for message in r.gmail.mail.values_mut() {
+        message.seen = true;
+    }
+    let report = r.cycle(START + 60).await.unwrap();
+    assert_eq!(
+        (report.copied, report.read_events, report.problems),
+        (0, 3, 0)
+    );
+    assert_eq!(
+        r.source.writes,
+        [
+            ("INBOX".into(), 2),
+            ("INBOX".into(), 3),
+            ("INBOX".into(), 4)
+        ]
+    );
+    assert_eq!((r.gmail.inserts, r.gmail.labels), (3, 2));
+}
+
+#[tokio::test]
 async fn per_message_read_is_one_way_and_not_replayed() {
     let mut r = Rig::new().await;
     r.source.add("INBOX", mail(false, START + 1));
@@ -555,15 +596,89 @@ async fn moved_old_mail_and_boundary_second_are_held() {
 
 #[tokio::test]
 async fn lost_insert_response_recovers_without_reinsertion() {
+    for (before, after) in [("Original", ""), ("", "NewLabel")] {
+        let mut r = Rig::new().await;
+        r.config.gmail_label_override = Some(before.into());
+        r.source.add("INBOX", mail(false, START + 1));
+        r.gmail.lose_response = true;
+        r.cycle(START + 2).await.unwrap();
+        assert_eq!(r.count("copies", "stage='in_flight'"), 1);
+        r.config.gmail_label_override = Some(after.into());
+        r.reopen();
+        assert_eq!(r.cycle(START + 100).await.unwrap().recovered, 1);
+        assert_eq!(r.gmail.recovery_labels, r.gmail.insert_labels);
+        assert_eq!(r.gmail.inserts, 1);
+        assert_eq!(r.count("copies", "stage='done'"), 1);
+    }
+}
+
+#[tokio::test]
+async fn v1_upgrade_keeps_completed_mail_and_the_original_label_of_uncertain_inserts() {
     let mut r = Rig::new().await;
+    r.config.gmail_label = "Old-Label".into();
     r.source.add("INBOX", mail(false, START + 1));
-    r.gmail.lose_response = true;
     r.cycle(START + 2).await.unwrap();
-    assert_eq!(r.count("copies", "stage='in_flight'"), 1);
+    r.gmail.lose_response = true;
+    r.source.add("INBOX", mail(false, START + 3));
+    r.cycle(START + 4).await.unwrap();
+    // Recreate the schema and binding an older release left on disk.
+    r.state
+        .db
+        .execute("ALTER TABLE copies DROP COLUMN gmail_label", [])
+        .unwrap();
+    let legacy =
+        hash(b"naver-imap\0synthetic@naver.com\0gmail-api\0synthetic@gmail.com\0Old-Label");
+    r.state.set("schema", "1").unwrap();
+    r.state.set("binding", &legacy).unwrap();
+    r.config.gmail_label_override = Some(String::new());
+
+    let readonly = State::open(&r.config.state_dir, &r.config, true).unwrap();
+    assert_eq!(readonly.get("schema").unwrap().as_deref(), Some("1"));
+    assert_eq!(readonly.status(false).unwrap().copies.len(), 2);
+    drop(readonly);
+    assert_eq!(
+        State::for_activation(&r.config.state_dir, &r.config).err(),
+        Some(Error("state-already-exists"))
+    );
+    assert_eq!(r.state.get("schema").unwrap().as_deref(), Some("1"));
+    let mut other = r.config.clone();
+    other.naver_account = "other@naver.com".into();
+    assert!(State::open(&r.config.state_dir, &other, false).is_err());
+    r.state
+        .db
+        .execute_batch(
+            "CREATE TRIGGER fail_upgrade BEFORE UPDATE ON meta WHEN NEW.key='schema'
+        BEGIN SELECT RAISE(ABORT,'injected'); END;",
+        )
+        .unwrap();
+    assert!(State::open(&r.config.state_dir, &r.config, false).is_err());
+    assert_eq!(
+        r.state.get("binding").unwrap().as_deref(),
+        Some(legacy.as_str())
+    );
+    assert_eq!(
+        r.count("pragma_table_info('copies')", "name='gmail_label'"),
+        0
+    );
+    r.state.db.execute("DROP TRIGGER fail_upgrade", []).unwrap();
+
     r.reopen();
-    r.cycle(START + 100).await.unwrap();
-    assert_eq!(r.gmail.inserts, 1);
-    assert_eq!(r.count("copies", "stage='done'"), 1);
+    assert_eq!(r.state.get("schema").unwrap().as_deref(), Some("2"));
+    assert_eq!(r.state.folder("INBOX").unwrap().unwrap().activated, START);
+    r.gmail.mail.get_mut("new1").unwrap().seen = true;
+    let report = r.cycle(START + 100).await.unwrap();
+    assert_eq!(
+        (
+            report.copied,
+            report.recovered,
+            report.read_events,
+            report.problems
+        ),
+        (0, 1, 1, 0)
+    );
+    assert_eq!(r.gmail.recovery_labels, [Some("Old-Label".into())]);
+    assert_eq!(r.count("copies", "stage='done'"), 2);
+    assert_eq!(r.gmail.inserts, 2);
 }
 
 #[tokio::test]
@@ -821,15 +936,17 @@ async fn a_broken_folder_does_not_stop_an_independent_folder() {
 #[tokio::test]
 async fn state_loss_corruption_and_account_change_fail_closed() {
     let r = Rig::new().await;
-    assert!(State::open(&r.config.state_dir, "different-account", false).is_err());
-    assert!(State::open(&r.dir.path().join("absent"), &r.config.binding(), false).is_err());
+    let mut other = r.config.clone();
+    other.gmail_account = "other@gmail.com".into();
+    assert!(State::open(&r.config.state_dir, &other, false).is_err());
+    assert!(State::open(&r.dir.path().join("absent"), &r.config, false).is_err());
     assert!(!r.dir.path().join("absent").exists());
     let corrupt = r.dir.path().join("corrupt");
     state::prepare_dir(&corrupt).unwrap();
     std::fs::write(corrupt.join("identity"), "synthetic").unwrap();
     std::fs::write(corrupt.join("postnaru.db"), "not sqlite").unwrap();
-    assert!(State::open(&corrupt, &r.config.binding(), false).is_err());
-    assert!(State::create(&r.config.state_dir, &r.config.binding()).is_err());
+    assert!(State::open(&corrupt, &r.config, false).is_err());
+    assert!(State::create(&r.config.state_dir, &r.config).is_err());
 }
 
 #[tokio::test]
@@ -858,7 +975,7 @@ async fn process_lock_config_check_and_backup_restore() {
             .status
             .success()
     );
-    let restored = State::open(&backup, &r.config.binding(), false).unwrap();
+    let restored = State::open(&backup, &r.config, false).unwrap();
     assert_eq!(restored.folder("INBOX").unwrap().unwrap().next_uid, 2);
     assert!(
         !run(&["backup", "--output", backup.to_str().unwrap()])

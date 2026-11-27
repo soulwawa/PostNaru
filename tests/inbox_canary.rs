@@ -102,7 +102,7 @@ async fn live_cycle() -> Result<engine::Report> {
     let scope: Scope =
         serde_json::from_slice(&raw_scope).map_err(|_| Error("canary-scope-invalid"))?;
     if config.folders != ["INBOX"]
-        || config.gmail_label != scope.gmail_label
+        || config.copy_label() != Some(scope.gmail_label.as_str())
         || !scope.gmail_label.starts_with("PostNaru-INBOX-Test-")
         || config.max_copies_per_cycle != 3
         || scope.messages.is_empty()
@@ -125,7 +125,7 @@ async fn live_cycle() -> Result<engine::Report> {
         return Err(Error("canary-scope-invalid"));
     }
     let _lock = state::lock(&config.state_dir)?;
-    let mut state = State::open(&config.state_dir, &config.binding(), false)?;
+    let mut state = State::open(&config.state_dir, &config, false)?;
     let folder = state
         .folder("INBOX")?
         .ok_or(Error("canary-state-invalid"))?;

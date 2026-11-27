@@ -17,7 +17,7 @@ use tokio::io::{AsyncRead, AsyncWrite};
 pub struct GmailImap {
     account: String,
     password: String,
-    label: String,
+    label: Option<String>,
     max_bytes: usize,
 }
 
@@ -36,7 +36,7 @@ impl GmailImap {
         Ok(Self {
             account: config.gmail_account.clone(),
             password,
-            label: config.gmail_label.clone(),
+            label: config.copy_label().map(str::to_owned),
             max_bytes: config.max_message_bytes + 128,
         })
     }
@@ -266,10 +266,10 @@ async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
     raw: &[u8],
     seen: bool,
-    label: &str,
+    label: Option<&str>,
     max: usize,
 ) -> Result<String> {
-    if !valid_imap_label(label) {
+    if label.is_some_and(|name| !valid_imap_label(name)) {
         return Err(Error("gmail-imap-label-invalid"));
     }
     if raw.len() > max {
@@ -336,6 +336,9 @@ async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         }
     }
     let (uid, fetched) = matched.ok_or(Error("copy-content-unverified"))?;
+    let Some(label) = label else {
+        return Ok(fetched.message.id);
+    };
     let _: Vec<_> = s
         .uid_store(uid.to_string(), format!("+X-GM-LABELS (\"{label}\")"))
         .await
@@ -358,7 +361,7 @@ async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
 async fn recover<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
     job: &Job,
-    label: &str,
+    label: Option<&str>,
     max: usize,
 ) -> Result<Vec<Message>> {
     operation(&job.operation)?;
@@ -388,7 +391,9 @@ async fn recover<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
                     .is_some_and(|b| owned(b, &job.operation, &job.digest))
             {
                 // A failed second write is held. Recovery never re-labels mail the user may have moved.
-                if !fetched.message.trash && !fetched.labels.iter().any(|l| l == label) {
+                if !fetched.message.trash
+                    && label.is_some_and(|name| !fetched.labels.iter().any(|l| l == name))
+                {
                     return Err(Error("copy-label-unverified"));
                 }
                 if ids.insert(fetched.message.id.clone()) {
@@ -412,13 +417,13 @@ impl Destination for GmailImap {
         .await
     }
     async fn label(&mut self, name: &str) -> Result<String> {
-        if name != self.label {
+        if Some(name) != self.label.as_deref() {
             return Err(Error("gmail-imap-label-mismatch"));
         }
         timed(async { ensure_label(&mut self.connect().await?, name).await }).await
     }
-    async fn insert(&mut self, raw: &[u8], seen: bool, label: &str) -> Result<String> {
-        if label != self.label {
+    async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String> {
+        if label != self.label.as_deref() {
             return Err(Error("gmail-imap-label-mismatch"));
         }
         timed(async { append(&mut self.connect().await?, raw, seen, label, self.max_bytes).await })
@@ -428,9 +433,8 @@ impl Destination for GmailImap {
         id_number(id)?;
         timed(async { lookup(&mut self.connect().await?, id, raw, self.max_bytes).await }).await
     }
-    async fn reconcile(&mut self, job: &Job) -> Result<Vec<Message>> {
-        timed(async { recover(&mut self.connect().await?, job, &self.label, self.max_bytes).await })
-            .await
+    async fn reconcile(&mut self, job: &Job, label: Option<&str>) -> Result<Vec<Message>> {
+        timed(async { recover(&mut self.connect().await?, job, label, self.max_bytes).await }).await
     }
 }
 
@@ -589,12 +593,22 @@ mod tests {
 
     #[tokio::test]
     async fn append_preserves_mime_and_initial_seen_and_labels_only_verified_uid() {
-        for seen in [false, true] {
+        for (seen, label) in [
+            (false, Some(LABEL)),
+            (true, Some(LABEL)),
+            (false, None),
+            (true, None),
+        ] {
             let raw = marked(MIME, "trial-1").unwrap();
             let flags = if seen { "\\Seen" } else { "" };
-            let mut script = vec![
-                step("LIST \"\" *", LIST),
-                step("CREATE \"PostNaru-Test\"", []),
+            let mut script = Vec::new();
+            if label.is_some() {
+                script.extend([
+                    step("LIST \"\" *", LIST),
+                    step("CREATE \"PostNaru-Test\"", []),
+                ]);
+            }
+            script.extend([
                 step(
                     "SELECT \"INBOX\"",
                     String::from_utf8_lossy(SELECT).replace("UIDNEXT 8", "UIDNEXT 7"),
@@ -602,14 +616,18 @@ mod tests {
                 append_step(&raw, seen, false),
                 step("SELECT \"INBOX\"", SELECT),
                 step("UID SEARCH UID 7:7", b"* SEARCH 7\r\n"),
-            ];
+            ]);
             script.extend(fetches(&raw, "\\Inbox", flags, true));
-            script.push(step("UID STORE 7 +X-GM-LABELS (\"PostNaru-Test\")", []));
-            script.extend(fetches(&raw, "\\Inbox PostNaru-Test", flags, false));
+            if label.is_some() {
+                script.push(step("UID STORE 7 +X-GM-LABELS (\"PostNaru-Test\")", []));
+                script.extend(fetches(&raw, "\\Inbox PostNaru-Test", flags, false));
+            }
             let (mut s, task) = session(script).await;
-            assert_eq!(ensure_label(&mut s, LABEL).await.unwrap(), LABEL);
+            if let Some(name) = label {
+                assert_eq!(ensure_label(&mut s, name).await.unwrap(), name);
+            }
             assert_eq!(
-                append(&mut s, &raw, seen, LABEL, 25000128).await.unwrap(),
+                append(&mut s, &raw, seen, label, 25000128).await.unwrap(),
                 ID
             );
             drop(s);
@@ -628,7 +646,11 @@ mod tests {
             append_step(&raw, false, true),
         ])
         .await;
-        assert!(append(&mut s, &raw, false, LABEL, 25000128).await.is_err());
+        assert!(
+            append(&mut s, &raw, false, Some(LABEL), 25000128)
+                .await
+                .is_err()
+        );
         drop(s);
         task.await.unwrap();
         for response in [b"* SEARCH\r\n".as_slice(), b"* SEARCH 7 8\r\n"] {
@@ -643,7 +665,7 @@ mod tests {
             ])
             .await;
             assert_eq!(
-                append(&mut s, &raw, false, LABEL, 25000128).await,
+                append(&mut s, &raw, false, Some(LABEL), 25000128).await,
                 Err(Error("copy-outcome-unknown"))
             );
             drop(s);
@@ -666,7 +688,7 @@ mod tests {
         script.extend(fetches(MIME, "\\Inbox", "", true));
         let (mut s, task) = session(script).await;
         assert_eq!(
-            append(&mut s, &raw, false, LABEL, 25000128).await,
+            append(&mut s, &raw, false, Some(LABEL), 25000128).await,
             Err(Error("copy-content-unverified"))
         );
         drop(s);
@@ -713,7 +735,7 @@ mod tests {
                 script.extend(at_eight(fetches(&raw, "\\Inbox PostNaru-Test", "", false)));
             }
             let (mut s, task) = session(script).await;
-            let result = append(&mut s, &raw, false, LABEL, 25000128).await;
+            let result = append(&mut s, &raw, false, Some(LABEL), 25000128).await;
             if duplicate {
                 assert_eq!(result, Err(Error("copy-outcome-unknown")));
             } else {
@@ -761,7 +783,12 @@ mod tests {
     #[tokio::test]
     async fn recovery_verifies_owned_raw_and_holds_incomplete_label_write() {
         let raw = marked(MIME, "trial-1").unwrap();
-        for label_ok in [false, true] {
+        for (requested, actual, label_ok) in [
+            (Some(LABEL), "", false),
+            (Some(LABEL), "Other", false),
+            (Some(LABEL), LABEL, true),
+            (None, "", true),
+        ] {
             let mut script = vec![
                 step("LIST \"\" *", LIST),
                 step("EXAMINE \"[Gmail]/All Mail\"", SELECT),
@@ -770,7 +797,7 @@ mod tests {
                     b"* SEARCH 7\r\n",
                 ),
             ];
-            script.extend(fetches(&raw, if label_ok { LABEL } else { "" }, "", true));
+            script.extend(fetches(&raw, actual, "", true));
             if label_ok {
                 for name in ["Spam", "Trash"] {
                     script.push(step(format!("EXAMINE \"[Gmail]/{name}\""), SELECT));
@@ -781,7 +808,7 @@ mod tests {
                 }
             }
             let (mut s, task) = session(script).await;
-            let result = recover(&mut s, &job(), LABEL, 25000128).await;
+            let result = recover(&mut s, &job(), requested, 25000128).await;
             if label_ok {
                 let matches = result.unwrap();
                 assert_eq!(matches.len(), 1);

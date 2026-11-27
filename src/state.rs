@@ -1,5 +1,5 @@
 use crate::{
-    config::private_write_new,
+    config::{Config, private_write_new},
     error::{Error, Result},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -13,6 +13,13 @@ use std::{
 
 pub struct State {
     pub db: Connection,
+}
+
+#[derive(PartialEq, Eq)]
+enum OpenMode {
+    ReadOnly,
+    Resume,
+    RetryActivation,
 }
 
 #[derive(Debug, Clone)]
@@ -79,7 +86,7 @@ pub fn prepare_dir(dir: &Path) -> Result<()> {
 }
 
 impl State {
-    pub fn create(dir: &Path, binding: &str) -> Result<Self> {
+    pub fn create(dir: &Path, config: &Config) -> Result<Self> {
         for entry in fs::read_dir(dir)? {
             if entry?.file_name() != "instance.lock" {
                 return Err(Error("state-already-exists"));
@@ -102,7 +109,7 @@ impl State {
               initial_seen INTEGER NOT NULL DEFAULT 0, gmail_id TEXT UNIQUE,
               last_seen INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL,
               internal_date INTEGER, attempts INTEGER NOT NULL DEFAULT 0,
-              retry_at INTEGER NOT NULL DEFAULT 0, error TEXT,
+              retry_at INTEGER NOT NULL DEFAULT 0, error TEXT, gmail_label TEXT,
               UNIQUE(folder,epoch,uid));
             CREATE TABLE events(id INTEGER PRIMARY KEY, copy_id INTEGER NOT NULL REFERENCES copies(id),
               stage TEXT NOT NULL DEFAULT 'pending', created INTEGER NOT NULL, error TEXT);
@@ -111,8 +118,8 @@ impl State {
             CREATE INDEX events_pending ON events(stage);")?;
         for (k, v) in [
             ("identity", identity.as_str()),
-            ("binding", binding),
-            ("schema", "1"),
+            ("binding", config.binding().as_str()),
+            ("schema", "2"),
             ("active", "0"),
         ] {
             state.set(k, v)?;
@@ -120,40 +127,47 @@ impl State {
         Ok(state)
     }
 
-    pub fn open(dir: &Path, binding: &str, readonly: bool) -> Result<Self> {
-        let state = Self::open_checked(dir, binding, readonly)?;
-        if state.get("active")?.as_deref() != Some("1") {
-            return Err(Error("activation-incomplete"));
-        }
-        Ok(state)
+    pub fn open(dir: &Path, config: &Config, readonly: bool) -> Result<Self> {
+        Self::open_checked(
+            dir,
+            config,
+            if readonly {
+                OpenMode::ReadOnly
+            } else {
+                OpenMode::Resume
+            },
+        )
     }
 
-    pub fn for_activation(dir: &Path, binding: &str) -> Result<Self> {
+    pub fn for_activation(dir: &Path, config: &Config) -> Result<Self> {
         if !dir.join("postnaru.db").exists() {
-            return Self::create(dir, binding);
+            return Self::create(dir, config);
         }
-        let state = Self::open_checked(dir, binding, false)?;
-        match state.get("active")?.as_deref() {
+        Self::open_checked(dir, config, OpenMode::RetryActivation)
+    }
+
+    fn check_retry_activation(&self) -> Result<()> {
+        match self.get("active")?.as_deref() {
             Some("1") => return Err(Error("state-already-exists")),
             Some("0") => (),
             _ => return Err(Error("state-corrupt")),
         }
         // Only an empty, rolled-back activation may be retried. Preserve older partial states.
-        let occupied: bool = state.db.query_row(
+        let occupied: bool = self.db.query_row(
             "SELECT EXISTS(SELECT 1 FROM folders) OR EXISTS(SELECT 1 FROM copies) OR EXISTS(SELECT 1 FROM events)",
             [], |r| r.get(0),
         )?;
         if occupied {
             return Err(Error("activation-incomplete"));
         }
-        Ok(state)
+        Ok(())
     }
 
-    fn open_checked(dir: &Path, binding: &str, readonly: bool) -> Result<Self> {
+    fn open_checked(dir: &Path, config: &Config, mode: OpenMode) -> Result<Self> {
         if !dir.join("identity").is_file() || !dir.join("postnaru.db").is_file() {
             return Err(Error("state-missing-restore-required"));
         }
-        let flags = if readonly {
+        let flags = if mode == OpenMode::ReadOnly {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         } else {
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -161,8 +175,14 @@ impl State {
         let db = Connection::open_with_flags(dir.join("postnaru.db"), flags)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let state = Self { db };
+        if mode != OpenMode::ReadOnly {
+            state
+                .db
+                .execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+        }
+        let tx = state.db.unchecked_transaction()?;
         let check: String = state.db.query_row("PRAGMA quick_check", [], |r| r.get(0))?;
-        if check != "ok" || state.get("schema")?.as_deref() != Some("1") {
+        if check != "ok" {
             return Err(Error("state-corrupt"));
         }
         if state.get("identity")?.as_deref()
@@ -170,14 +190,32 @@ impl State {
         {
             return Err(Error("state-identity-mismatch"));
         }
-        if state.get("binding")?.as_deref() != Some(binding) {
-            return Err(Error("account-or-label-changed"));
+        let saved = state.get("binding")?.ok_or(Error("state-corrupt"))?;
+        match state.get("schema")?.as_deref() {
+            Some("1") => {
+                let label = config
+                    .legacy_label(&saved)
+                    .ok_or(Error("account-or-label-changed"))?;
+                if mode != OpenMode::ReadOnly {
+                    tx.execute("ALTER TABLE copies ADD COLUMN gmail_label TEXT", [])?;
+                    tx.execute(
+                        "UPDATE copies SET gmail_label=? WHERE stage='in_flight'",
+                        [label],
+                    )?;
+                    state.set("binding", &config.binding())?;
+                    state.set("schema", "2")?;
+                }
+            }
+            Some("2") if saved == config.binding() => (),
+            Some("2") => return Err(Error("account-or-transport-changed")),
+            _ => return Err(Error("state-corrupt")),
         }
-        if !readonly {
-            state
-                .db
-                .execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
+        if mode == OpenMode::RetryActivation {
+            state.check_retry_activation()?;
+        } else if state.get("active")?.as_deref() != Some("1") {
+            return Err(Error("activation-incomplete"));
         }
+        tx.commit()?;
         Ok(state)
     }
 

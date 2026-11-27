@@ -39,9 +39,9 @@ pub struct Message {
 pub trait Destination {
     async fn identity(&mut self) -> Result<String>;
     async fn label(&mut self, name: &str) -> Result<String>;
-    async fn insert(&mut self, raw: &[u8], seen: bool, label: &str) -> Result<String>;
+    async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String>;
     async fn get(&mut self, id: &str, raw: bool) -> Result<Option<Message>>;
-    async fn reconcile(&mut self, job: &Job) -> Result<Vec<Message>>;
+    async fn reconcile(&mut self, job: &Job, label: Option<&str>) -> Result<Vec<Message>>;
 }
 
 pub enum Backend {
@@ -71,7 +71,7 @@ impl Destination for Backend {
             Self::Imap(g) => g.label(name).await,
         }
     }
-    async fn insert(&mut self, raw: &[u8], seen: bool, label: &str) -> Result<String> {
+    async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String> {
         match self {
             Self::Api(g) => g.insert(raw, seen, label).await,
             Self::Imap(g) => g.insert(raw, seen, label).await,
@@ -83,10 +83,10 @@ impl Destination for Backend {
             Self::Imap(g) => g.get(id, raw).await,
         }
     }
-    async fn reconcile(&mut self, job: &Job) -> Result<Vec<Message>> {
+    async fn reconcile(&mut self, job: &Job, label: Option<&str>) -> Result<Vec<Message>> {
         match self {
-            Self::Api(g) => g.reconcile(job).await,
-            Self::Imap(g) => g.reconcile(job).await,
+            Self::Api(g) => g.reconcile(job, label).await,
+            Self::Imap(g) => g.reconcile(job, label).await,
         }
     }
 }
@@ -304,8 +304,9 @@ impl Destination for Gmail {
         self.request(Method::POST,"/labels",&[],Some(json!({"name":name,"labelListVisibility":"labelShow","messageListVisibility":"show"}))).await?["id"]
             .as_str().map(str::to_owned).ok_or(Error("invalid-api-response"))
     }
-    async fn insert(&mut self, raw: &[u8], seen: bool, label: &str) -> Result<String> {
-        let mut labels = vec!["INBOX", label];
+    async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String> {
+        let mut labels = vec!["INBOX"];
+        labels.extend(label);
         if !seen {
             labels.push("UNREAD");
         }
@@ -342,7 +343,7 @@ impl Destination for Gmail {
             Err(e) => Err(e),
         }
     }
-    async fn reconcile(&mut self, job: &Job) -> Result<Vec<Message>> {
+    async fn reconcile(&mut self, job: &Job, _: Option<&str>) -> Result<Vec<Message>> {
         let mut matches = Vec::new();
         let mut page = String::new();
         // receivedTime is set on insert; a generous overlap tolerates modest clock skew.
@@ -495,7 +496,10 @@ mod tests {
             ok(json!({"id":"def","threadId":"same-thread","labelIds":["UNREAD","STARRED"]}))]).await;
         assert_eq!(gmail.identity().await.unwrap(), "synthetic@gmail.com");
         let label = gmail.label("PostNaru").await.unwrap();
-        assert_eq!(gmail.insert(&raw, false, &label).await.unwrap(), "abc");
+        assert_eq!(
+            gmail.insert(&raw, false, Some(&label)).await.unwrap(),
+            "abc"
+        );
         assert_eq!(
             gmail.get("abc", true).await.unwrap().unwrap().raw,
             Some(raw.clone())
@@ -533,6 +537,33 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn insert_without_a_custom_label_preserves_inbox_and_seen() {
+        let (mut gmail, task) = server(vec![
+            token(),
+            ok(json!({"id":"read"})),
+            ok(json!({"id":"unread"})),
+        ])
+        .await;
+        assert_eq!(
+            gmail.insert(b"synthetic", true, None).await.unwrap(),
+            "read"
+        );
+        assert_eq!(
+            gmail.insert(b"synthetic", false, None).await.unwrap(),
+            "unread"
+        );
+        let requests = task.await.unwrap();
+        for (request, labels) in requests[1..]
+            .iter()
+            .zip([json!(["INBOX"]), json!(["INBOX", "UNREAD"])])
+        {
+            assert!(request.line.starts_with("POST /messages?"));
+            let body: Value = serde_json::from_slice(&request.body).unwrap();
+            assert_eq!(body["labelIds"], labels);
+        }
+    }
+
+    #[tokio::test]
     async fn recovery_pages_include_trash_and_require_owned_content() {
         let source = include_bytes!("../tests/fixtures/korean-multipart.eml");
         let raw = marked(source, "operation").unwrap();
@@ -559,7 +590,7 @@ mod tests {
             created: 1_800_000_000,
             attempts: 0,
         };
-        let result = gmail.reconcile(&job).await.unwrap();
+        let result = gmail.reconcile(&job, Some("PostNaru")).await.unwrap();
         assert_eq!(result.len(), 1);
         assert_eq!(result[0].id, "ours");
         let requests = task.await.unwrap();
@@ -572,7 +603,7 @@ mod tests {
         let (mut gmail, task) = server(vec![token(), Some((404, json!({"error":{}}))), None]).await;
         assert!(gmail.get("abc", false).await.unwrap().is_none());
         assert_eq!(
-            gmail.insert(b"synthetic", false, "label").await.err(),
+            gmail.insert(b"synthetic", false, Some("label")).await.err(),
             Some(Error("network"))
         );
         assert_eq!(task.await.unwrap().len(), 3);

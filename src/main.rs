@@ -102,7 +102,7 @@ async fn execute(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::Status | Command::Health { .. } => {
-            let state = State::open(&config.state_dir, &config.binding(), true)?;
+            let state = State::open(&config.state_dir, &config, true)?;
             let running = state::is_running(&config.state_dir)?;
             if let Command::Health { liveness } = cli.command {
                 let last = state
@@ -131,7 +131,7 @@ async fn execute(cli: Cli) -> Result<()> {
             let mut dest = Backend::new(&config)?;
             engine::check_identity(&mut dest, &config).await?;
             let mut source = Naver::new(&config)?;
-            let state = State::for_activation(&config.state_dir, &config.binding())?;
+            let state = State::for_activation(&config.state_dir, &config)?;
             engine::activate(&state, &mut source, &config, now()).await?;
             println!("{{\"activation\":\"saved\",\"remote_writes\":0}}");
             Ok(())
@@ -141,14 +141,14 @@ async fn execute(cli: Cli) -> Result<()> {
                 return Err(Error("folder-not-allowlisted"));
             }
             let _lock = state::lock(&config.state_dir)?;
-            let state = State::open(&config.state_dir, &config.binding(), false)?;
+            let state = State::open(&config.state_dir, &config, false)?;
             let mut dest = Backend::new(&config)?;
             engine::check_identity(&mut dest, &config).await?;
             engine::add_folder(&state, &mut Naver::new(&config)?, &name, now()).await
         }
         Command::Backup { output } => {
             let _lock = state::lock(&config.state_dir)?;
-            let state = State::open(&config.state_dir, &config.binding(), true)?;
+            let state = State::open(&config.state_dir, &config, true)?;
             if output.exists() {
                 return Err(Error("backup-output-exists"));
             }
@@ -170,7 +170,7 @@ async fn execute(cli: Cli) -> Result<()> {
         Command::Once { .. } | Command::Run => {
             state::prepare_dir(&config.state_dir)?;
             let _lock = state::lock(&config.state_dir)?;
-            let mut state = State::open(&config.state_dir, &config.binding(), false)?;
+            let mut state = State::open(&config.state_dir, &config, false)?;
             let mut source = Naver::new(&config)?;
             let mut dest = Backend::new(&config)?;
             if let Command::Once { max_copies } = cli.command {

@@ -40,5 +40,5 @@ trap cleanup EXIT
   docker stop --timeout 10 "$project-runtime"
   test "$(docker inspect --format '{{.State.ExitCode}}' "$project-runtime")" = 0
   docker logs "$project-runtime"
-  "${compose[@]}" run --rm synthetic verify_after_recreation --exact --ignored
+  "${compose[@]}" run --rm -e GMAIL_LABEL= synthetic verify_after_recreation --exact --ignored
 } > >(tee evidence/local-checks/container-checks.txt) 2>&1

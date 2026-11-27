@@ -7,6 +7,7 @@ fn config() -> postnaru::config::Config {
         gmail_account: "synthetic@gmail.com".into(),
         folders: vec!["INBOX".into()],
         gmail_label: "PostNaru".into(),
+        gmail_label_override: None,
         state_dir: dir(),
         naver_password_file: None,
         gmail_oauth_file: PathBuf::new(),
@@ -32,7 +33,7 @@ fn seed() {
     state::prepare_dir(&dir).unwrap();
     let _lock = state::lock(&dir).unwrap();
     let config = config();
-    let mut state = State::create(&dir, &config.binding()).unwrap();
+    let mut state = State::create(&dir, &config).unwrap();
     state.add_folder("INBOX", 0, 42, 100).unwrap();
     state.set("active", "1").unwrap();
     let folder = state.folder("INBOX").unwrap().unwrap();
@@ -58,7 +59,9 @@ fn seed() {
 fn verify_after_recreation() {
     let dir = dir();
     let _lock = state::lock(&dir).unwrap();
-    let state = State::open(&dir, &config().binding(), false).unwrap();
+    let config = postnaru::config::Config::load(&dir.join("synthetic-config.toml")).unwrap();
+    assert_eq!(config.copy_label(), None);
+    let state = State::open(&dir, &config, false).unwrap();
     let folder = state.folder("INBOX").unwrap().unwrap();
     assert_eq!(folder.epoch, 0);
     assert_eq!(folder.next_uid, 43);
@@ -73,5 +76,5 @@ fn verify_after_recreation() {
         state.observe_uidnext(&folder, 99),
         Err(postnaru::error::Error("uidnext-regressed"))
     );
-    assert!(State::create(&dir, "synthetic-binding").is_err());
+    assert!(State::create(&dir, &config).is_err());
 }

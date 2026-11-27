@@ -379,9 +379,17 @@ async fn copy<S: Source, D: Destination>(
         "UPDATE copies SET stage='prepared',digest=?,initial_seen=?,internal_date=? WHERE id=?",
         params![digest, mail.seen, mail.internal_date, job.id],
     )?;
-    let label = dest.label(&config.gmail_label).await?;
-    state.stage(job.id, "in_flight", Some("copy-outcome-unknown"))?;
-    let id = dest.insert(&raw, mail.seen, &label).await?;
+    let name = config.copy_label();
+    let label = match name {
+        Some(name) => Some(dest.label(name).await?),
+        None => None,
+    };
+    // Recovery must verify the label requested at dispatch, even after a settings change.
+    state.db.execute(
+        "UPDATE copies SET stage='in_flight',error='copy-outcome-unknown',gmail_label=? WHERE id=?",
+        params![name, job.id],
+    )?;
+    let id = dest.insert(&raw, mail.seen, label.as_deref()).await?;
     let message = dest
         .get(&id, true)
         .await?
@@ -398,7 +406,12 @@ async fn copy<S: Source, D: Destination>(
 }
 
 async fn recover<D: Destination>(state: &State, dest: &mut D, job: &Job) -> Result<()> {
-    let messages = dest.reconcile(job).await?;
+    let label: Option<String> = state.db.query_row(
+        "SELECT gmail_label FROM copies WHERE id=?",
+        [job.id],
+        |row| row.get(0),
+    )?;
+    let messages = dest.reconcile(job, label.as_deref()).await?;
     if messages.len() != 1 {
         return Err(Error("copy-outcome-unknown"));
     }

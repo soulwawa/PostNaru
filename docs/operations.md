@@ -25,7 +25,7 @@ docker compose run --rm bridge check
 
 실제 INBOX 시험에 일반 `once --max-copies 3`을 쓰면 동시에 도착한 일반 메일까지 대상이 될 수 있습니다. 실제 INBOX에서 시험 메일만 허용하려면 별도 상태와 `tests/inbox_canary.rs`의 허용 목록 기반 시험을 사용합니다. 준비된 최대 3개 UID·원문 해시·수신 시각만 통과시키고 일반 실행과 같은 동기화 엔진을 호출합니다. 시험 목록의 지문도 DB에 고정합니다. **이 INBOX 시험 상태는 일반 `once`/`run`에 사용하거나 운영 상태로 승격하지 않습니다.** 다른 신규 UID를 의도적으로 제외한 시험 전용 이력입니다.
 
-기본 대상은 `INBOX`입니다. 폴더 목록과 라벨을 직접 관리하려면 `config.example.toml`을 개인 TOML로 복사해 `/etc/postnaru/config.toml`에 읽기 전용으로 마운트합니다. 그 설정을 쓰는 모든 명령과 서비스에 같은 마운트를 적용합니다. 이미 활성화한 상태에 새 폴더를 추가할 때는 허용 목록에 ASCII IMAP 폴더 이름을 적고 `add-folder 폴더이름`을 한 번 실행해 새 경계를 저장합니다.
+Gmail 라벨은 `.env`의 `GMAIL_LABEL`에서 선택합니다. 네이버에서 가져올 폴더의 기본값은 `INBOX`입니다. 폴더 목록을 바꾸려면 `config.example.toml`을 개인 TOML로 복사해 `/etc/postnaru/config.toml`에 읽기 전용으로 마운트합니다. 그 설정을 쓰는 모든 명령과 서비스에 같은 마운트를 적용합니다. 이미 활성화한 상태에 새 폴더를 추가할 때는 허용 목록에 ASCII IMAP 폴더 이름을 적고 `add-folder 폴더이름`을 한 번 실행해 새 경계를 저장합니다. [Gmail 라벨 설정 예시](../README.md#gmail-라벨-선택하기)
 
 ## 실행, 관측, 중지
 
@@ -64,7 +64,9 @@ mkdir -p backups
 docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/state-$(date +%Y%m%d-%H%M%S).tar"
 ```
 
-복원할 때는 원래 볼륨을 보존하고 같은 계정·라벨·전송 방식의 **새 빈 볼륨**에 최신 정지 시점 백업을 풉니다. 그 볼륨에서 `status`로 계정 결합을 확인한 후 재개합니다. 예전 백업 뒤 Gmail에 새 쓰기가 있었다면 먼저 기록을 대조해야 합니다. 과거 시점으로 되돌리면 복사가 중복될 수 있습니다. 프로그램의 `backup --output`도 쓰기 가능한 새 경로에 SQLite 백업과 identity를 함께 생성합니다.
+복원할 때는 원래 볼륨을 보존하고 같은 계정·전송 방식의 **새 빈 볼륨**에 최신 정지 시점 백업을 풉니다. 그 볼륨에서 `status`로 계정 결합을 확인한 후 재개합니다. 예전 백업 뒤 Gmail에 새 쓰기가 있었다면 먼저 기록을 대조해야 합니다. 과거 시점으로 되돌리면 복사가 중복될 수 있습니다. 프로그램의 `backup --output`도 쓰기 가능한 새 경로에 SQLite 백업과 identity를 함께 생성합니다.
+
+라벨 선택 기능이 생기기 전에 쓰던 볼륨은 첫 동기화에서 자동으로 갱신합니다. 예전 설치에서 라벨 이름을 직접 지정했다면 개인 TOML의 `gmail_label`에 당시 이름을 두고, 앞으로 쓸 라벨은 `.env`에서 선택하세요. 그래야 예전 계정 이력을 확인하고 전송 중이던 메일도 당시 라벨을 기준으로 복구할 수 있습니다. `status`와 `backup`은 기존 형식을 읽기만 합니다.
 
 이전 버전에서 호스트 `./state`에 실제 이력이 있다면 새 Compose가 이를 자동으로 가져오지 않습니다. 이전 서비스를 중지하고 원본을 보존한 상태에서 같은 방식의 계정에 맞는 상태를 복원해야 합니다. 기존 Gmail API 이력과 새 IMAP 이력은 분리합니다. 비어 있지 않은 이전 설치에서 이력을 복구하는 용도로 `activate`를 실행하지 마세요.
 
@@ -83,6 +85,8 @@ docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/
 | 상태/오류 | 행동 |
 |---|---|
 | `authentication`, `permission` | 대상 계정의 IMAP 허용 여부와 앱 비밀번호를 확인. 변경한 뒤 새 컨테이너로 실행 |
+| `gmail-label-invalid` | 기본 IMAP 방식은 영문·숫자·하이픈·밑줄로 된 사용자 라벨을 사용. 라벨을 끄려면 `GMAIL_LABEL=''`로 설정 |
+| `account-or-transport-changed`, `account-or-label-changed` | 상태 볼륨을 만들 때 사용한 계정 쌍과 전송 방식을 확인. 예전 형식의 볼륨은 당시 라벨 이름도 확인 |
 | `rate-limit`, `provider-transient`, `network` | 백오프 상태 확인. 폴링 간격/메일량을 점검. 제공자 오류 본문은 로그에 저장하지 않음 |
 | `capacity`, `storage-full` | Gmail 용량과 호스트/Docker 디스크를 각각 확인. 프로그램 밖 데이터를 자동 삭제하지 않음 |
 | `held / ambiguous-arrival` | 과거 이동·경계 초·동일 원문+수신 시각 충돌 가능성. 자동 해제/복사하지 않음 |

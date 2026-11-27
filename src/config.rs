@@ -72,7 +72,10 @@ pub struct Config {
     #[serde(default)]
     pub gmail_account: String,
     pub folders: Vec<String>,
+    #[serde(default = "default_gmail_label")]
     pub gmail_label: String,
+    #[serde(skip)]
+    pub gmail_label_override: Option<String>,
     pub state_dir: PathBuf,
     pub naver_password_file: Option<PathBuf>,
     #[serde(default)]
@@ -88,6 +91,12 @@ pub struct Config {
     pub initial_import: InitialImport,
 }
 
+const DEFAULT_GMAIL_LABEL: &str = "PostNaru";
+
+fn default_gmail_label() -> String {
+    DEFAULT_GMAIL_LABEL.into()
+}
+
 impl Config {
     pub fn load(path: &Path) -> Result<Self> {
         let mut c: Self =
@@ -97,12 +106,22 @@ impl Config {
             Err(std::env::VarError::NotPresent) => (),
             Err(std::env::VarError::NotUnicode(_)) => return Err(Error("initial-import-invalid")),
         }
+        c.gmail_label_override = std::env::var_os("GMAIL_LABEL")
+            .map(|v| v.into_string().map_err(|_| Error("gmail-label-invalid")))
+            .transpose()?;
         if c.uses_env_credentials() {
             c.naver_account = required_env("NAVER_EMAIL", "naver-email-missing")?;
             c.gmail_account = required_env("GMAIL_EMAIL", "gmail-email-missing")?;
         }
         c.validate()?;
         Ok(c)
+    }
+    pub fn copy_label(&self) -> Option<&str> {
+        let label = self
+            .gmail_label_override
+            .as_deref()
+            .unwrap_or(&self.gmail_label);
+        (!label.is_empty()).then_some(label)
     }
     pub fn uses_env_credentials(&self) -> bool {
         self.gmail_transport == GmailTransport::Imap
@@ -111,6 +130,13 @@ impl Config {
     }
     pub fn validate(&self) -> Result<()> {
         let safe = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
+        if self.copy_label().is_some_and(|label| {
+            !safe(label)
+                || label.len() > 100
+                || (self.gmail_transport == GmailTransport::Imap && !valid_imap_label(label))
+        }) {
+            return Err(Error("gmail-label-invalid"));
+        }
         let credential_files = self
             .naver_password_file
             .as_deref()
@@ -130,8 +156,6 @@ impl Config {
             || self.folders.len() > 20
             || self.folders.iter().any(|f| !safe(f) || !f.is_ascii())
             || self.folders.iter().collect::<HashSet<_>>().len() != self.folders.len()
-            || !safe(&self.gmail_label)
-            || self.gmail_label.len() > 100
             || self.poll_seconds < 30
             || self.poll_seconds > 86400
             || self.max_copies_per_cycle == 0
@@ -139,28 +163,39 @@ impl Config {
             || self.max_message_bytes < 1024
             || self.max_message_bytes > 25_000_000
             || !self.state_dir.is_absolute()
-            || (self.gmail_transport == GmailTransport::Imap
-                && !valid_imap_label(&self.gmail_label))
             || !(self.uses_env_credentials() || credential_files)
         {
             return Err(Error("config-invalid"));
         }
         Ok(())
     }
-    pub fn binding(&self) -> String {
-        hash(
-            format!(
-                "naver-imap\0{}\0{}\0{}\0{}",
-                self.naver_account,
-                match self.gmail_transport {
-                    GmailTransport::Api => "gmail-api",
-                    GmailTransport::Imap => "gmail-imap",
-                },
-                self.gmail_account.to_lowercase(),
-                self.gmail_label
-            )
-            .as_bytes(),
+    fn account_identity(&self) -> String {
+        format!(
+            "naver-imap\0{}\0{}\0{}",
+            self.naver_account,
+            match self.gmail_transport {
+                GmailTransport::Api => "gmail-api",
+                GmailTransport::Imap => "gmail-imap",
+            },
+            self.gmail_account.to_lowercase()
         )
+    }
+    pub fn binding(&self) -> String {
+        hash(self.account_identity().as_bytes())
+    }
+    pub(crate) fn legacy_label(&self, binding: &str) -> Option<&str> {
+        // A v1 database stored only a hash of the accounts, transport and original label.
+        let accounts = self.account_identity();
+        [
+            Some(self.gmail_label.as_str()),
+            self.copy_label(),
+            Some(DEFAULT_GMAIL_LABEL),
+        ]
+        .into_iter()
+        .flatten()
+        .find(|label| {
+            !label.is_empty() && hash(format!("{accounts}\0{label}").as_bytes()) == binding
+        })
     }
 }
 
@@ -218,7 +253,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn old_api_config_keeps_binding_and_imap_requires_its_own_secret_path() {
+    fn legacy_binding_requires_matching_accounts_transport_and_original_label() {
         let mut config: Config = toml::from_str(
             r#"
             naver_account = "synthetic@naver.com"
@@ -244,19 +279,26 @@ mod tests {
             )
             .as_bytes(),
         );
-        assert_eq!(config.binding(), original);
+        let api = config.clone();
+        assert_eq!(config.legacy_label(&original), Some("PostNaru"));
+        config.gmail_label_override = Some("Naver".into());
+        assert_eq!(config.copy_label(), Some("Naver"));
+        assert_eq!(config.binding(), api.binding());
+        assert_eq!(config.legacy_label(&original), Some("PostNaru"));
         config.gmail_transport = GmailTransport::Imap;
         assert!(config.validate().is_err());
         config.gmail_password_file = Some("/run/secrets/gmail-app-password".into());
         config.gmail_oauth_file = PathBuf::new();
         config.validate().unwrap();
-        assert_ne!(config.binding(), original);
+        assert_ne!(config.binding(), api.binding());
+        assert_eq!(config.legacy_label(&original), None);
         let dir = tempfile::tempdir().unwrap();
         let state = dir.path().join("state");
         crate::state::prepare_dir(&state).unwrap();
-        let db = crate::state::State::create(&state, &original).unwrap();
+        let db = crate::state::State::create(&state, &api).unwrap();
+        db.set("active", "1").unwrap();
         drop(db);
-        assert!(crate::state::State::open(&state, &config.binding(), false).is_err());
+        assert!(crate::state::State::open(&state, &config, false).is_err());
         config.gmail_password_file = Some("relative".into());
         assert!(config.validate().is_err());
     }
