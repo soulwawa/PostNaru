@@ -17,5 +17,12 @@ services:
     volumes:
       - synthetic-state:/state
     command: [--ignored, --test-threads=1]
+  bridge:
+    extends:
+      service: synthetic
+    profiles: [live]
+    entrypoint: [postnaru, --config, /state/synthetic-config.toml]
+    command: [run]
+    restart: "${POSTNARU_RESTART:-no}"
 volumes:
   synthetic-state:

@@ -2,6 +2,7 @@ use crate::{
     error::{Error, Result},
     hash,
 };
+use base64::{Engine, engine::general_purpose::STANDARD_NO_PAD};
 use chrono::NaiveDate;
 use serde::Deserialize;
 use std::{
@@ -23,6 +24,7 @@ pub enum GmailTransport {
 pub enum InitialImport {
     #[default]
     NewOnly,
+    Unread,
     Count(u32),
     Days(u32),
     Since(i64),
@@ -35,6 +37,9 @@ impl std::str::FromStr for InitialImport {
         let value = value.trim();
         if value.is_empty() {
             return Ok(Self::NewOnly);
+        }
+        if value == "unread" {
+            return Ok(Self::Unread);
         }
         let invalid = Error("initial-import-invalid");
         let (mode, arg) = value.split_once(':').ok_or(invalid)?;
@@ -72,6 +77,10 @@ pub struct Config {
     #[serde(default)]
     pub gmail_account: String,
     pub folders: Vec<String>,
+    #[serde(default)]
+    pub smart_folders: bool,
+    #[serde(skip)]
+    pub extra_folders: Vec<String>,
     #[serde(default = "default_gmail_label")]
     pub gmail_label: String,
     #[serde(skip)]
@@ -92,6 +101,39 @@ pub struct Config {
 }
 
 const DEFAULT_GMAIL_LABEL: &str = "PostNaru";
+pub const SMART_FOLDERS: [&str; 4] = ["청구·결제", "프로모션", "SNS", "카페"];
+
+/// IMAP4rev1 mailbox names use modified UTF-7. SQLite keeps the same wire names as before.
+pub fn mailbox_name(name: &str) -> String {
+    if name.eq_ignore_ascii_case("INBOX") || name == "받은메일함" {
+        return "INBOX".into();
+    }
+    let mut wire = String::new();
+    let flush = |wire: &mut String, shifted: &mut Vec<u8>| {
+        if !shifted.is_empty() {
+            wire.push('&');
+            wire.push_str(&STANDARD_NO_PAD.encode(shifted.as_slice()).replace('/', ","));
+            wire.push('-');
+            shifted.clear();
+        }
+    };
+    let mut shifted = Vec::new();
+    for ch in name.chars() {
+        if ch.is_ascii() {
+            flush(&mut wire, &mut shifted);
+            wire.push(ch);
+            if ch == '&' {
+                wire.push('-');
+            }
+        } else {
+            for unit in ch.encode_utf16(&mut [0; 2]) {
+                shifted.extend_from_slice(&unit.to_be_bytes());
+            }
+        }
+    }
+    flush(&mut wire, &mut shifted);
+    wire
+}
 
 fn default_gmail_label() -> String {
     DEFAULT_GMAIL_LABEL.into()
@@ -109,6 +151,24 @@ impl Config {
         c.gmail_label_override = std::env::var_os("GMAIL_LABEL")
             .map(|v| v.into_string().map_err(|_| Error("gmail-label-invalid")))
             .transpose()?;
+        if let Some(value) = std::env::var_os("NAVER_EXTRA_FOLDERS") {
+            let invalid = Error("naver-extra-folders-invalid");
+            let value = value.to_str().ok_or(invalid)?.trim();
+            if !value.is_empty() {
+                c.extra_folders = serde_json::from_str(value).map_err(|_| invalid)?;
+            }
+            for name in &c.extra_folders {
+                if name.trim().is_empty() || name.chars().any(char::is_control) {
+                    return Err(invalid);
+                }
+                let wire = mailbox_name(name);
+                if !c.folders.iter().any(|name| {
+                    *name == wire || wire == "INBOX" && name.eq_ignore_ascii_case(&wire)
+                }) {
+                    c.folders.push(wire);
+                }
+            }
+        }
         if c.uses_env_credentials() {
             c.naver_account = required_env("NAVER_EMAIL", "naver-email-missing")?;
             c.gmail_account = required_env("GMAIL_EMAIL", "gmail-email-missing")?;
@@ -122,6 +182,16 @@ impl Config {
             .as_deref()
             .unwrap_or(&self.gmail_label);
         (!label.is_empty()).then_some(label)
+    }
+    pub fn display_folder<'a>(&'a self, wire: &'a str) -> &'a str {
+        if wire.eq_ignore_ascii_case("INBOX") {
+            return "받은메일함";
+        }
+        SMART_FOLDERS
+            .into_iter()
+            .chain(self.extra_folders.iter().map(String::as_str))
+            .find(|name| mailbox_name(name) == wire)
+            .unwrap_or(wire)
     }
     pub fn uses_env_credentials(&self) -> bool {
         self.gmail_transport == GmailTransport::Imap
@@ -251,6 +321,16 @@ pub fn private_write_new(path: &Path, bytes: &[u8]) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mailbox_names_use_imap_modified_utf7_for_display_names() {
+        assert_eq!(mailbox_name("inbox"), "INBOX");
+        assert_eq!(mailbox_name("받은메일함"), "INBOX");
+        assert_eq!(mailbox_name("청구·결제"), "&zK2tbAC3rLDIHA-");
+        assert_eq!(mailbox_name("프로모션"), "&1QS4XLqowVg-");
+        assert_eq!(mailbox_name("카페"), "&znTTmA-");
+        assert_eq!(mailbox_name("A&B/업무,🦀"), "A&-B/&xcW7NA-,&2D7dgA-");
+    }
 
     #[test]
     fn legacy_binding_requires_matching_accounts_transport_and_original_label() {

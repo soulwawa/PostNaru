@@ -1,6 +1,8 @@
 # The image includes these defaults. Set both accounts and app passwords in .env.
 gmail_transport = "imap"
 folders = ["INBOX"]
+# Include available Naver smart mailboxes alongside the explicit folders.
+smart_folders = true
 gmail_label = "PostNaru"
 state_dir = "/state"
 poll_seconds = 60

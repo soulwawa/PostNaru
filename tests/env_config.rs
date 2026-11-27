@@ -17,6 +17,7 @@ fn imap_setup_uses_both_env_accounts_and_passwords_without_contacting_mailboxes(
         ("GMAIL_LABEL", "INBOX", Some("gmail-label-invalid")),
         ("GMAIL_LABEL", "bad label", Some("gmail-label-invalid")),
         ("INITIAL_IMPORT", "", None),
+        ("INITIAL_IMPORT", "unread", None),
         ("INITIAL_IMPORT", "count:1", None),
         ("INITIAL_IMPORT", "days:30", None),
         ("INITIAL_IMPORT", "since:2028-02-29", None),
@@ -33,6 +34,27 @@ fn imap_setup_uses_both_env_accounts_and_passwords_without_contacting_mailboxes(
             Some("initial-import-invalid"),
         ),
         ("INITIAL_IMPORT", "all", Some("initial-import-invalid")),
+        ("NAVER_EXTRA_FOLDERS", "", None),
+        (
+            "NAVER_EXTRA_FOLDERS",
+            r#"["업무", "A&B", "inbox", "카페"]"#,
+            None,
+        ),
+        (
+            "NAVER_EXTRA_FOLDERS",
+            "업무",
+            Some("naver-extra-folders-invalid"),
+        ),
+        (
+            "NAVER_EXTRA_FOLDERS",
+            r#"[" "]"#,
+            Some("naver-extra-folders-invalid"),
+        ),
+        (
+            "NAVER_EXTRA_FOLDERS",
+            r#"["a\nb"]"#,
+            Some("naver-extra-folders-invalid"),
+        ),
         (
             "GMAIL_APP_PASSWORD",
             "too short",

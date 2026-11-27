@@ -1,5 +1,5 @@
 use postnaru::{
-    config::Config,
+    config::{Config, InitialImport, SMART_FOLDERS, mailbox_name},
     engine,
     error::{Error, Result},
     gmail::{Destination, Message, marked, owned},
@@ -42,6 +42,13 @@ impl FakeSource {
     }
 }
 impl Source for FakeSource {
+    async fn smart_folders(&mut self) -> Result<Vec<String>> {
+        Ok(SMART_FOLDERS
+            .map(mailbox_name)
+            .into_iter()
+            .filter(|name| self.folders.contains_key(name))
+            .collect())
+    }
     async fn snapshot(&mut self, folder: &str) -> Result<Snapshot> {
         if let Some(e) = self.error {
             return Err(e);
@@ -69,7 +76,7 @@ impl Source for FakeSource {
         &mut self,
         folder: &str,
         boundary: Snapshot,
-        mut visit: impl FnMut(u32, i64) -> Result<()>,
+        mut visit: impl FnMut(u32, i64, bool) -> Result<()>,
     ) -> Result<u32> {
         self.check(folder, boundary.epoch)?;
         for ((name, uid), mail) in &self.mail {
@@ -77,7 +84,7 @@ impl Source for FakeSource {
                 if self.fail_fetch_uid == Some(*uid) {
                     return Err(Error("network"));
                 }
-                visit(*uid, mail.internal_date)?;
+                visit(*uid, mail.internal_date, mail.seen)?;
             }
         }
         Ok(self.folders[folder].1)
@@ -229,6 +236,8 @@ impl Rig {
             naver_account: "synthetic@naver.com".into(),
             gmail_account: "synthetic@gmail.com".into(),
             folders: vec!["INBOX".into()],
+            smart_folders: false,
+            extra_folders: vec![],
             gmail_label: "PostNaru".into(),
             gmail_label_override: None,
             state_dir: dir.path().join("state"),
@@ -277,6 +286,80 @@ impl Rig {
     }
     fn reopen(&mut self) {
         self.state = State::open(&self.config.state_dir, &self.config, false).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn unread_preview_matches_activation_and_new_mail_after_restart() {
+    let mut r = Rig::inactive();
+    let bills = mailbox_name("청구·결제");
+    let private = mailbox_name("개인");
+    r.config.smart_folders = true;
+    r.source.add("INBOX", mail(true, START - 4));
+    r.source.add("INBOX", mail(false, START - 3));
+    r.source.add(&bills, mail(false, START - 2));
+    r.source.add("SNS", mail(true, START - 1));
+    r.source.add(&private, mail(false, START - 5));
+    r.source.folders.get_mut("INBOX").unwrap().0 = 0;
+    for (mode, expected) in [
+        (InitialImport::NewOnly, [0, 0, 0]),
+        (InitialImport::Count(1), [0, 0, 1]),
+        (InitialImport::Unread, [1, 1, 0]),
+    ] {
+        r.config.initial_import = mode;
+        let rows = engine::preview(&mut r.source, &r.config, START)
+            .await
+            .unwrap();
+        assert_eq!(
+            rows.iter().map(|r| r.name.as_str()).collect::<Vec<_>>(),
+            ["INBOX", &bills, "SNS"]
+        );
+        assert_eq!(rows.iter().map(|r| r.unread).collect::<Vec<_>>(), [1, 1, 0]);
+        assert_eq!(
+            rows.iter().map(|r| r.selected).collect::<Vec<_>>(),
+            expected
+        );
+    }
+    assert_eq!(r.count("folders", "1=1"), 0);
+    assert_eq!(r.count("copies", "1=1"), 0);
+    assert!(r.source.writes.is_empty());
+    r.activate(START).await.unwrap();
+    assert_eq!(r.count("copies", "1=1"), 2);
+    assert_eq!(r.count("copies", "folder='INBOX' AND uid=2"), 1);
+    assert!(r.state.folder(&private).unwrap().is_none());
+    assert_eq!(r.cycle(START + 1).await.unwrap().copied, 2);
+    r.reopen();
+    r.config.initial_import = InitialImport::Count(100);
+    r.source.add("INBOX", mail(true, START + 2));
+    let report = r.cycle(START + 3).await.unwrap();
+    assert_eq!((report.copied, report.problems), (1, 0));
+    assert!(r.gmail.mail["new3"].seen);
+    assert_eq!(r.cycle(START + 4).await.unwrap().copied, 0);
+    assert!(r.source.writes.is_empty());
+}
+
+#[tokio::test]
+async fn newly_listed_smart_mailboxes_start_at_discovery_and_legacy_scopes_stay_explicit() {
+    for smart_at_activation in [false, true] {
+        let mut r = Rig::inactive();
+        r.config.smart_folders = smart_at_activation;
+        r.activate(START).await.unwrap();
+        r.reopen();
+        r.config.smart_folders = true;
+        r.source.add("SNS", mail(false, START - 100));
+        assert_eq!(r.cycle(START + 1).await.unwrap().copied, 0);
+        assert_eq!(
+            r.state.folder("SNS").unwrap().is_some(),
+            smart_at_activation
+        );
+        if !smart_at_activation {
+            engine::add_folder(&r.state, &mut r.source, "SNS", START + 1)
+                .await
+                .unwrap();
+        }
+        r.source.add("SNS", mail(false, START + 2));
+        assert_eq!(r.cycle(START + 3).await.unwrap().copied, 1);
+        assert_eq!(r.count("copies", "folder='SNS' AND uid=2"), 1);
     }
 }
 
@@ -375,9 +458,11 @@ async fn failed_initial_scan_rolls_back_and_changed_historical_source_is_held() 
     assert!(r.state.folder("INBOX").unwrap().is_none());
     assert_eq!(r.count("copies", "1=1"), 0);
     assert!(State::open(&r.config.state_dir, &r.config, false).is_err());
+    assert!(!State::already_active(&r.config.state_dir, &r.config).unwrap());
     r.state = State::for_activation(&r.config.state_dir, &r.config).unwrap();
     r.source.fail_fetch_uid = None;
     r.activate(START + 1).await.unwrap();
+    assert!(State::already_active(&r.config.state_dir, &r.config).unwrap());
     assert!(State::for_activation(&r.config.state_dir, &r.config).is_err());
     r.source
         .mail
@@ -939,13 +1024,20 @@ async fn state_loss_corruption_and_account_change_fail_closed() {
     let mut other = r.config.clone();
     other.gmail_account = "other@gmail.com".into();
     assert!(State::open(&r.config.state_dir, &other, false).is_err());
+    assert!(State::already_active(&r.config.state_dir, &other).is_err());
     assert!(State::open(&r.dir.path().join("absent"), &r.config, false).is_err());
+    assert!(!State::already_active(&r.dir.path().join("absent"), &r.config).unwrap());
     assert!(!r.dir.path().join("absent").exists());
     let corrupt = r.dir.path().join("corrupt");
     state::prepare_dir(&corrupt).unwrap();
     std::fs::write(corrupt.join("identity"), "synthetic").unwrap();
+    assert_eq!(
+        State::already_active(&corrupt, &r.config),
+        Err(Error("state-missing-restore-required"))
+    );
     std::fs::write(corrupt.join("postnaru.db"), "not sqlite").unwrap();
     assert!(State::open(&corrupt, &r.config, false).is_err());
+    assert!(State::already_active(&corrupt, &r.config).is_err());
     assert!(State::create(&r.config.state_dir, &r.config).is_err());
 }
 
@@ -968,6 +1060,14 @@ async fn process_lock_config_check_and_backup_restore() {
             .unwrap()
     };
     assert!(run(&["check-config"]).status.success());
+    let guard = state::lock(&r.config.state_dir).unwrap();
+    let resume = run(&["activate", "--if-needed"]);
+    assert!(resume.status.success());
+    assert_eq!(
+        resume.stdout,
+        b"{\"activation\":\"already-active\",\"remote_writes\":0}\n"
+    );
+    drop(guard);
     assert!(!r.config.naver_password_file.as_ref().unwrap().exists());
     let backup = r.dir.path().join("backup");
     assert!(

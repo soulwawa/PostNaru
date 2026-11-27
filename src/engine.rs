@@ -1,9 +1,9 @@
 use crate::{
-    config::{Config, InitialImport},
+    config::{Config, InitialImport, SMART_FOLDERS, mailbox_name},
     error::{Error, Result},
     gmail::{Destination, marked, owned},
     hash,
-    source::Source,
+    source::{Snapshot, Source},
     state::{Job, State},
 };
 use rusqlite::params;
@@ -45,6 +45,109 @@ pub async fn add_folder<S: Source>(
     state.add_folder(name, snapshot.epoch, snapshot.next_uid, now)
 }
 
+pub async fn selected_folders<S: Source>(source: &mut S, config: &Config) -> Result<Vec<String>> {
+    let mut names = config.folders.clone();
+    if config.smart_folders {
+        for name in source.smart_folders().await? {
+            if !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    Ok(names)
+}
+
+pub struct FolderPreview {
+    pub name: String,
+    pub snapshot: Snapshot,
+    pub unread: usize,
+    pub selected: usize,
+    observed_next: u32,
+}
+
+async fn boundaries<S: Source>(source: &mut S, config: &Config) -> Result<Vec<FolderPreview>> {
+    let mut rows = Vec::new();
+    for name in selected_folders(source, config).await? {
+        let snapshot = source.snapshot(&name).await?;
+        rows.push(FolderPreview {
+            name,
+            snapshot,
+            unread: 0,
+            selected: 0,
+            observed_next: snapshot.next_uid,
+        });
+    }
+    Ok(rows)
+}
+
+async fn scan_initial<S: Source>(
+    source: &mut S,
+    rows: &mut [FolderPreview],
+    mode: InitialImport,
+    now: i64,
+    mut queue: impl FnMut(&FolderPreview, u32, i64) -> Result<()>,
+) -> Result<()> {
+    let mut latest = BinaryHeap::new();
+    for (index, row) in rows.iter_mut().enumerate() {
+        let boundary = row.snapshot;
+        if boundary.exists == 0 || boundary.next_uid <= 1 {
+            continue;
+        }
+        let name = row.name.clone();
+        row.observed_next = source
+            .history(&name, boundary, |uid, received, seen| {
+                if uid == 0 || uid >= boundary.next_uid {
+                    return Err(Error("invalid-source-uids"));
+                }
+                row.unread += usize::from(!seen);
+                if received > now {
+                    return Ok(());
+                }
+                match mode {
+                    InitialImport::NewOnly => return Ok(()),
+                    InitialImport::Unread if seen => return Ok(()),
+                    InitialImport::Since(start) if received < start => return Ok(()),
+                    InitialImport::Days(days)
+                        if received < now.saturating_sub(i64::from(days) * 86_400) =>
+                    {
+                        return Ok(());
+                    }
+                    InitialImport::Count(n) => {
+                        latest.push(Reverse((received, uid, index)));
+                        if latest.len() > n as usize {
+                            latest.pop();
+                        }
+                        return Ok(());
+                    }
+                    _ => (),
+                }
+                queue(row, uid, received)?;
+                row.selected += 1;
+                Ok(())
+            })
+            .await?;
+    }
+    for Reverse((received, uid, index)) in latest.into_sorted_vec() {
+        let row = &mut rows[index];
+        queue(row, uid, received)?;
+        row.selected += 1;
+    }
+    Ok(())
+}
+
+pub async fn preview<S: Source>(
+    source: &mut S,
+    config: &Config,
+    now: i64,
+) -> Result<Vec<FolderPreview>> {
+    let mut rows = boundaries(source, config).await?;
+    scan_initial(source, &mut rows, config.initial_import, now, |_, _, _| {
+        Ok(())
+    })
+    .await?;
+    Ok(rows)
+}
+
 pub async fn activate<S: Source>(
     state: &State,
     source: &mut S,
@@ -55,51 +158,28 @@ pub async fn activate<S: Source>(
     if state.get("active")?.as_deref() != Some("0") {
         return Err(Error("state-already-exists"));
     }
-    let mut boundaries = Vec::with_capacity(config.folders.len());
-    for name in &config.folders {
-        let boundary = source.snapshot(name).await?;
-        state.add_folder(name, boundary.epoch, boundary.next_uid, now)?;
-        boundaries.push((name, boundary));
+    let mut rows = boundaries(source, config).await?;
+    for row in &rows {
+        state.add_folder(&row.name, row.snapshot.epoch, row.snapshot.next_uid, now)?;
     }
-    let earliest = match config.initial_import {
-        InitialImport::NewOnly => None,
-        InitialImport::Count(_) => Some(i64::MIN),
-        InitialImport::Days(days) => Some(now.saturating_sub(i64::from(days) * 86_400)),
-        InitialImport::Since(timestamp) => Some(timestamp),
-    };
-    if let Some(earliest) = earliest.filter(|&t| t <= now) {
-        // Keep only the newest N across all folders. Date selections stream straight to SQLite.
-        let mut latest = BinaryHeap::new();
-        for (index, &(name, boundary)) in boundaries.iter().enumerate() {
-            if boundary.exists == 0 || boundary.next_uid <= 1 {
-                continue;
-            }
-            let observed_next = source
-                .history(name, boundary, |uid, received| {
-                    if uid == 0 || uid >= boundary.next_uid {
-                        return Err(Error("invalid-source-uids"));
-                    }
-                    if !(earliest..=now).contains(&received) {
-                        return Ok(());
-                    }
-                    if let InitialImport::Count(n) = config.initial_import {
-                        latest.push(Reverse((received, uid, index)));
-                        if latest.len() > n as usize {
-                            latest.pop();
-                        }
-                    } else {
-                        state.enqueue_initial(name, boundary.epoch, uid, received, now)?;
-                    }
-                    Ok(())
-                })
-                .await?;
-            let folder = state.folder(name)?.ok_or(Error("state-corrupt"))?;
-            state.observe_uidnext(&folder, observed_next)?;
+    if config.initial_import != InitialImport::NewOnly {
+        scan_initial(
+            source,
+            &mut rows,
+            config.initial_import,
+            now,
+            |row, uid, received| {
+                state.enqueue_initial(&row.name, row.snapshot.epoch, uid, received, now)
+            },
+        )
+        .await?;
+        for row in rows {
+            let folder = state.folder(&row.name)?.ok_or(Error("state-corrupt"))?;
+            state.observe_uidnext(&folder, row.observed_next)?;
         }
-        for Reverse((received, uid, index)) in latest.into_sorted_vec() {
-            let (name, boundary) = boundaries[index];
-            state.enqueue_initial(name, boundary.epoch, uid, received, now)?;
-        }
+    }
+    if config.smart_folders {
+        state.set("smart_folders", "1")?;
     }
     state.set("active", "1")?;
     tx.commit()?;
@@ -118,9 +198,29 @@ pub async fn cycle<S: Source, D: Destination>(
     state.set("last_cycle", &now.to_string())?;
     state.recover_events()?;
     let mut report = Report::default();
+    let auto = config.smart_folders && state.get("smart_folders")?.as_deref() == Some("1");
+    let mut names = config.folders.clone();
+    if auto {
+        names = selected_folders(source, config).await?;
+    } else if config.smart_folders {
+        // Upgraded volumes keep their saved scope until an operator explicitly adds a folder.
+        for name in SMART_FOLDERS.map(mailbox_name) {
+            if !names.contains(&name) && state.folder(&name)?.is_some() {
+                names.push(name);
+            }
+        }
+    }
     let mut checked_folders = HashSet::new();
-    for name in &config.folders {
+    for name in &names {
         let Some(folder) = state.folder(name)? else {
+            if auto && !config.folders.contains(name) {
+                // Start a newly observed smart mailbox at its current boundary, like add-folder.
+                match add_folder(state, source, name, now).await {
+                    Ok(()) => continue,
+                    Err(e) if e.fatal() => return Err(e),
+                    Err(e) => state.set("last_error", e.0)?,
+                }
+            }
             report.problems += 1;
             continue;
         };
@@ -179,7 +279,7 @@ pub async fn cycle<S: Source, D: Destination>(
     let mut dispatched = 0;
     let mut destination_limited = false;
     for job in jobs {
-        if !config.folders.contains(&job.folder) {
+        if !names.contains(&job.folder) {
             continue;
         }
         let result = if job.stage == "in_flight" {
@@ -236,7 +336,7 @@ pub async fn cycle<S: Source, D: Destination>(
         if destination_limited {
             break;
         }
-        if !config.folders.contains(&job.folder) {
+        if !names.contains(&job.folder) {
             continue;
         }
         match dest
@@ -275,7 +375,7 @@ pub async fn cycle<S: Source, D: Destination>(
         let Some(job) = state.jobs(&format!("id={copy_id}"), i64::MAX)?.pop() else {
             return Err(Error("state-corrupt"));
         };
-        if !config.folders.contains(&job.folder) {
+        if !names.contains(&job.folder) {
             continue;
         }
         let folder = state.folder(&job.folder)?.ok_or(Error("state-corrupt"))?;

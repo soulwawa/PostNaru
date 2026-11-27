@@ -6,6 +6,8 @@ fn config() -> postnaru::config::Config {
         naver_account: "synthetic@naver.com".into(),
         gmail_account: "synthetic@gmail.com".into(),
         folders: vec!["INBOX".into()],
+        smart_folders: false,
+        extra_folders: vec![],
         gmail_label: "PostNaru".into(),
         gmail_label_override: None,
         state_dir: dir(),

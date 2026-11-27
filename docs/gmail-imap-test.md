@@ -6,13 +6,14 @@
 
 실제 계정에 쓰기 전에 빈 네이버 전용 폴더와 사용하지 않은 Gmail 라벨 이름을 정합니다. 시험 중 전용 폴더에는 새로 만든 시험 메일만 넣습니다. `--max-copies`는 시도 건수만 제한하므로 일반 INBOX에서 이 절차를 사용하면 다른 새 메일도 복사될 수 있습니다.
 
-1. `config.example.toml`을 비공개 파일 `config.trial.toml`로 복사하고 `folders`에 빈 전용 폴더 하나만 지정합니다. 계정과 비밀번호는 그대로 `.env`에서 읽습니다.
+1. `config.example.toml`을 비공개 파일 `config.trial.toml`로 복사합니다. `folders = ["PostNaruTrial"]`처럼 빈 전용 폴더 이름 하나를 적고 `smart_folders = false`로 설정합니다. 계정과 비밀번호는 그대로 `.env`에서 읽습니다.
 2. 아래 명령을 같은 셸에서 실행합니다. 시험마다 고유한 Compose 프로젝트와 Gmail 라벨을 사용합니다. `check`가 통과한 뒤 `activate`로 그 폴더의 시작점을 별도 볼륨에 저장합니다.
 
 ```sh
 trial_project="postnaru-trial-$(date +%Y%m%d%H%M%S)-$$"
 trial() {
   docker compose -p "$trial_project" run --rm -e GMAIL_LABEL="$trial_project" \
+    -e INITIAL_IMPORT= -e NAVER_EXTRA_FOLDERS='[]' \
     -v "$PWD/config.trial.toml:/etc/postnaru/config.toml:ro" bridge "$@"
 }
 trial check && trial activate
@@ -22,7 +23,7 @@ trial check && trial activate
 4. Gmail에서 지정한 한 건만 읽고 같은 명령을 반복합니다. 네이버에서는 그 메일만 읽음으로 바뀌어야 합니다. 한 번 더 실행해 추가 복사·읽음 쓰기가 0인지 확인합니다.
 5. 양쪽에서 이번에 만든 메일을 삭제하고 Gmail 시험 라벨과 새로 만든 빈 네이버 시험 폴더를 정리합니다. 라벨 삭제만으로는 Gmail 메시지가 없어지지 않습니다. 시험 기록까지 지울 때는 시험을 종료한 같은 셸에서 `docker compose -p "${trial_project:?}" --profile live down -v`로 이번 시험 볼륨만 지웁니다.
 
-실제 INBOX의 `UIDVALIDITY=0` 환경을 시험할 때는 새 UID·원문 해시·서버 수신 시각을 모두 대조하는 전용 허용 목록이 필요합니다. [INBOX 제한 시험](../tests/inbox_canary.rs)
+실제 INBOX의 `UIDVALIDITY=0` 환경을 시험할 때는 `folders = ["INBOX"]`, `smart_folders = false`로 제한하고 새 UID·원문 해시·서버 수신 시각을 모두 대조하는 전용 허용 목록을 사용합니다. [INBOX 제한 시험](../tests/inbox_canary.rs)
 
 ## IMAP에서 확인할 한계
 

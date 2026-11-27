@@ -146,6 +146,21 @@ impl State {
         Self::open_checked(dir, config, OpenMode::RetryActivation)
     }
 
+    /// Only a valid active volume may skip the explicit first-start activation.
+    pub fn already_active(dir: &Path, config: &Config) -> Result<bool> {
+        if !dir.join("postnaru.db").try_exists()? {
+            if dir.join("identity").try_exists()? {
+                return Err(Error("state-missing-restore-required"));
+            }
+            return Ok(false);
+        }
+        match Self::open(dir, config, true) {
+            Ok(_) => Ok(true),
+            Err(Error("activation-incomplete")) => Ok(false),
+            Err(error) => Err(error),
+        }
+    }
+
     fn check_retry_activation(&self) -> Result<()> {
         match self.get("active")?.as_deref() {
             Some("1") => return Err(Error("state-already-exists")),

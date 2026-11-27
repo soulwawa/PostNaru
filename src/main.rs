@@ -1,14 +1,14 @@
 use clap::{Parser, Subcommand};
 use postnaru::{
-    config::{Config, private_write_new},
+    config::{Config, InitialImport, mailbox_name, private_write_new},
     engine,
     error::{Error, Result},
     gmail::Backend,
     now, oauth,
-    source::{Naver, Source},
+    source::Naver,
     state::{self, State},
 };
-use std::{path::PathBuf, time::Duration};
+use std::{io::IsTerminal, path::PathBuf, time::Duration};
 
 #[derive(Parser)]
 #[command(version, about = "Conservative Naver IMAP → Gmail bridge")]
@@ -22,10 +22,14 @@ struct Cli {
 enum Command {
     /// Validate local configuration only; never connect or create state.
     CheckConfig,
-    /// Authenticate and read mailbox snapshots; no mail, label or state writes.
+    /// Preview unread and first-import counts per mailbox, without writing mail or state.
     Check,
     /// Establish persistent activation boundaries; does not copy mail.
-    Activate,
+    Activate {
+        /// Resume an already active, validated volume.
+        #[arg(long)]
+        if_needed: bool,
+    },
     /// Explicitly establish a boundary for a newly allowlisted folder.
     AddFolder { name: String },
     /// One synchronization cycle (remote writes).
@@ -90,15 +94,47 @@ async fn execute(cli: Cli) -> Result<()> {
             let mut source = Naver::new(&config)?;
             let mut dest = Backend::new(&config)?;
             engine::check_identity(&mut dest, &config).await?;
-            let mut zero_uidvalidity_folders = 0;
-            for name in &config.folders {
-                if source.snapshot(name).await?.epoch == 0 {
-                    zero_uidvalidity_folders += 1;
+            let rows = engine::preview(&mut source, &config, now()).await?;
+            let unread: usize = rows.iter().map(|row| row.unread).sum();
+            let initial: usize = rows.iter().map(|row| row.selected).sum();
+            if std::io::stdout().is_terminal() {
+                let mode = match config.initial_import {
+                    InitialImport::NewOnly => "새 메일부터".into(),
+                    InitialImport::Unread => "현재 안 읽은 메일".into(),
+                    InitialImport::Count(n) => format!("최근 {n}통"),
+                    InitialImport::Days(n) => format!("최근 {n}일"),
+                    InitialImport::Since(start) => format!(
+                        "{}부터 (한국 시간)",
+                        chrono::DateTime::from_timestamp(start + 9 * 3600, 0)
+                            .ok_or(Error("initial-import-invalid"))?
+                            .date_naive()
+                    ),
+                };
+                println!("두 계정 연결 확인 · 새 설치 미리보기 ({mode})");
+                for row in &rows {
+                    println!(
+                        "{}  ·  안 읽음 {}통, 처음 가져올 메일 {}통",
+                        config.display_folder(&row.name),
+                        row.unread,
+                        row.selected
+                    );
                 }
+                println!("합계  ·  안 읽음 {unread}통, 처음 가져올 메일 {initial}통");
+                println!("이미 활성화한 설치는 저장된 이력에서 이어갑니다.");
+                println!("상시 동기화를 시작하려면 ./scripts/start.sh 를 실행하세요.");
+            } else {
+                let folders: Vec<_> = rows.iter().map(|row| serde_json::json!({
+                    "name": config.display_folder(&row.name), "unread":row.unread, "initial":row.selected,
+                })).collect();
+                println!(
+                    "{}",
+                    serde_json::json!({
+                        "read_only_check":"passed", "write_permissions_tested":false,
+                        "zero_uidvalidity_folders":rows.iter().filter(|row| row.snapshot.epoch==0).count(),
+                        "preview_basis":"fresh_activation", "folders":folders, "unread_total":unread, "initial_total":initial,
+                    })
+                );
             }
-            println!(
-                "{{\"read_only_check\":\"passed\",\"write_permissions_tested\":false,\"zero_uidvalidity_folders\":{zero_uidvalidity_folders}}}"
-            );
             Ok(())
         }
         Command::Status | Command::Health { .. } => {
@@ -125,9 +161,18 @@ async fn execute(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Activate => {
+        Command::Activate { if_needed } => {
             state::prepare_dir(&config.state_dir)?;
-            let _lock = state::lock(&config.state_dir)?;
+            let guard = match state::lock(&config.state_dir) {
+                Ok(lock) => Some(lock),
+                Err(Error("instance-locked")) if if_needed => None,
+                Err(error) => return Err(error),
+            };
+            if if_needed && State::already_active(&config.state_dir, &config)? {
+                println!("{{\"activation\":\"already-active\",\"remote_writes\":0}}");
+                return Ok(());
+            }
+            let _lock = guard.ok_or(Error("instance-locked"))?;
             let mut dest = Backend::new(&config)?;
             engine::check_identity(&mut dest, &config).await?;
             let mut source = Naver::new(&config)?;
@@ -137,14 +182,21 @@ async fn execute(cli: Cli) -> Result<()> {
             Ok(())
         }
         Command::AddFolder { name } => {
-            if !config.folders.contains(&name) {
+            let mut source = Naver::new(&config)?;
+            let folders = engine::selected_folders(&mut source, &config).await?;
+            let name = if folders.contains(&name) {
+                name
+            } else {
+                mailbox_name(&name)
+            };
+            if !folders.contains(&name) {
                 return Err(Error("folder-not-allowlisted"));
             }
             let _lock = state::lock(&config.state_dir)?;
             let state = State::open(&config.state_dir, &config, false)?;
             let mut dest = Backend::new(&config)?;
             engine::check_identity(&mut dest, &config).await?;
-            engine::add_folder(&state, &mut Naver::new(&config)?, &name, now()).await
+            engine::add_folder(&state, &mut source, &name, now()).await
         }
         Command::Backup { output } => {
             let _lock = state::lock(&config.state_dir)?;

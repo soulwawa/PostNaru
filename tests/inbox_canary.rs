@@ -101,7 +101,8 @@ async fn live_cycle() -> Result<engine::Report> {
     let raw_scope = std::fs::read("/run/canary/scope.json")?;
     let scope: Scope =
         serde_json::from_slice(&raw_scope).map_err(|_| Error("canary-scope-invalid"))?;
-    if config.folders != ["INBOX"]
+    if config.smart_folders
+        || config.folders != ["INBOX"]
         || config.copy_label() != Some(scope.gmail_label.as_str())
         || !scope.gmail_label.starts_with("PostNaru-INBOX-Test-")
         || config.max_copies_per_cycle != 3

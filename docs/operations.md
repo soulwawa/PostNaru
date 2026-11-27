@@ -9,9 +9,11 @@ docker compose run --build --rm bridge check-config
 docker compose run --rm bridge check
 ```
 
-`check-config`는 두 주소와 앱 비밀번호 형식을 로컬에서 검사합니다. `check`는 두 메일 서버에 로그인해 메일함 정보와 Gmail 확장 기능을 조회합니다. 메일·플래그·라벨과 기준 DB는 생성하지 않습니다.
+`check-config`는 두 주소와 앱 비밀번호 형식을 로컬에서 검사합니다. `check`는 두 메일 서버에 로그인한 뒤 대상 네이버 메일함별로 안 읽은 통수와 현재 설정으로 처음 가져올 통수를 표시합니다. 본문을 열거나 메일·라벨·상태 DB를 쓰지 않습니다. 메일함이 크면 플래그와 수신 시각 조회에 시간이 걸릴 수 있습니다.
 
-`check` 결과의 `zero_uidvalidity_folders`는 UIDVALIDITY 0을 반환한 메일함 수입니다. 0은 허용하되, 실행 시 UIDNEXT 관측 최댓값과 각 메시지의 원문·서버 수신 시각을 검증합니다. 서버가 이 값들을 모두 그대로 재사용하면 재생성을 완전히 구별할 수 없으므로, 네이버 메일함을 복원·재삽입한 뒤에는 기존 상태로 자동 재개하지 않습니다.
+`docker compose run --rm -T bridge check`는 JSON을 출력합니다. `unread_total`은 안 읽은 통수, `initial_total`은 새 설치의 최초 가져오기 대상 통수, `zero_uidvalidity_folders`는 UIDVALIDITY 0을 반환한 메일함 수입니다. 미리보기는 검사 시점의 네이버 상태를 기준으로 합니다. 이미 운영 중인 설치의 대기열은 `status`로 확인합니다.
+
+UIDVALIDITY 0은 허용하되, 실행 시 UIDNEXT 관측 최댓값과 각 메시지의 원문·서버 수신 시각을 검증합니다. 서버가 이 값들을 모두 그대로 재사용하면 재생성을 완전히 구별할 수 없으므로, 네이버 메일함을 복원·재삽입한 뒤에는 기존 상태로 자동 재개하지 않습니다.
 
 ## 활성화와 제한 시험
 
@@ -25,31 +27,28 @@ docker compose run --rm bridge check
 
 실제 INBOX 시험에 일반 `once --max-copies 3`을 쓰면 동시에 도착한 일반 메일까지 대상이 될 수 있습니다. 실제 INBOX에서 시험 메일만 허용하려면 별도 상태와 `tests/inbox_canary.rs`의 허용 목록 기반 시험을 사용합니다. 준비된 최대 3개 UID·원문 해시·수신 시각만 통과시키고 일반 실행과 같은 동기화 엔진을 호출합니다. 시험 목록의 지문도 DB에 고정합니다. **이 INBOX 시험 상태는 일반 `once`/`run`에 사용하거나 운영 상태로 승격하지 않습니다.** 다른 신규 UID를 의도적으로 제외한 시험 전용 이력입니다.
 
-Gmail 라벨은 `.env`의 `GMAIL_LABEL`에서 선택합니다. 네이버에서 가져올 폴더의 기본값은 `INBOX`입니다. 폴더 목록을 바꾸려면 `config.example.toml`을 개인 TOML로 복사해 `/etc/postnaru/config.toml`에 읽기 전용으로 마운트합니다. 그 설정을 쓰는 모든 명령과 서비스에 같은 마운트를 적용합니다. 이미 활성화한 상태에 새 폴더를 추가할 때는 허용 목록에 ASCII IMAP 폴더 이름을 적고 `add-folder 폴더이름`을 한 번 실행해 새 경계를 저장합니다. [Gmail 라벨 설정 예시](../README.md#gmail-라벨-선택하기)
+새 설치는 받은메일함과 네이버 IMAP 목록에 있는 청구·결제, 프로모션, SNS, 카페를 선택합니다. 처음 시작한 뒤 새로 보이는 스마트메일함은 발견 시점 이후부터 처리합니다. 기존 버전에서 활성화한 볼륨은 저장해 둔 메일함 범위를 유지합니다. 예전 개인 TOML은 `smart_folders = true`를 명시해야 기본 스마트메일함을 조회합니다.
+
+개인 메일함을 포함하려면 `.env`에 `NAVER_EXTRA_FOLDERS='["업무", "영수증"]'`처럼 이름을 입력합니다. 처음 시작할 때는 이 메일함들도 최초 가져오기 범위에 포함됩니다. 이미 운영 중이라면 서비스를 멈춘 뒤 `docker compose run --rm bridge add-folder '업무'`처럼 새 메일함별로 시작점을 저장하고 `./scripts/start.sh`로 재개하세요. 기존 버전의 볼륨에서 스마트메일함을 추가할 때도 같은 방법을 사용합니다. Gmail에서 붙일 라벨은 `GMAIL_LABEL`에서 정합니다. [Gmail 라벨 설정](../README.md#gmail-라벨-선택하기)
 
 ## 실행, 관측, 중지
 
-연결 검사와 제한 시험을 마친 뒤, 상시 동기화를 시작할 때만 실행합니다. 새 운영 볼륨에서는 먼저 `docker compose run --rm bridge activate`로 현재 메일함의 시작점을 저장합니다.
+터미널에서 확인한 범위로 동기화를 시작할 때 `./scripts/start.sh`를 실행합니다. 새 상태 볼륨에서는 한 번 활성화한 뒤 백그라운드 서비스를 시작합니다. 이미 활성화된 같은 계정의 볼륨에서는 이력을 확인하고 재개합니다.
 
 ```sh
-docker compose --profile live up -d
+./scripts/start.sh
 docker compose logs --tail 50 bridge
 docker compose run --rm bridge status
 docker compose exec bridge postnaru health --liveness
 docker compose exec bridge postnaru health
 docker compose stop bridge
-docker compose restart bridge
 ```
 
 `status.running`/`health --liveness`는 OS 잠금 소유를 확인합니다. `last_success`는 오류/보류가 없는 최근 주기이고 `last_cycle`과 구분됩니다. `health`는 잠금, 최근 성공 시각, 마지막 오류를 함께 검사합니다. 보류가 있으면 다른 메일이 처리돼도 readiness가 나빠질 수 있습니다. Docker healthcheck의 실패는 자동 재시작 기능이 아닙니다. `last_*` 값은 Unix 초이고 `copies`, `events`, `issues`, `blocked_folders`는 처리 상태를 나타냅니다. 정상 대기열이 남아 있을 수 있으므로 `last_success`를 전체 대기열 소진으로 해석하지 않습니다.
 
 잠금은 같은 상태 디렉터리를 공유하는 실행을 막습니다. 계정 쌍마다 하나의 운영 상태를 사용하며, DB 복제본을 다른 경로에 두고 동시에 실행하지 않습니다. 전용 시험 상태는 운영 전 별도로 종료합니다.
 
-기본 자동 재시작은 `no`입니다. 호스트가 재시작된 뒤에도 계속 실행하려면 다음 override를 사용합니다.
-
-```sh
-docker compose -f compose.yaml -f compose.autostart.yaml --profile live up -d
-```
+`./scripts/start.sh`로 시작한 컨테이너는 Docker가 재시작될 때도 자동으로 실행됩니다(`unless-stopped`). 직접 `stop`한 뒤에는 같은 시작 명령으로 재개하세요. 호스트 재부팅 후 동기화를 계속하려면 Docker 자체도 실행 중이어야 합니다.
 
 SIGTERM/SIGINT는 현재 대기를 취소하고 종료합니다. 진행 중 원격 쓰기는 다음 실행에서 불확실 상태로 복구합니다. `stop_grace_period`는 20초입니다. 인증/권한/용량 오류는 최대 1시간 간격, 기타 재시도는 30초부터 지수 백오프하며 상태를 DB에 남깁니다. 글로벌 연결 실패도 백오프합니다. 성공 주기 간 대기는 설정된 폴링 주기입니다. 읽음 지연은 대기 시간에 처리·통신 시간과 재시도를 더한 값이며 실시간을 보장하지 않습니다.
 

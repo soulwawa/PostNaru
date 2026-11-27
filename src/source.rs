@@ -1,12 +1,12 @@
 use crate::{
-    config::{Config, app_password},
+    config::{Config, SMART_FOLDERS, app_password, mailbox_name},
     error::{Error, Result},
     hash,
 };
 use async_imap::{
     Session,
-    imap_proto::{AttributeValue, Response, Status},
-    types::{Flag, Mailbox},
+    imap_proto::{AttributeValue, MailboxDatum, Response, Status},
+    types::{Flag, Mailbox, NameAttribute},
 };
 use futures_util::TryStreamExt;
 use std::{fmt::Debug, future::Future, time::Duration};
@@ -27,13 +27,16 @@ pub struct Mail {
 }
 
 pub trait Source {
+    async fn smart_folders(&mut self) -> Result<Vec<String>> {
+        Err(Error("smart-folders-unsupported"))
+    }
     async fn snapshot(&mut self, folder: &str) -> Result<Snapshot>;
-    /// Visit pre-activation UIDs and receive times, returning the UIDNEXT observed during the scan.
+    /// Visit pre-activation UIDs, receive times and Seen flags. Return the observed UIDNEXT.
     async fn history(
         &mut self,
         _folder: &str,
         _boundary: Snapshot,
-        _visit: impl FnMut(u32, i64) -> Result<()>,
+        _visit: impl FnMut(u32, i64, bool) -> Result<()>,
     ) -> Result<u32> {
         Err(Error("initial-import-unsupported"))
     }
@@ -158,11 +161,62 @@ async fn select<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     Ok(selected)
 }
 
+async fn list_smart_folders<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<S>,
+) -> Result<Vec<String>> {
+    let known = SMART_FOLDERS.map(mailbox_name);
+    let mut available = Vec::new();
+    let command = session
+        .run_command(r#"LIST "" "*""#)
+        .await
+        .map_err(imap_error)?;
+    loop {
+        let row = session
+            .read_response()
+            .await
+            .map_err(|_| Error("network"))?
+            .ok_or(Error("network"))?;
+        match row.parsed() {
+            Response::Done { tag, status, .. } if tag == &command => {
+                if *status != Status::Ok {
+                    return Err(Error("imap-rejected"));
+                }
+                return Ok(known
+                    .into_iter()
+                    .filter(|name| available.contains(name))
+                    .collect());
+            }
+            Response::Data {
+                status: Status::Bye,
+                ..
+            } => return Err(Error("network")),
+            Response::MailboxData(MailboxDatum::List(entry))
+                if known.iter().any(|wire| wire == entry.name.as_ref())
+                    && !entry.name_attributes.iter().any(|attr| match attr {
+                        NameAttribute::NoSelect
+                        | NameAttribute::All
+                        | NameAttribute::Archive
+                        | NameAttribute::Flagged
+                        | NameAttribute::Drafts
+                        | NameAttribute::Sent
+                        | NameAttribute::Trash
+                        | NameAttribute::Junk => true,
+                        NameAttribute::Extension(name) => name.eq_ignore_ascii_case("NonExistent"),
+                        _ => false,
+                    }) =>
+            {
+                available.push(entry.name.to_string());
+            }
+            _ => (),
+        }
+    }
+}
+
 async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     session: &mut Session<S>,
     folder: &str,
     boundary: Snapshot,
-    mut visit: impl FnMut(u32, i64) -> Result<()>,
+    mut visit: impl FnMut(u32, i64, bool) -> Result<()>,
 ) -> Result<u32> {
     let current = timed(select(session, folder, boundary.epoch, false)).await?;
     if current.next_uid < boundary.next_uid {
@@ -199,8 +253,8 @@ async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
                 ..
             } => return Err(Error("network")),
             Response::Fetch(_, attrs) => {
-                if let Some((uid, received)) = history_entry(attrs, boundary.next_uid)? {
-                    visit(uid, received)?;
+                if let Some((uid, received, seen)) = history_entry(attrs, boundary.next_uid)? {
+                    visit(uid, received, seen)?;
                 }
             }
             _ => (),
@@ -208,28 +262,28 @@ async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     }
 }
 
-fn history_entry(attrs: &[AttributeValue<'_>], next_uid: u32) -> Result<Option<(u32, i64)>> {
-    let (mut uid, mut date, mut deleted) = (None, None, None);
+fn history_entry(attrs: &[AttributeValue<'_>], next_uid: u32) -> Result<Option<(u32, i64, bool)>> {
+    let (mut uid, mut date, mut flags) = (None, None, None);
     for attr in attrs {
         match attr {
             AttributeValue::Uid(value) => uid = Some(*value),
             AttributeValue::InternalDate(value) => date = Some(value.as_ref()),
-            AttributeValue::Flags(flags) => {
-                deleted = Some(flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")))
-            }
+            AttributeValue::Flags(value) => flags = Some(value),
             _ => (),
         }
     }
     let uid = uid
         .filter(|&uid| uid > 0 && uid < next_uid)
         .ok_or(Error("invalid-source-uids"))?;
-    if deleted.ok_or(Error("imap-missing-flags"))? {
+    let flags = flags.ok_or(Error("imap-missing-flags"))?;
+    if flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")) {
         return Ok(None);
     }
     let date = date.ok_or(Error("imap-missing-date"))?;
     let received = chrono::DateTime::parse_from_str(date.trim(), "%d-%b-%Y %H:%M:%S %z")
         .map_err(|_| Error("imap-missing-date"))?;
-    Ok(Some((uid, received.timestamp())))
+    let seen = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
+    Ok(Some((uid, received.timestamp(), seen)))
 }
 
 async fn fetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -311,6 +365,9 @@ async fn verified_seen<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
 }
 
 impl Source for Naver {
+    async fn smart_folders(&mut self) -> Result<Vec<String>> {
+        timed(async { list_smart_folders(&mut self.connect().await?).await }).await
+    }
     async fn snapshot(&mut self, folder: &str) -> Result<Snapshot> {
         timed(async {
             let mut s = self.connect().await?;
@@ -322,7 +379,7 @@ impl Source for Naver {
         &mut self,
         folder: &str,
         boundary: Snapshot,
-        visit: impl FnMut(u32, i64) -> Result<()>,
+        visit: impl FnMut(u32, i64, bool) -> Result<()>,
     ) -> Result<u32> {
         let mut session = timed(self.connect()).await?;
         history_metadata(&mut session, folder, boundary, visit).await
@@ -459,6 +516,25 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn smart_folder_list_uses_only_selectable_receiving_folders_and_requires_completion() {
+        let list = (r#"LIST "" "*""#.to_string(),
+            b"* LIST () \"/\" \"SNS\"\r\n* LIST () \"/\" \"&zK2tbAC3rLDIHA-\"\r\n* LIST (\\Noselect) \"/\" \"&1QS4XLqowVg-\"\r\n* LIST (\\Trash) \"/\" \"&znTTmA-\"\r\n* LIST () \"/\" \"Private\"\r\n* LIST () \"/\" \"Private/SNS\"\r\n".to_vec());
+        for (status, expected) in [
+            (
+                Some("OK complete"),
+                Ok(vec![mailbox_name("청구·결제"), "SNS".into()]),
+            ),
+            (Some("NO incomplete"), Err(Error("imap-rejected"))),
+            (None, Err(Error("network"))),
+        ] {
+            let (mut s, task) = session_ending(vec![login(), list.clone()], status).await;
+            assert_eq!(list_smart_folders(&mut s).await, expected);
+            drop(s);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn history_reads_only_metadata_below_the_original_uid_boundary() {
         let mut examined = selection("EXAMINE", 0);
         examined.1 =
@@ -466,7 +542,7 @@ mod tests {
         let (mut s, task) = session(vec![
             login(), examined,
             ("UID FETCH 1:7 (UID FLAGS INTERNALDATE)".into(),
-             b"* 1 FETCH (UID 2 FLAGS (\\Deleted) INTERNALDATE \"12-Nov-2026 10:00:00 +0900\")\r\n* 2 FETCH (UID 7 FLAGS () INTERNALDATE \"12-Nov-2026 10:00:00 +0900\")\r\n".to_vec()),
+             b"* 1 FETCH (UID 2 FLAGS (\\Deleted) INTERNALDATE \"12-Nov-2026 10:00:00 +0900\")\r\n* 2 FETCH (UID 6 FLAGS (\\Seen) INTERNALDATE \"12-Nov-2026 10:00:00 +0900\")\r\n* 3 FETCH (UID 7 FLAGS () INTERNALDATE \"12-Nov-2026 10:00:00 +0900\")\r\n".to_vec()),
         ]).await;
         let boundary = Snapshot {
             epoch: 0,
@@ -474,13 +550,16 @@ mod tests {
             exists: 2,
         };
         let mut selected = Vec::new();
-        history_metadata(&mut s, "INBOX", boundary, |uid, received| {
-            selected.push((uid, received));
+        history_metadata(&mut s, "INBOX", boundary, |uid, received, seen| {
+            selected.push((uid, received, seen));
             Ok(())
         })
         .await
         .unwrap();
-        assert_eq!(selected, [(7, INTERNAL_DATE)]);
+        assert_eq!(
+            selected,
+            [(6, INTERNAL_DATE, true), (7, INTERNAL_DATE, false)]
+        );
         drop(s);
         task.await.unwrap();
 
@@ -490,7 +569,7 @@ mod tests {
             ..boundary
         };
         assert_eq!(
-            history_metadata(&mut s, "INBOX", regressed, |_, _| unreachable!()).await,
+            history_metadata(&mut s, "INBOX", regressed, |_, _, _| unreachable!()).await,
             Err(Error("uidnext-regressed"))
         );
         drop(s);
@@ -511,7 +590,7 @@ mod tests {
                 exists: 1,
             };
             let mut rows = 0;
-            let result = history_metadata(&mut s, "INBOX", boundary, |_, _| {
+            let result = history_metadata(&mut s, "INBOX", boundary, |_, _, _| {
                 rows += 1;
                 Ok(())
             })
