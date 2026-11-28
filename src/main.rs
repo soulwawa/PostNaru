@@ -183,13 +183,14 @@ async fn execute(cli: Cli) -> Result<()> {
                 if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
                     return Err(Error("onboarding-terminal-required"));
                 }
-                println!("두 계정의 연결을 확인하고 있습니다.");
+                console::Term::stdout().write_line("  계정 연결 확인 중…")?;
             }
             let mut dest = Backend::new(&config)?;
             engine::check_identity(&mut dest, &config).await?;
             let mut source = Naver::new(&config)?;
             if interactive {
                 let term = console::Term::stdout();
+                term.clear_last_lines(1)?;
                 onboarding::first_start(
                     &mut source,
                     &config,

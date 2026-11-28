@@ -286,7 +286,13 @@ impl Rig {
             &mut screen,
         )
         .await;
-        (result, String::from_utf8(screen).unwrap())
+        // Compare the text on each row independently of terminal column padding.
+        let text = String::from_utf8(screen).unwrap();
+        let rows = text
+            .lines()
+            .map(|line| line.split_whitespace().collect::<Vec<_>>().join(" "))
+            .collect::<Vec<_>>();
+        (result, rows.join("\n"))
     }
     async fn cycle(&mut self, time: i64) -> Result<engine::Report> {
         engine::cycle(
@@ -331,7 +337,7 @@ async fn first_start_saves_only_the_confirmed_folders_and_range_across_restart()
     let (result, screen) = r.first_start("0\n1,3,3\n\nR\n3\n3\n0\n1\n시작\n").await;
     result.unwrap();
     assert!(screen.contains("목록에 있는 번호"));
-    assert!(screen.contains("프로모션 · 안 읽음 1통"));
+    assert!(screen.contains("3. 프로모션 1통"));
     assert!(screen.contains("처음 가져올 메일 합계 2통"));
     assert!(screen.contains("최근 1통"));
     assert!(screen.contains("처음 가져올 메일 합계 1통"));
@@ -402,9 +408,12 @@ async fn arrows_choose_mailboxes_edit_the_range_and_require_enter_to_start() {
         .await;
     result.unwrap();
     assert!(screen.contains("메일함을 한 곳 이상 선택하세요."));
-    assert!(screen.contains("› 2. [ ] SNS"));
-    assert!(screen.contains("› 2. [x] SNS"));
-    assert_eq!(screen.matches("처음 가져올 메일 합계 1통").count(), 2);
+    assert!(screen.contains("› · 해제 2. SNS"));
+    assert!(screen.contains("› ✓ 선택 2. SNS"));
+    let (first_preview, revised) = screen.split_once("최근 몇 통").unwrap();
+    for preview in [first_preview, revised] {
+        assert!(preview.contains("처음 가져올 메일 합계 1통"));
+    }
     assert_eq!(r.state.confirmed_folders().unwrap().unwrap(), ["SNS"]);
     assert_eq!(r.count("copies", "folder='SNS' AND uid=2"), 1);
 }

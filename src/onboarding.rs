@@ -2,7 +2,7 @@ use crate::{
     config::{Config, InitialImport},
     engine,
     error::{Error, Result},
-    menu::{self, Choice},
+    menu::{Choice, Page, Screen},
     now,
     source::Source,
     state::State,
@@ -15,26 +15,31 @@ use std::{
 
 fn choose_folders(
     read: &mut impl FnMut() -> io::Result<Key>,
-    out: &mut impl Write,
+    screen: &mut Screen<'_, impl Write>,
     config: &Config,
     available: &[(String, usize)],
     selected: &[String],
 ) -> Result<Vec<String>> {
-    let labels: Vec<_> = available
+    let counts: Vec<_> = available
         .iter()
-        .map(|(name, unread)| format!("{} · 안 읽음 {unread}통", config.display_folder(name)))
+        .map(|(name, count)| (config.display_folder(name), *count))
         .collect();
     let mut checks: Vec<_> = available
         .iter()
         .map(|(name, _)| selected.contains(name))
         .collect();
-    writeln!(out, "\n연동할 네이버 메일함")?;
-    writeln!(
-        out,
-        "↑↓ 이동 · ← 해제 · → 선택 · Space 전환 · Enter 다음 · Q 취소"
-    )?;
+    let mut notice = "";
     loop {
-        match menu::pick(read, out, &labels, 0, Some(&mut checks))? {
+        match screen.pick(
+            read,
+            &[],
+            &mut Page::Folders {
+                counts: &counts,
+                checks: &mut checks,
+            },
+            0,
+            notice,
+        )? {
             Choice::Focused(_) => (),
             Choice::Typed(value) if value == "전체" => checks.fill(true),
             Choice::Typed(value) => {
@@ -48,10 +53,7 @@ fn choose_folders(
                     })
                     .collect();
                 let Some(numbers) = numbers else {
-                    writeln!(
-                        out,
-                        "목록에 있는 번호를 입력하세요. 여러 개는 1,3처럼 입력합니다."
-                    )?;
+                    notice = "목록에 있는 번호를 입력하세요. 여러 개는 1,3처럼 입력합니다.";
                     continue;
                 };
                 for (i, checked) in checks.iter_mut().enumerate() {
@@ -70,7 +72,8 @@ fn choose_folders(
 
 fn choose_range(
     read: &mut impl FnMut() -> io::Result<Key>,
-    out: &mut impl Write,
+    screen: &mut Screen<'_, impl Write>,
+    folders: &str,
     default: InitialImport,
 ) -> Result<InitialImport> {
     let initial = match default {
@@ -80,21 +83,15 @@ fn choose_range(
         InitialImport::Days(_) => 3,
         InitialImport::Since(_) => 4,
     };
-    let labels = [
-        "1. 새 메일부터",
-        "2. 현재 안 읽은 메일 전부",
-        "3. 최근 N통",
-        "4. 최근 N일",
-        "5. 지정 날짜부터",
-    ];
+    let preset = default.description()?;
+    let completed = [folders];
+    let mut page = Page::Range {
+        initial,
+        preset: &preset,
+    };
+    let mut notice = "";
     loop {
-        writeln!(
-            out,
-            "\n처음 가져올 범위 (기본값 {})",
-            default.description()?
-        )?;
-        writeln!(out, "↑↓ 이동 · Enter 선택 · Q 취소")?;
-        let index = match menu::pick(read, out, &labels, initial, None)? {
+        let index = match screen.pick(read, &completed, &mut page, initial, notice)? {
             Choice::Focused(i) => i,
             Choice::Typed(value) => match value.as_str() {
                 "1" => 0,
@@ -103,7 +100,7 @@ fn choose_range(
                 "4" => 3,
                 "5" => 4,
                 _ => {
-                    writeln!(out, "1부터 5까지의 번호를 선택하세요.")?;
+                    notice = "1부터 5까지의 번호를 선택하세요.";
                     continue;
                 }
             },
@@ -116,37 +113,42 @@ fn choose_range(
             _ => ("since", "시작 날짜를 YYYY-MM-DD로 입력하세요 (한국 시간)"),
         };
         let enter = if index == initial {
-            default.description()?
+            preset.as_str()
         } else {
-            "범위 다시 선택".into()
+            "범위 다시 선택"
         };
+        let mut hint = format!("Enter {enter}   Q 취소");
         loop {
-            let arg = menu::line(read, out, &format!("{prompt} (Enter {enter} · Q 취소)"), "")?;
+            let arg = screen.line(read, &completed, prompt, &hint, "")?;
             if arg.is_empty() {
                 if index == initial {
                     return Ok(default);
                 }
+                notice = "";
                 break;
             }
             if let Ok(mode) = format!("{key}:{arg}").parse() {
                 return Ok(mode);
             }
-            writeln!(
-                out,
-                "통수와 일수는 1 이상의 정수, 날짜는 유효한 YYYY-MM-DD 형식으로 입력하세요."
-            )?;
+            hint = if key == "since" {
+                "유효한 날짜를 YYYY-MM-DD 형식으로 입력하세요."
+            } else {
+                "1 이상의 정수를 입력하세요."
+            }
+            .into();
         }
     }
 }
 
-fn confirm_start(read: &mut impl FnMut() -> io::Result<Key>, out: &mut impl Write) -> Result<bool> {
-    let actions = ["취소", "이 설정으로 시작", "다시 선택"];
-    writeln!(
-        out,
-        "↑↓ 또는 ←→ 이동 · Enter 결정 · S 시작 · R 다시 선택 · Q 취소"
-    )?;
+fn confirm_start(
+    read: &mut impl FnMut() -> io::Result<Key>,
+    screen: &mut Screen<'_, impl Write>,
+    completed: &[&str],
+    counts: &[(&str, usize)],
+    mut notice: &str,
+) -> Result<bool> {
     loop {
-        match menu::pick(read, out, &actions, 0, None)? {
+        match screen.pick(read, completed, &mut Page::Review(counts), 0, notice)? {
             Choice::Focused(1) => return Ok(true),
             Choice::Focused(2) => return Ok(false),
             Choice::Focused(_) => return Err(Error("onboarding-cancelled")),
@@ -154,10 +156,7 @@ fn confirm_start(read: &mut impl FnMut() -> io::Result<Key>, out: &mut impl Writ
                 "s" | "시작" => return Ok(true),
                 "r" | "다시 선택" => return Ok(false),
                 "" => return Err(Error("onboarding-cancelled")),
-                _ => writeln!(
-                    out,
-                    "시작하려면 ‘이 설정으로 시작’을 고르고 Enter를 누르세요."
-                )?,
+                _ => notice = "시작하려면 ‘이 설정으로 시작’을 고르고 Enter를 누르세요.",
             },
         }
     }
@@ -170,61 +169,48 @@ pub async fn first_start<S: Source>(
     read: &mut impl FnMut() -> io::Result<Key>,
     out: &mut impl Write,
 ) -> Result<()> {
+    let mut screen = Screen::new(out);
+    screen.status(&[], "네이버 메일함을 확인하고 있습니다…")?;
     let names = engine::selected_folders(source, config).await?;
     let mut selected = config.clone();
     selected.folders.clone_from(&names);
     // The operator chooses individual mailboxes, including when all current ones are chosen.
     selected.smart_folders = false;
     loop {
-        writeln!(out, "네이버 메일함의 안 읽은 통수를 확인하고 있습니다.")?;
-        out.flush()?;
+        screen.status(&[], "네이버 메일함의 안 읽은 통수를 확인하고 있습니다…")?;
         let mut available = Vec::new();
         for name in &names {
             available.push((name.clone(), source.unread_count(name).await?));
         }
-        selected.folders = choose_folders(read, out, config, &available, &selected.folders)?;
-        selected.initial_import = choose_range(read, out, selected.initial_import)?;
+        selected.folders =
+            choose_folders(read, &mut screen, config, &available, &selected.folders)?;
+        let folders = format!("{}개 선택", selected.folders.len());
+        selected.initial_import =
+            choose_range(read, &mut screen, &folders, selected.initial_import)?;
+        let range = selected.initial_import.description()?;
+        let completed = [folders.as_str(), range.as_str()];
+        let mut notice = "";
         loop {
-            writeln!(out, "선택한 메일함의 예상 통수를 계산하고 있습니다.")?;
-            out.flush()?;
+            screen.status(&completed, "예상 통수를 계산하고 있습니다…")?;
             let preview = if selected.initial_import == InitialImport::NewOnly {
                 engine::boundaries(source, &selected).await?
             } else {
                 engine::preview(source, &selected, now()).await?
             };
-            writeln!(
-                out,
-                "\n최초 가져오기 미리보기 · {}",
-                selected.initial_import.description()?
-            )?;
-            for row in &preview {
-                writeln!(
-                    out,
-                    "  {} · {}통",
-                    config.display_folder(&row.name),
-                    row.selected
-                )?;
-            }
-            let total: usize = preview.iter().map(|r| r.selected).sum();
-            writeln!(out, "처음 가져올 메일 합계 {total}통")?;
-            writeln!(
-                out,
-                "시작하면 선택한 메일함에 새로 도착하는 메일도 계속 받습니다."
-            )?;
-            if !confirm_start(read, out)? {
+            let counts: Vec<_> = preview
+                .iter()
+                .map(|row| (config.display_folder(&row.name), row.selected))
+                .collect();
+            if !confirm_start(read, &mut screen, &completed, &counts, notice)? {
                 break;
             }
-            writeln!(out, "현재 메일함에서 시작 범위를 다시 확인하고 있습니다.")?;
-            out.flush()?;
+            screen.status(&completed, "선택한 범위와 최신 메일함을 확인하고 있습니다…")?;
             let state = State::for_activation(&config.state_dir, config)?;
             match engine::activate_with_preview(&state, source, &selected, now(), Some(&preview))
                 .await
             {
                 Err(Error("initial-preview-changed")) => {
-                    writeln!(
-                        out,
-                        "확인하는 동안 메일함이 바뀌었습니다. 새 예상 통수를 확인해 주세요."
-                    )?;
+                    notice = "메일함이 바뀌었습니다. 새 예상 통수를 확인해 주세요.";
                 }
                 result => return result,
             }
