@@ -268,10 +268,21 @@ impl Rig {
     }
     async fn first_start(&mut self, answers: &str) -> (Result<()>, String) {
         let mut screen = Vec::new();
+        let mut keys = answers.chars().map(|c| match c {
+            '\n' => console::Key::Enter,
+            '↑' => console::Key::ArrowUp,
+            '↓' => console::Key::ArrowDown,
+            '←' => console::Key::ArrowLeft,
+            '→' => console::Key::ArrowRight,
+            '\x1b' => console::Key::Escape,
+            '\x03' => console::Key::CtrlC,
+            '\x7f' => console::Key::Backspace,
+            _ => console::Key::Char(c),
+        });
         let result = postnaru::onboarding::first_start(
             &mut self.source,
             &self.config,
-            &mut answers.as_bytes(),
+            &mut || keys.next().ok_or(std::io::ErrorKind::UnexpectedEof.into()),
             &mut screen,
         )
         .await;
@@ -360,6 +371,11 @@ async fn cancelling_or_losing_input_never_activates_a_fresh_install() {
         "\n3\n취소\n",
         "\n\n",
         "\n\n\n",
+        "\n\n→",
+        "\n\n→←\n",
+        "\n\n→\x1b",
+        "\n\n→\x03",
+        "\n\n→\x04",
         "1\n2\nyes\nQ\n",
     ] {
         assert_eq!(
@@ -370,6 +386,27 @@ async fn cancelling_or_losing_input_never_activates_a_fresh_install() {
         assert!(!r.config.state_dir.join("postnaru.db").exists());
     }
     assert!(r.source.writes.is_empty());
+}
+
+#[tokio::test]
+async fn arrows_choose_mailboxes_edit_the_range_and_require_enter_to_start() {
+    let mut r = Rig::inactive();
+    r.config.smart_folders = true;
+    let before = postnaru::now() - 90;
+    r.source.add("INBOX", mail(false, before));
+    r.source.add("SNS", mail(false, before));
+    r.source.add("SNS", mail(true, before + 1));
+    // Clear both, recheck only SNS, preview unread, then revisit and take the newest message.
+    let (result, screen) = r
+        .first_start("←←↓ \n→→↑→ \n↓\n↓↓\n\n↓\n20\x7f\x7f1\n→\n")
+        .await;
+    result.unwrap();
+    assert!(screen.contains("메일함을 한 곳 이상 선택하세요."));
+    assert!(screen.contains("› 2. [ ] SNS"));
+    assert!(screen.contains("› 2. [x] SNS"));
+    assert_eq!(screen.matches("처음 가져올 메일 합계 1통").count(), 2);
+    assert_eq!(r.state.confirmed_folders().unwrap().unwrap(), ["SNS"]);
+    assert_eq!(r.count("copies", "folder='SNS' AND uid=2"), 1);
 }
 
 #[tokio::test]
@@ -402,8 +439,8 @@ async fn changed_counts_need_new_confirmation_before_activation() {
         // Deliver during the preview, after its UID boundary has been read.
         r.source.snapshots_before_delivery = 1;
         r.source.after_snapshot = Some(mail(false, before));
-        let next = if confirm_again { "s" } else { "" };
-        let (result, screen) = r.first_start(&format!("\n2\ns\n{next}\n")).await;
+        let next = if confirm_again { "→" } else { "" };
+        let (result, screen) = r.first_start(&format!("\n2\n→\n{next}\n")).await;
         assert!(screen.contains("처음 가져올 메일 합계 1통"));
         assert!(screen.contains("처음 가져올 메일 합계 2통"));
         if confirm_again {

@@ -5,6 +5,7 @@ pub mod engine;
 pub mod error;
 pub mod gmail;
 pub mod gmail_imap;
+mod menu;
 pub mod oauth;
 pub mod onboarding;
 pub mod source;

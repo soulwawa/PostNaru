@@ -68,6 +68,7 @@ Neverest의 범용 원장/동기화 설계와 참고 mirror 시험의 재시작�
 | native-tls / tokio-native-tls | 0.2.18 / 0.3.1 | 검증된 IMAP TLS, MIT/Apache-2.0 및 MIT; 어댑터 0.3.1은 2023 릴리스이며 현재 Tokio와 빌드 확인 |
 | sha2 / uuid | 0.11.1 / 1.29.2 | 원문 무결성·작업 식별, MIT 또는 Apache-2.0 |
 | clap / serde / serde_json | 4.6.7 / 1.0.229 / 1.0.154 | CLI·설정/응답, MIT 또는 Apache-2.0 |
+| console | 0.16.6 | 첫 실행 메뉴의 방향키 입력과 터미널 크기·한글 표시 너비 처리. MIT |
 | toml / base64 / futures-util | 0.9.12 / 0.22.1 / 0.3.34 | 설정·API 인코딩·IMAP 스트림, MIT 또는 Apache-2.0; 해당 안정 API 계열을 잠금 |
 | tempfile (시험 전용) | 3.27.0 | 재생성 가능한 합성 DB 격리, MIT 또는 Apache-2.0 |
 

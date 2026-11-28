@@ -189,10 +189,11 @@ async fn execute(cli: Cli) -> Result<()> {
             engine::check_identity(&mut dest, &config).await?;
             let mut source = Naver::new(&config)?;
             if interactive {
+                let term = console::Term::stdout();
                 onboarding::first_start(
                     &mut source,
                     &config,
-                    &mut std::io::stdin().lock(),
+                    &mut || term.read_key_raw(),
                     &mut std::io::stdout().lock(),
                 )
                 .await?;
