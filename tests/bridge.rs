@@ -18,6 +18,7 @@ struct FakeSource {
     mail: BTreeMap<(String, u32), Mail>,
     writes: Vec<(String, u32)>,
     after_snapshot: Option<Mail>,
+    snapshots_before_delivery: usize,
     error: Option<Error>,
     lost_store: bool,
     fail_store_commit: Option<PathBuf>,
@@ -55,7 +56,9 @@ impl Source for FakeSource {
         }
         let (epoch, next_uid) = *self.folders.entry(folder.into()).or_insert((1, 1));
         let exists = self.mail.keys().filter(|(name, _)| name == folder).count() as u32;
-        if let Some(mail) = self.after_snapshot.take() {
+        if self.snapshots_before_delivery > 0 {
+            self.snapshots_before_delivery -= 1;
+        } else if let Some(mail) = self.after_snapshot.take() {
             self.add(folder, mail);
         }
         Ok(Snapshot {
@@ -263,6 +266,17 @@ impl Rig {
     async fn activate(&mut self, time: i64) -> Result<()> {
         engine::activate(&self.state, &mut self.source, &self.config, time).await
     }
+    async fn first_start(&mut self, answers: &str) -> (Result<()>, String) {
+        let mut screen = Vec::new();
+        let result = postnaru::onboarding::first_start(
+            &mut self.source,
+            &self.config,
+            &mut answers.as_bytes(),
+            &mut screen,
+        )
+        .await;
+        (result, String::from_utf8(screen).unwrap())
+    }
     async fn cycle(&mut self, time: i64) -> Result<engine::Report> {
         engine::cycle(
             &mut self.state,
@@ -286,6 +300,122 @@ impl Rig {
     }
     fn reopen(&mut self) {
         self.state = State::open(&self.config.state_dir, &self.config, false).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn first_start_saves_only_the_confirmed_folders_and_range_across_restart() {
+    let mut r = Rig::inactive();
+    let bills = mailbox_name("청구·결제");
+    let promo = mailbox_name("프로모션");
+    let before = postnaru::now() - 120;
+    r.config.smart_folders = true;
+    r.config.initial_import = InitialImport::Unread;
+    r.source.add("INBOX", mail(false, before));
+    r.source.add(&bills, mail(false, before));
+    r.source.add(&promo, mail(false, before));
+    r.source.add(&promo, mail(true, before + 1));
+    r.source.folders.get_mut(&promo).unwrap().0 = 0;
+
+    let (result, screen) = r.first_start("0\n1,3,3\n\nR\n3\n3\n0\n1\n시작\n").await;
+    result.unwrap();
+    assert!(screen.contains("목록에 있는 번호"));
+    assert!(screen.contains("프로모션 · 안 읽음 1통"));
+    assert!(screen.contains("처음 가져올 메일 합계 2통"));
+    assert!(screen.contains("최근 1통"));
+    assert!(screen.contains("처음 가져올 메일 합계 1통"));
+    assert_eq!(
+        r.state.confirmed_folders().unwrap().unwrap(),
+        [promo.as_str()]
+    );
+    assert_eq!(
+        r.state.get("onboarding_import").unwrap().as_deref(),
+        Some(r#"{"count":1}"#)
+    );
+    assert_eq!(r.count("copies", "uid=2 AND stage='pending'"), 1);
+    assert!(r.source.writes.is_empty());
+
+    let after = r.state.folder(&promo).unwrap().unwrap().activated + 1;
+    assert_eq!(r.cycle(after).await.unwrap().copied, 1);
+    assert!(r.gmail.mail["new1"].seen);
+    r.reopen();
+    r.source.add("INBOX", mail(false, after));
+    r.source.add("SNS", mail(false, after));
+    r.source.add(&promo, mail(false, after));
+    assert_eq!(r.cycle(after + 1).await.unwrap().copied, 1);
+    assert_eq!(r.cycle(after + 2).await.unwrap().copied, 0);
+    assert_eq!(r.state.confirmed_folders().unwrap().unwrap(), [promo]);
+    assert_eq!(r.count("copies", "stage='done'"), 2);
+}
+
+#[tokio::test]
+async fn cancelling_or_losing_input_never_activates_a_fresh_install() {
+    let mut r = Rig::inactive();
+    r.config.state_dir = r.dir.path().join("fresh");
+    state::prepare_dir(&r.config.state_dir).unwrap();
+    for answers in [
+        "",
+        "q\n",
+        "\n",
+        "\n3\n취소\n",
+        "\n\n",
+        "\n\n\n",
+        "1\n2\nyes\nQ\n",
+    ] {
+        assert_eq!(
+            r.first_start(answers).await.0,
+            Err(Error("onboarding-cancelled"))
+        );
+        assert!(!r.config.state_dir.join("identity").exists());
+        assert!(!r.config.state_dir.join("postnaru.db").exists());
+    }
+    assert!(r.source.writes.is_empty());
+}
+
+#[tokio::test]
+async fn menu_ranges_preview_the_same_counts_as_the_stored_jobs() {
+    let now = postnaru::now();
+    for (range, count) in [
+        ("1", 0),
+        ("2", 2),
+        ("3\n2", 2),
+        ("4\n1", 1),
+        ("5\n2025-02-30\n2000-01-01", 3),
+    ] {
+        let mut r = Rig::inactive();
+        r.source.add("INBOX", mail(false, now - 600_000));
+        r.source.add("INBOX", mail(true, now - 500_000));
+        r.source.add("INBOX", mail(false, now - 60));
+        let (result, screen) = r.first_start(&format!("전체\n{range}\nS\n")).await;
+        result.unwrap();
+        assert!(screen.contains(&format!("처음 가져올 메일 합계 {count}통")));
+        assert_eq!(r.count("copies", "stage='pending'"), count);
+    }
+}
+
+#[tokio::test]
+async fn changed_counts_need_new_confirmation_before_activation() {
+    for confirm_again in [false, true] {
+        let mut r = Rig::inactive();
+        let before = postnaru::now() - 60;
+        r.source.add("INBOX", mail(false, before));
+        // Deliver during the preview, after its UID boundary has been read.
+        r.source.snapshots_before_delivery = 1;
+        r.source.after_snapshot = Some(mail(false, before));
+        let next = if confirm_again { "s" } else { "" };
+        let (result, screen) = r.first_start(&format!("\n2\ns\n{next}\n")).await;
+        assert!(screen.contains("처음 가져올 메일 합계 1통"));
+        assert!(screen.contains("처음 가져올 메일 합계 2통"));
+        if confirm_again {
+            result.unwrap();
+            assert_eq!(r.count("copies", "stage='pending'"), 2);
+        } else {
+            assert_eq!(result, Err(Error("onboarding-cancelled")));
+            assert_eq!(r.count("folders", "1=1"), 0);
+            assert_eq!(r.count("copies", "1=1"), 0);
+            assert!(r.state.confirmed_folders().unwrap().is_none());
+            assert!(!State::already_active(&r.config.state_dir, &r.config).unwrap());
+        }
     }
 }
 

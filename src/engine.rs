@@ -65,7 +65,10 @@ pub struct FolderPreview {
     observed_next: u32,
 }
 
-async fn boundaries<S: Source>(source: &mut S, config: &Config) -> Result<Vec<FolderPreview>> {
+pub(crate) async fn boundaries<S: Source>(
+    source: &mut S,
+    config: &Config,
+) -> Result<Vec<FolderPreview>> {
     let mut rows = Vec::new();
     for name in selected_folders(source, config).await? {
         let snapshot = source.snapshot(&name).await?;
@@ -154,6 +157,16 @@ pub async fn activate<S: Source>(
     config: &Config,
     now: i64,
 ) -> Result<()> {
+    activate_with_preview(state, source, config, now, None).await
+}
+
+pub(crate) async fn activate_with_preview<S: Source>(
+    state: &State,
+    source: &mut S,
+    config: &Config,
+    now: i64,
+    approved: Option<&[FolderPreview]>,
+) -> Result<()> {
     let tx = state.db.unchecked_transaction()?;
     if state.get("active")?.as_deref() != Some("0") {
         return Err(Error("state-already-exists"));
@@ -173,12 +186,28 @@ pub async fn activate<S: Source>(
             },
         )
         .await?;
-        for row in rows {
+        for row in &rows {
             let folder = state.folder(&row.name)?.ok_or(Error("state-corrupt"))?;
             state.observe_uidnext(&folder, row.observed_next)?;
         }
     }
-    if config.smart_folders {
+    if let Some(approved) = approved {
+        // The user may spend time at the prompt. Use fresh activation boundaries, but ask
+        // again if the displayed counts or mailbox identities no longer match.
+        if approved.len() != rows.len()
+            || approved.iter().zip(&rows).any(|(preview, actual)| {
+                preview.name != actual.name
+                    || preview.selected != actual.selected
+                    || preview.snapshot.epoch != actual.snapshot.epoch
+                    || actual.snapshot.next_uid < preview.observed_next
+            })
+        {
+            return Err(Error("initial-preview-changed"));
+        }
+        let mode = serde_json::to_string(&config.initial_import)
+            .map_err(|_| Error("initial-import-invalid"))?;
+        state.set("onboarding_import", &mode)?;
+    } else if config.smart_folders {
         state.set("smart_folders", "1")?;
     }
     state.set("active", "1")?;
@@ -199,17 +228,22 @@ pub async fn cycle<S: Source, D: Destination>(
     state.recover_events()?;
     let mut report = Report::default();
     let auto = config.smart_folders && state.get("smart_folders")?.as_deref() == Some("1");
-    let mut names = config.folders.clone();
-    if auto {
-        names = selected_folders(source, config).await?;
-    } else if config.smart_folders {
+    let names = if let Some(confirmed) = state.confirmed_folders()? {
+        confirmed
+    } else if auto {
+        selected_folders(source, config).await?
+    } else {
+        let mut names = config.folders.clone();
         // Upgraded volumes keep their saved scope until an operator explicitly adds a folder.
-        for name in SMART_FOLDERS.map(mailbox_name) {
-            if !names.contains(&name) && state.folder(&name)?.is_some() {
-                names.push(name);
+        if config.smart_folders {
+            for name in SMART_FOLDERS.map(mailbox_name) {
+                if !names.contains(&name) && state.folder(&name)?.is_some() {
+                    names.push(name);
+                }
             }
         }
-    }
+        names
+    };
     let mut checked_folders = HashSet::new();
     for name in &names {
         let Some(folder) = state.folder(name)? else {

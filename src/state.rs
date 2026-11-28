@@ -254,6 +254,21 @@ impl State {
         )?;
         Ok(())
     }
+    /// Interactive installations use only the folders whose boundaries the user approved.
+    /// Older volumes and noninteractive activations retain their configuration-based scope.
+    pub fn confirmed_folders(&self) -> Result<Option<Vec<String>>> {
+        if self.get("onboarding_import")?.is_none() {
+            return Ok(None);
+        }
+        let mut stmt = self.db.prepare("SELECT name FROM folders ORDER BY rowid")?;
+        let names = stmt
+            .query_map([], |row| row.get(0))?
+            .collect::<rusqlite::Result<Vec<String>>>()?;
+        if names.is_empty() {
+            return Err(Error("state-corrupt"));
+        }
+        Ok(Some(names))
+    }
     pub fn folder(&self, name: &str) -> Result<Option<Folder>> {
         Ok(self
             .db

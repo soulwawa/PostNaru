@@ -20,7 +20,8 @@ pub enum GmailTransport {
     Imap,
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum InitialImport {
     #[default]
     NewOnly,
@@ -28,6 +29,25 @@ pub enum InitialImport {
     Count(u32),
     Days(u32),
     Since(i64),
+}
+
+impl InitialImport {
+    pub fn description(self) -> Result<String> {
+        Ok(match self {
+            Self::NewOnly => "새 메일부터".into(),
+            Self::Unread => "현재 안 읽은 메일".into(),
+            Self::Count(n) => format!("최근 {n}통"),
+            Self::Days(n) => format!("최근 {n}일"),
+            Self::Since(start) => {
+                let date = start
+                    .checked_add(9 * 3600)
+                    .and_then(|t| chrono::DateTime::from_timestamp(t, 0))
+                    .ok_or(Error("initial-import-invalid"))?
+                    .date_naive();
+                format!("{date}부터 (한국 시간)")
+            }
+        })
+    }
 }
 
 impl std::str::FromStr for InitialImport {

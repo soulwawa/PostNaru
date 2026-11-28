@@ -6,6 +6,7 @@ pub mod error;
 pub mod gmail;
 pub mod gmail_imap;
 pub mod oauth;
+pub mod onboarding;
 pub mod source;
 pub mod state;
 

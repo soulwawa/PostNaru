@@ -15,6 +15,11 @@ cleanup() {
 trap cleanup EXIT
 {
   "${compose[@]}" build synthetic
+  if result=$("${compose[@]}" run -T --rm --entrypoint postnaru synthetic activate --if-needed --interactive </dev/null 2>&1); then
+    echo 'ERROR: first start must require terminal confirmation'
+    exit 1
+  fi
+  [[ "$result" == *'"onboarding-terminal-required"'* ]] || { echo "$result"; exit 1; }
   "${compose[@]}" run --rm synthetic seed --exact --ignored
   COMPOSE_FILE="$PWD/compose.test.yaml" COMPOSE_PROJECT_NAME="$project" ./scripts/start.sh
   runtime_id=$("${compose[@]}" ps --quiet bridge)

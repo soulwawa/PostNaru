@@ -31,6 +31,16 @@ pub trait Source {
         Err(Error("smart-folders-unsupported"))
     }
     async fn snapshot(&mut self, folder: &str) -> Result<Snapshot>;
+    async fn unread_count(&mut self, folder: &str) -> Result<usize> {
+        let boundary = self.snapshot(folder).await?;
+        let mut count = 0;
+        self.history(folder, boundary, |_, _, seen| {
+            count += usize::from(!seen);
+            Ok(())
+        })
+        .await?;
+        Ok(count)
+    }
     /// Visit pre-activation UIDs, receive times and Seen flags. Return the observed UIDNEXT.
     async fn history(
         &mut self,
@@ -372,6 +382,18 @@ impl Source for Naver {
         timed(async {
             let mut s = self.connect().await?;
             snapshot(s.examine(folder).await.map_err(imap_error)?)
+        })
+        .await
+    }
+    async fn unread_count(&mut self, folder: &str) -> Result<usize> {
+        timed(async {
+            let mut session = self.connect().await?;
+            session.examine(folder).await.map_err(imap_error)?;
+            Ok(session
+                .uid_search("UNSEEN UNDELETED")
+                .await
+                .map_err(imap_error)?
+                .len())
         })
         .await
     }

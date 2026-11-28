@@ -1,10 +1,10 @@
 use clap::{Parser, Subcommand};
 use postnaru::{
-    config::{Config, InitialImport, mailbox_name, private_write_new},
+    config::{Config, mailbox_name, private_write_new},
     engine,
     error::{Error, Result},
     gmail::Backend,
-    now, oauth,
+    now, oauth, onboarding,
     source::Naver,
     state::{self, State},
 };
@@ -29,6 +29,9 @@ enum Command {
         /// Resume an already active, validated volume.
         #[arg(long)]
         if_needed: bool,
+        /// At first start, choose folders and import range and confirm the preview in a terminal.
+        #[arg(long)]
+        interactive: bool,
     },
     /// Explicitly establish a boundary for a newly allowlisted folder.
     AddFolder { name: String },
@@ -66,6 +69,13 @@ enum Command {
 #[tokio::main]
 async fn main() {
     if let Err(error) = execute(Cli::parse()).await {
+        if error.0 == "onboarding-cancelled" {
+            eprintln!("시작을 취소했습니다.");
+            std::process::exit(130);
+        }
+        if error.0 == "onboarding-terminal-required" {
+            eprintln!("첫 연동은 터미널에서 ./scripts/start.sh 를 실행해 선택하고 시작하세요.");
+        }
         eprintln!("{{\"error\":\"{}\"}}", error.0);
         std::process::exit(1);
     }
@@ -98,18 +108,7 @@ async fn execute(cli: Cli) -> Result<()> {
             let unread: usize = rows.iter().map(|row| row.unread).sum();
             let initial: usize = rows.iter().map(|row| row.selected).sum();
             if std::io::stdout().is_terminal() {
-                let mode = match config.initial_import {
-                    InitialImport::NewOnly => "새 메일부터".into(),
-                    InitialImport::Unread => "현재 안 읽은 메일".into(),
-                    InitialImport::Count(n) => format!("최근 {n}통"),
-                    InitialImport::Days(n) => format!("최근 {n}일"),
-                    InitialImport::Since(start) => format!(
-                        "{}부터 (한국 시간)",
-                        chrono::DateTime::from_timestamp(start + 9 * 3600, 0)
-                            .ok_or(Error("initial-import-invalid"))?
-                            .date_naive()
-                    ),
-                };
+                let mode = config.initial_import.description()?;
                 println!("두 계정 연결 확인 · 새 설치 미리보기 ({mode})");
                 for row in &rows {
                     println!(
@@ -121,7 +120,7 @@ async fn execute(cli: Cli) -> Result<()> {
                 }
                 println!("합계  ·  안 읽음 {unread}통, 처음 가져올 메일 {initial}통");
                 println!("이미 활성화한 설치는 저장된 이력에서 이어갑니다.");
-                println!("상시 동기화를 시작하려면 ./scripts/start.sh 를 실행하세요.");
+                println!("첫 연동은 ./scripts/start.sh 에서 메일함과 범위를 고른 뒤 시작하세요.");
             } else {
                 let folders: Vec<_> = rows.iter().map(|row| serde_json::json!({
                     "name": config.display_folder(&row.name), "unread":row.unread, "initial":row.selected,
@@ -161,7 +160,10 @@ async fn execute(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Command::Activate { if_needed } => {
+        Command::Activate {
+            if_needed,
+            interactive,
+        } => {
             state::prepare_dir(&config.state_dir)?;
             let guard = match state::lock(&config.state_dir) {
                 Ok(lock) => Some(lock),
@@ -169,16 +171,37 @@ async fn execute(cli: Cli) -> Result<()> {
                 Err(error) => return Err(error),
             };
             if if_needed && State::already_active(&config.state_dir, &config)? {
-                println!("{{\"activation\":\"already-active\",\"remote_writes\":0}}");
+                if interactive {
+                    println!("저장된 메일함과 동기화 이력에서 이어갑니다.");
+                } else {
+                    println!("{{\"activation\":\"already-active\",\"remote_writes\":0}}");
+                }
                 return Ok(());
             }
             let _lock = guard.ok_or(Error("instance-locked"))?;
+            if interactive {
+                if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+                    return Err(Error("onboarding-terminal-required"));
+                }
+                println!("두 계정의 연결을 확인하고 있습니다.");
+            }
             let mut dest = Backend::new(&config)?;
             engine::check_identity(&mut dest, &config).await?;
             let mut source = Naver::new(&config)?;
-            let state = State::for_activation(&config.state_dir, &config)?;
-            engine::activate(&state, &mut source, &config, now()).await?;
-            println!("{{\"activation\":\"saved\",\"remote_writes\":0}}");
+            if interactive {
+                onboarding::first_start(
+                    &mut source,
+                    &config,
+                    &mut std::io::stdin().lock(),
+                    &mut std::io::stdout().lock(),
+                )
+                .await?;
+                println!("선택한 메일함과 시작점을 저장했습니다.");
+            } else {
+                let state = State::for_activation(&config.state_dir, &config)?;
+                engine::activate(&state, &mut source, &config, now()).await?;
+                println!("{{\"activation\":\"saved\",\"remote_writes\":0}}");
+            }
             Ok(())
         }
         Command::AddFolder { name } => {
