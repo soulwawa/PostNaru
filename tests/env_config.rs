@@ -1,6 +1,43 @@
 use std::process::Command;
 
 #[test]
+fn an_active_pre_wizard_label_is_migrated_once_before_connecting() {
+    use postnaru::{
+        config::Config,
+        state::{self, State},
+    };
+    let dir = tempfile::tempdir().unwrap();
+    let mut config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+    config.naver_account = "old@naver.com".into();
+    config.gmail_account = "old@gmail.com".into();
+    config.state_dir = dir.path().join("state");
+    state::prepare_dir(&config.state_dir).unwrap();
+    let state = State::create(&config.state_dir, &config).unwrap();
+    state.set("active", "1").unwrap();
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    for old_value in ["OldLabel", "ignored"] {
+        let result = Command::new(env!("CARGO_BIN_EXE_postnaru"))
+            .arg("--config")
+            .arg(&path)
+            .arg("once")
+            .env_clear()
+            .env("NAVER_EMAIL", &config.naver_account)
+            .env("GMAIL_EMAIL", &config.gmail_account)
+            .env("GMAIL_LABEL", old_value)
+            .output()
+            .unwrap();
+        // A missing local password stops execution before either server can be contacted.
+        assert!(!result.status.success());
+        assert!(String::from_utf8_lossy(&result.stderr).contains("naver-app-password-missing"));
+        assert_eq!(
+            state.get("gmail_label").unwrap().as_deref(),
+            Some("OldLabel")
+        );
+    }
+}
+
+#[test]
 fn imap_setup_uses_both_env_accounts_and_passwords_without_contacting_mailboxes() {
     for (key, value, expected) in [
         (
@@ -12,10 +49,8 @@ fn imap_setup_uses_both_env_accounts_and_passwords_without_contacting_mailboxes(
         ("GMAIL_EMAIL", "", Some("gmail-email-missing")),
         ("NAVER_APP_PASSWORD", "", Some("naver-app-password-missing")),
         ("GMAIL_APP_PASSWORD", "", Some("gmail-app-password-missing")),
-        ("GMAIL_LABEL", "", None),
-        ("GMAIL_LABEL", "Naver", None),
-        ("GMAIL_LABEL", "INBOX", Some("gmail-label-invalid")),
-        ("GMAIL_LABEL", "bad label", Some("gmail-label-invalid")),
+        // A fresh installation chooses its label in the wizard, even if an old .env remains.
+        ("GMAIL_LABEL", "old invalid label", None),
         ("INITIAL_IMPORT", "", None),
         ("INITIAL_IMPORT", "unread", None),
         ("INITIAL_IMPORT", "count:1", None),

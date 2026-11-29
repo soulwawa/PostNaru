@@ -382,6 +382,7 @@ async fn cancelling_or_losing_input_never_activates_a_fresh_install() {
         "\n\n→\x1b",
         "\n\n→\x03",
         "\n\n→\x04",
+        "\n\nL↓\nUnconfirmed\nq",
         "1\n2\nyes\nQ\n",
     ] {
         assert_eq!(
@@ -392,6 +393,124 @@ async fn cancelling_or_losing_input_never_activates_a_fresh_install() {
         assert!(!r.config.state_dir.join("postnaru.db").exists());
     }
     assert!(r.source.writes.is_empty());
+}
+
+#[tokio::test]
+async fn label_drafts_only_apply_after_start_and_are_used_after_reopening() {
+    let invalid = "a".repeat(101);
+    for (edit, label) in [
+        (String::new(), Some("PostNaru")),
+        (format!("L↓\n{invalid}\nNaver_2\n"), Some("Naver_2")),
+        ("↑\n↓↓\n".to_owned(), None),
+        ("L↓↓\nL↑↑\n".to_owned(), Some("PostNaru")),
+        ("L↓\nQ\n".to_owned(), Some("Q")),
+    ] {
+        let mut r = Rig::inactive();
+        let (result, screen) = r.first_start(&format!("\n\n{edit}→\n")).await;
+        result.unwrap();
+        assert!(screen.contains("Gmail 라벨"));
+        if edit.contains(&invalid) {
+            assert!(screen.contains("100바이트 이내"));
+        }
+        r.reopen();
+        assert_eq!(
+            r.state.get("gmail_label").unwrap().as_deref(),
+            Some(label.unwrap_or(""))
+        );
+        let time = r.state.folder("INBOX").unwrap().unwrap().activated + 1;
+        r.source.add("INBOX", mail(false, time));
+        r.cycle(time + 1).await.unwrap();
+        assert_eq!(r.gmail.insert_labels, [label.map(str::to_owned)]);
+    }
+}
+
+#[tokio::test]
+async fn repeated_onboarding_previews_only_unsent_mail_and_keeps_original_recovery_records() {
+    let mut r = Rig::inactive();
+    r.config.smart_folders = true;
+    r.config.initial_import = InitialImport::Unread;
+    r.config.max_copies_per_cycle = 1;
+    let now = postnaru::now();
+    for i in 1..=3 {
+        r.source.add("INBOX", mail(false, now - 30 + i));
+    }
+    r.source.folders.get_mut("INBOX").unwrap().0 = 0;
+    r.source.add("SNS", mail(false, now - 20));
+    r.first_start("\n\n→\n").await.0.unwrap();
+    assert_eq!(r.cycle(now + 1).await.unwrap().copied, 1);
+    r.gmail.lose_response = true;
+    r.cycle(now + 2).await.unwrap();
+    let receipt = r
+        .state
+        .jobs("stage='in_flight'", i64::MAX)
+        .unwrap()
+        .pop()
+        .unwrap();
+    assert_eq!(receipt.folder, "INBOX");
+
+    for _ in 0..2 {
+        State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    }
+    assert!(!State::already_active(&r.config.state_dir, &r.config).unwrap());
+    assert!(r.state.status(false).unwrap().onboarding_required);
+    assert_eq!(
+        r.cycle(now + 3).await.err(),
+        Some(Error("onboarding-confirmation-required"))
+    );
+    assert_eq!(
+        State::open(&r.config.state_dir, &r.config, false).err(),
+        Some(Error("onboarding-confirmation-required"))
+    );
+    assert_eq!(
+        r.activate(now + 3).await,
+        Err(Error("onboarding-confirmation-required"))
+    );
+    assert_eq!(
+        r.first_start("1\n\nL↓↓\nq").await.0,
+        Err(Error("onboarding-cancelled"))
+    );
+    assert_eq!(r.count("copies", "stage='pending'"), 2);
+    assert_eq!(r.state.copy_label(&r.config).unwrap(), "PostNaru");
+
+    // A changed epoch rejects the new plan and rolls back queue and selection changes.
+    r.source.folders.get_mut("INBOX").unwrap().0 = 1;
+    assert_eq!(
+        r.first_start("1\n\n→\n").await.0,
+        Err(Error("uidvalidity-changed"))
+    );
+    assert_eq!(r.count("copies", "stage='pending'"), 2);
+    r.source.folders.get_mut("INBOX").unwrap().0 = 0;
+    let (result, screen) = r.first_start("1\n\nL↓\nNewLabel\n→\n").await;
+    result.unwrap();
+    assert!(screen.contains("처음 가져올 메일 합계 1통"));
+    r.reopen();
+    assert_eq!(r.state.confirmed_folders().unwrap().unwrap(), ["INBOX"]);
+    assert_eq!(r.count("copies", "stage='pending'"), 1);
+    assert_eq!(
+        r.state.jobs("stage='in_flight'", i64::MAX).unwrap()[0].operation,
+        receipt.operation
+    );
+    let report = r.cycle(now + 300).await.unwrap();
+    assert_eq!(
+        (report.copied, report.recovered, report.problems),
+        (1, 1, 0)
+    );
+    assert_eq!(r.gmail.recovery_labels, [Some("PostNaru".into())]);
+    assert_eq!(
+        r.gmail.insert_labels,
+        [
+            Some("PostNaru".into()),
+            Some("PostNaru".into()),
+            Some("NewLabel".into())
+        ]
+    );
+    engine::add_folder(&r.state, &mut r.source, "SNS", now + 301)
+        .await
+        .unwrap();
+    assert_eq!(
+        r.state.confirmed_folders().unwrap().unwrap(),
+        ["INBOX", "SNS"]
+    );
 }
 
 #[tokio::test]
@@ -735,7 +854,9 @@ async fn initial_seen_is_a_baseline_not_a_read_event() {
 async fn changing_or_disabling_the_label_preserves_existing_mail_and_read_tracking() {
     let mut r = Rig::new().await;
     for (i, setting) in [None, Some("Naver"), Some("")].into_iter().enumerate() {
-        r.config.gmail_label_override = setting.map(str::to_owned);
+        r.state
+            .set_copy_label(&r.config, setting.unwrap_or("PostNaru"))
+            .unwrap();
         r.reopen();
         let timestamp = START + i as i64 + 1;
         r.source.add("INBOX", mail(false, timestamp));
@@ -746,7 +867,7 @@ async fn changing_or_disabling_the_label_preserves_existing_mail_and_read_tracki
         r.gmail.insert_labels,
         [Some("PostNaru".into()), Some("Naver".into()), None]
     );
-    r.config.gmail_label_override = None;
+    r.state.set_copy_label(&r.config, "PostNaru").unwrap();
     r.reopen();
     for message in r.gmail.mail.values_mut() {
         message.seen = true;
@@ -859,12 +980,12 @@ async fn moved_old_mail_and_boundary_second_are_held() {
 async fn lost_insert_response_recovers_without_reinsertion() {
     for (before, after) in [("Original", ""), ("", "NewLabel")] {
         let mut r = Rig::new().await;
-        r.config.gmail_label_override = Some(before.into());
+        r.state.set_copy_label(&r.config, before).unwrap();
         r.source.add("INBOX", mail(false, START + 1));
         r.gmail.lose_response = true;
         r.cycle(START + 2).await.unwrap();
         assert_eq!(r.count("copies", "stage='in_flight'"), 1);
-        r.config.gmail_label_override = Some(after.into());
+        r.state.set_copy_label(&r.config, after).unwrap();
         r.reopen();
         assert_eq!(r.cycle(START + 100).await.unwrap().recovered, 1);
         assert_eq!(r.gmail.recovery_labels, r.gmail.insert_labels);
@@ -877,6 +998,7 @@ async fn lost_insert_response_recovers_without_reinsertion() {
 async fn v1_upgrade_keeps_completed_mail_and_the_original_label_of_uncertain_inserts() {
     let mut r = Rig::new().await;
     r.config.gmail_label = "Old-Label".into();
+    r.state.set_copy_label(&r.config, "Old-Label").unwrap();
     r.source.add("INBOX", mail(false, START + 1));
     r.cycle(START + 2).await.unwrap();
     r.gmail.lose_response = true;

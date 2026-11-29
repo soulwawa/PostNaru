@@ -12,11 +12,11 @@
 ```sh
 trial_project="postnaru-trial-$(date +%Y%m%d%H%M%S)-$$"
 trial() {
-  docker compose -p "$trial_project" run --rm -e GMAIL_LABEL="$trial_project" \
+  docker compose -p "$trial_project" run --rm \
     -e INITIAL_IMPORT= -e NAVER_EXTRA_FOLDERS='[]' \
     -v "$PWD/config.trial.toml:/etc/postnaru/config.toml:ro" bridge "$@"
 }
-trial check && trial activate
+trial check && trial activate && trial label "$trial_project"
 ```
 
 3. 기준 설정 다음 초부터, 처음에 안 읽음인 새 시험 메일을 최대 3건 전용 폴더에 넣습니다. `trial once --max-copies 3`을 실행하고 Gmail에서 전용 라벨의 복사본과 첨부를 대조합니다. Gmail에서 본문을 열면 읽음이 될 수 있습니다.

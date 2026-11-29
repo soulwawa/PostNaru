@@ -38,11 +38,23 @@ pub async fn add_folder<S: Source>(
     name: &str,
     now: i64,
 ) -> Result<()> {
-    if state.folder(name)?.is_some() {
+    let mut selected = state.confirmed_folders()?;
+    if state.folder(name)?.is_some()
+        && selected
+            .as_ref()
+            .is_none_or(|names| names.iter().any(|n| n == name))
+    {
         return Err(Error("folder-already-active"));
     }
     let snapshot = source.snapshot(name).await?;
-    state.add_folder(name, snapshot.epoch, snapshot.next_uid, now)
+    let tx = state.db.unchecked_transaction()?;
+    state.start_folder(name, snapshot.epoch, snapshot.next_uid, now)?;
+    if let Some(ref mut names) = selected {
+        names.push(name.to_owned());
+        state.save_folder_selection(names)?;
+    }
+    tx.commit()?;
+    Ok(())
 }
 
 pub async fn selected_folders<S: Source>(source: &mut S, config: &Config) -> Result<Vec<String>> {
@@ -88,7 +100,7 @@ async fn scan_initial<S: Source>(
     rows: &mut [FolderPreview],
     mode: InitialImport,
     now: i64,
-    mut queue: impl FnMut(&FolderPreview, u32, i64) -> Result<()>,
+    mut queue: impl FnMut(&FolderPreview, u32, i64) -> Result<bool>,
 ) -> Result<()> {
     let mut latest = BinaryHeap::new();
     for (index, row) in rows.iter_mut().enumerate() {
@@ -124,16 +136,14 @@ async fn scan_initial<S: Source>(
                     }
                     _ => (),
                 }
-                queue(row, uid, received)?;
-                row.selected += 1;
+                row.selected += usize::from(queue(row, uid, received)?);
                 Ok(())
             })
             .await?;
     }
     for Reverse((received, uid, index)) in latest.into_sorted_vec() {
         let row = &mut rows[index];
-        queue(row, uid, received)?;
-        row.selected += 1;
+        row.selected += usize::from(queue(row, uid, received)?);
     }
     Ok(())
 }
@@ -143,10 +153,27 @@ pub async fn preview<S: Source>(
     config: &Config,
     now: i64,
 ) -> Result<Vec<FolderPreview>> {
+    preview_with_history(source, config, now, None).await
+}
+
+pub(crate) async fn preview_with_history<S: Source>(
+    source: &mut S,
+    config: &Config,
+    now: i64,
+    history: Option<&State>,
+) -> Result<Vec<FolderPreview>> {
     let mut rows = boundaries(source, config).await?;
-    scan_initial(source, &mut rows, config.initial_import, now, |_, _, _| {
-        Ok(())
-    })
+    scan_initial(
+        source,
+        &mut rows,
+        config.initial_import,
+        now,
+        |row, uid, _| {
+            history.map_or(Ok(true), |state| {
+                state.needs_initial_copy(&row.name, row.snapshot.epoch, uid)
+            })
+        },
+    )
     .await?;
     Ok(rows)
 }
@@ -168,12 +195,20 @@ pub(crate) async fn activate_with_preview<S: Source>(
     approved: Option<&[FolderPreview]>,
 ) -> Result<()> {
     let tx = state.db.unchecked_transaction()?;
-    if state.get("active")?.as_deref() != Some("0") {
-        return Err(Error("state-already-exists"));
+    state.check_retry_activation()?;
+    if state.get("active")?.as_deref() == Some("setup") {
+        if approved.is_none() {
+            return Err(Error("onboarding-confirmation-required"));
+        }
+        // These stages precede the durable remote-write intent. Keep all dispatched receipts.
+        tx.execute(
+            "DELETE FROM copies WHERE stage IN ('pending','prepared')",
+            [],
+        )?;
     }
     let mut rows = boundaries(source, config).await?;
     for row in &rows {
-        state.add_folder(&row.name, row.snapshot.epoch, row.snapshot.next_uid, now)?;
+        state.start_folder(&row.name, row.snapshot.epoch, row.snapshot.next_uid, now)?;
     }
     if config.initial_import != InitialImport::NewOnly {
         scan_initial(
@@ -207,9 +242,11 @@ pub(crate) async fn activate_with_preview<S: Source>(
         let mode = serde_json::to_string(&config.initial_import)
             .map_err(|_| Error("initial-import-invalid"))?;
         state.set("onboarding_import", &mode)?;
+        state.save_folder_selection(&config.folders)?;
     } else if config.smart_folders {
         state.set("smart_folders", "1")?;
     }
+    state.set_copy_label(config, config.copy_label().unwrap_or(""))?;
     state.set("active", "1")?;
     tx.commit()?;
     Ok(())
@@ -223,6 +260,13 @@ pub async fn cycle<S: Source, D: Destination>(
     now: i64,
     max_copies: usize,
 ) -> Result<Report> {
+    match state.get("active")?.as_deref() {
+        Some("1") => (),
+        Some("setup") => return Err(Error("onboarding-confirmation-required")),
+        _ => return Err(Error("activation-incomplete")),
+    }
+    let label = state.copy_label(config)?;
+    let copy_label = (!label.is_empty()).then_some(label.as_str());
     check_identity(dest, config).await?;
     state.set("last_cycle", &now.to_string())?;
     state.recover_events()?;
@@ -324,7 +368,7 @@ pub async fn cycle<S: Source, D: Destination>(
             continue;
         } else if dispatched < max_copies {
             dispatched += 1;
-            copy(state, source, dest, config, &job)
+            copy(state, source, dest, config, &job, copy_label)
                 .await
                 .map(|()| report.copied += 1)
         } else {
@@ -456,7 +500,14 @@ pub async fn cycle<S: Source, D: Destination>(
             }
         }
     }
-    let unresolved:i64=state.db.query_row("SELECT (SELECT count(*) FROM copies WHERE stage IN ('held','in_flight') OR error IS NOT NULL) + (SELECT count(*) FROM events WHERE stage IN ('uncertain','held'))",[],|r|r.get(0))?;
+    let scope = serde_json::to_string(&names).map_err(|_| Error("state-corrupt"))?;
+    let unresolved: i64 = state.db.query_row(
+        "WITH scope(name) AS (SELECT value FROM json_each(?1))
+         SELECT (SELECT count(*) FROM copies WHERE folder IN (SELECT name FROM scope)
+                 AND (stage IN ('held','in_flight') OR error IS NOT NULL))
+              + (SELECT count(*) FROM events JOIN copies ON copies.id=events.copy_id
+                 WHERE copies.folder IN (SELECT name FROM scope) AND events.stage IN ('uncertain','held'))",
+        [scope], |r| r.get(0))?;
     report.problems = report.problems.max(unresolved as usize);
     if report.problems == 0 {
         state.set("last_success", &now.to_string())?;
@@ -473,6 +524,7 @@ async fn copy<S: Source, D: Destination>(
     dest: &mut D,
     config: &Config,
     job: &Job,
+    name: Option<&str>,
 ) -> Result<()> {
     let folder = state.folder(&job.folder)?.ok_or(Error("state-corrupt"))?;
     if folder.blocked {
@@ -513,7 +565,6 @@ async fn copy<S: Source, D: Destination>(
         "UPDATE copies SET stage='prepared',digest=?,initial_seen=?,internal_date=? WHERE id=?",
         params![digest, mail.seen, mail.internal_date, job.id],
     )?;
-    let name = config.copy_label();
     let label = match name {
         Some(name) => Some(dest.label(name).await?),
         None => None,

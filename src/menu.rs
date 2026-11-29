@@ -36,6 +36,7 @@ const RANGES: [&str; 5] = [
     "지정 날짜부터",
 ];
 const ACTIONS: [&str; 3] = ["취소", "이 설정으로 시작", "다시 선택"];
+const LABEL_OPTIONS: [&str; 4] = ["기본값 사용", "이름 변경", "라벨 끄기", "돌아가기"];
 
 type Counts<'a> = &'a [(&'a str, usize)];
 
@@ -48,7 +49,12 @@ pub(crate) enum Page<'a> {
         initial: usize,
         preset: &'a str,
     },
-    Review(Counts<'a>),
+    Review {
+        counts: Counts<'a>,
+        label: &'a str,
+        repeated: bool,
+    },
+    Label,
 }
 
 struct Layout {
@@ -170,12 +176,12 @@ impl Layout {
         }
     }
 
-    fn actions(&self, focus: usize) -> Vec<String> {
+    fn actions(&self, focus: Option<usize>) -> Vec<String> {
         let mut labels: Vec<_> = ACTIONS
             .iter()
             .enumerate()
             .map(|(i, label)| {
-                let cursor = if i == focus { "›" } else { " " };
+                let cursor = if Some(i) == focus { "›" } else { " " };
                 format!("[ {cursor} {label} ]")
             })
             .collect();
@@ -183,7 +189,9 @@ impl Layout {
             let compact: Vec<_> = ["취소", "시작", "다시 선택"]
                 .iter()
                 .enumerate()
-                .map(|(i, label)| format!("[{}{}]", if i == focus { "› " } else { "" }, label))
+                .map(|(i, label)| {
+                    format!("[{}{}]", if Some(i) == focus { "› " } else { "" }, label)
+                })
                 .collect();
             if measure_text_width(&compact.join("  ")) <= self.width {
                 labels = compact;
@@ -195,10 +203,10 @@ impl Layout {
             .enumerate()
             .map(|(i, label)| {
                 let label = self.clip(label);
-                if i == 1 && i != focus {
+                if i == 1 && Some(i) != focus {
                     style(label).cyan().to_string()
                 } else {
-                    self.focus(label, i == focus)
+                    self.focus(label, Some(i) == focus)
                 }
             })
             .collect();
@@ -238,6 +246,8 @@ impl Layout {
         &self,
         lines: &mut Vec<String>,
         counts: Counts<'_>,
+        label: &str,
+        repeated: bool,
         focus: usize,
         offset: &mut usize,
     ) -> usize {
@@ -254,18 +264,17 @@ impl Layout {
                     .to_string(),
             );
         }
-        let buttons = self.actions(focus);
-        let direction = if buttons.len() == 1 {
-            "←→ 이동"
+        let buttons = self.actions(focus.checked_sub(1));
+        let keys = self.hints(&["방향키 이동", "Enter 결정", "Q 취소"]);
+        let note = if repeated {
+            "기존 전송 이력을 제외한 합계입니다."
         } else {
-            "↑↓ 이동"
+            "시작 후에는 새 메일도 계속 받습니다."
         };
-        let keys = self.hints(&[direction, "Enter 결정", "Q 취소"]);
-        let note = "시작 후에는 새 메일도 계속 받습니다.";
-        // Reserve the note, rule, buttons, key hints, and trailing cursor.
+        // Reserve the note, rule, label selector, buttons, key hints, and trailing cursor.
         let space = self
             .height
-            .saturating_sub(lines.len() + buttons.len() + keys.len() + 3)
+            .saturating_sub(lines.len() + buttons.len() + keys.len() + 4)
             .max(1);
         let page_size = if counts.len() > space {
             space.saturating_sub(1).max(1)
@@ -292,6 +301,10 @@ impl Layout {
         }
         lines.push(style(self.clip(note)).dim().to_string());
         lines.push(self.rule(false));
+        let cursor = if focus == 0 { "›" } else { " " };
+        let value = if label.is_empty() { "끄기" } else { label };
+        let setting = self.columns(&format!("{cursor} Gmail 라벨   {value}"), "[L 변경]");
+        lines.push(self.focus(setting, focus == 0));
         lines.extend(buttons);
         lines.extend(keys);
         page_size
@@ -354,6 +367,7 @@ impl<'a, W: Write> Screen<'a, W> {
         prompt: &str,
         hint: &str,
         initial: &str,
+        cancel_word: bool,
     ) -> Result<String> {
         let layout = Layout::terminal();
         let mut lines = layout.header(completed);
@@ -382,7 +396,7 @@ impl<'a, W: Write> Screen<'a, W> {
             match key? {
                 Key::Enter => {
                     let value = text.trim();
-                    if value.eq_ignore_ascii_case("q") || value == "취소" {
+                    if cancel_word && (value.eq_ignore_ascii_case("q") || value == "취소") {
                         return Err(Error("onboarding-cancelled"));
                     }
                     return Ok(value.to_owned());
@@ -407,7 +421,8 @@ impl<'a, W: Write> Screen<'a, W> {
         let count = match page {
             Page::Folders { counts, .. } => counts.len(),
             Page::Range { .. } => RANGES.len(),
-            Page::Review(_) => ACTIONS.len(),
+            Page::Review { .. } => ACTIONS.len() + 1,
+            Page::Label => LABEL_OPTIONS.len(),
         };
         if focus >= count {
             return Err(Error("onboarding-no-options"));
@@ -478,8 +493,30 @@ impl<'a, W: Write> Screen<'a, W> {
                         },
                     );
                 }
-                Page::Review(counts) => {
-                    page_size = layout.review(&mut lines, counts, focus, &mut offset);
+                Page::Review {
+                    counts,
+                    label,
+                    repeated,
+                } => {
+                    page_size =
+                        layout.review(&mut lines, counts, label, *repeated, focus, &mut offset);
+                }
+                Page::Label => {
+                    lines.push(style("Gmail 라벨").bold().to_string());
+                    layout.options(
+                        &mut lines,
+                        count,
+                        focus,
+                        &["↑↓ 이동", "Enter 선택", "Q 취소"],
+                        |i| {
+                            let value = if i == 0 {
+                                crate::config::DEFAULT_GMAIL_LABEL
+                            } else {
+                                ""
+                            };
+                            (format!("{}. {}", i + 1, LABEL_OPTIONS[i]), value.to_owned())
+                        },
+                    );
                 }
             }
             self.show(&layout, &lines, false)?;
@@ -501,10 +538,13 @@ impl<'a, W: Write> Screen<'a, W> {
                         checks[focus] = !checks[focus];
                     }
                 }
-                Key::PageDown | Key::Char(']') if matches!(page, Page::Review(_)) => {
+                Key::Char('l' | 'L') if matches!(page, Page::Review { .. }) => {
+                    return Ok(Choice::Focused(0));
+                }
+                Key::PageDown | Key::Char(']') if matches!(page, Page::Review { .. }) => {
                     offset = offset.saturating_add(page_size)
                 }
-                Key::PageUp | Key::Char('[') if matches!(page, Page::Review(_)) => {
+                Key::PageUp | Key::Char('[') if matches!(page, Page::Review { .. }) => {
                     offset = offset.saturating_sub(page_size)
                 }
                 Key::Enter => {
@@ -521,6 +561,7 @@ impl<'a, W: Write> Screen<'a, W> {
                         "직접 입력",
                         "Enter 확인   Q 취소",
                         &c.to_string(),
+                        true,
                     )?));
                 }
                 _ => (),
@@ -608,7 +649,7 @@ mod tests {
         let mut seen = Vec::new();
         loop {
             let mut lines = layout.header(&["5개 선택", "현재 안 읽은 메일"]);
-            let size = layout.review(&mut lines, &counts, 0, &mut offset);
+            let size = layout.review(&mut lines, &counts, "PostNaru", true, 1, &mut offset);
             assert!(lines.len() < layout.height);
             assert!(
                 lines

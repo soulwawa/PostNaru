@@ -127,6 +127,9 @@ async fn live_cycle() -> Result<engine::Report> {
     }
     let _lock = state::lock(&config.state_dir)?;
     let mut state = State::open(&config.state_dir, &config, false)?;
+    if state.copy_label(&config)? != scope.gmail_label {
+        return Err(Error("canary-scope-invalid"));
+    }
     let folder = state
         .folder("INBOX")?
         .ok_or(Error("canary-state-invalid"))?;

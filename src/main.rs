@@ -1,6 +1,6 @@
 use clap::{Parser, Subcommand};
 use postnaru::{
-    config::{Config, mailbox_name, private_write_new},
+    config::{Config, DEFAULT_GMAIL_LABEL, mailbox_name, private_write_new},
     engine,
     error::{Error, Result},
     gmail::Backend,
@@ -35,6 +35,17 @@ enum Command {
     },
     /// Explicitly establish a boundary for a newly allowlisted folder.
     AddFolder { name: String },
+    /// Reopen the first-start wizard on the next start. Preserves dispatched mail history.
+    ResetOnboarding,
+    /// Show or change the label used for future mail, without connecting to either account.
+    Label {
+        #[arg(conflicts_with_all = ["off", "default"])]
+        name: Option<String>,
+        #[arg(long, conflicts_with = "default")]
+        off: bool,
+        #[arg(long)]
+        default: bool,
+    },
     /// One synchronization cycle (remote writes).
     Once {
         #[arg(long)]
@@ -90,7 +101,7 @@ async fn execute(cli: Cli) -> Result<()> {
     {
         return oauth::authorize(client_file, output, *port).await;
     }
-    let config = Config::load(&cli.config)?;
+    let mut config = Config::load(&cli.config)?;
     match cli.command {
         Command::CheckConfig => {
             if config.uses_env_credentials() {
@@ -198,12 +209,42 @@ async fn execute(cli: Cli) -> Result<()> {
                     &mut std::io::stdout().lock(),
                 )
                 .await?;
-                println!("선택한 메일함과 시작점을 저장했습니다.");
+                println!("선택한 메일함, 시작점과 Gmail 라벨을 저장했습니다.");
             } else {
                 let state = State::for_activation(&config.state_dir, &config)?;
                 engine::activate(&state, &mut source, &config, now()).await?;
                 println!("{{\"activation\":\"saved\",\"remote_writes\":0}}");
             }
+            Ok(())
+        }
+        Command::ResetOnboarding => {
+            state::prepare_dir(&config.state_dir)?;
+            let _lock = state::lock(&config.state_dir)?;
+            State::reset_onboarding(&config.state_dir, &config)?;
+            println!("다음 시작 시 온보딩을 엽니다. 기존 전송 기록을 보존했습니다.");
+            Ok(())
+        }
+        Command::Label { name, off, default } => {
+            let choice = name.as_deref().or(if off {
+                Some("")
+            } else if default {
+                Some(DEFAULT_GMAIL_LABEL)
+            } else {
+                None
+            });
+            let label = if let Some(label) = choice {
+                let _lock = state::lock(&config.state_dir)?;
+                let state = State::open(&config.state_dir, &config, false)?;
+                state.set_copy_label(&config, label)?;
+                label.to_owned()
+            } else {
+                let state = State::open(&config.state_dir, &config, true)?;
+                state.copy_label(&config)?
+            };
+            println!(
+                "Gmail 라벨  {}",
+                if label.is_empty() { "끄기" } else { &label }
+            );
             Ok(())
         }
         Command::AddFolder { name } => {
@@ -248,6 +289,8 @@ async fn execute(cli: Cli) -> Result<()> {
             state::prepare_dir(&config.state_dir)?;
             let _lock = state::lock(&config.state_dir)?;
             let mut state = State::open(&config.state_dir, &config, false)?;
+            state.migrate_copy_label(&config)?;
+            config.gmail_label_override = Some(state.copy_label(&config)?);
             let mut source = Naver::new(&config)?;
             let mut dest = Backend::new(&config)?;
             if let Command::Once { max_copies } = cli.command {

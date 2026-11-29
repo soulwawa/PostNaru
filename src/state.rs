@@ -20,6 +20,7 @@ enum OpenMode {
     ReadOnly,
     Resume,
     RetryActivation,
+    PreviewActivation,
 }
 
 #[derive(Debug, Clone)]
@@ -146,6 +147,28 @@ impl State {
         Self::open_checked(dir, config, OpenMode::RetryActivation)
     }
 
+    /// A fresh wizard needs no database. A repeated wizard previews against preserved receipts.
+    pub(crate) fn setup_history(dir: &Path, config: &Config) -> Result<Option<Self>> {
+        if !dir.join("postnaru.db").try_exists()? {
+            if dir.join("identity").try_exists()? {
+                return Err(Error("state-missing-restore-required"));
+            }
+            return Ok(None);
+        }
+        let state = Self::open_checked(dir, config, OpenMode::PreviewActivation)?;
+        Ok((state.get("active")?.as_deref() == Some("setup")).then_some(state))
+    }
+
+    /// The caller holds the instance lock. Keep all queue entries until the new plan is confirmed.
+    pub fn reset_onboarding(dir: &Path, config: &Config) -> Result<()> {
+        if Self::already_active(dir, config)? {
+            Self::open(dir, config, false)?.set("active", "setup")
+        } else {
+            Self::setup_history(dir, config)?;
+            Ok(())
+        }
+    }
+
     /// Only a valid active volume may skip the explicit first-start activation.
     pub fn already_active(dir: &Path, config: &Config) -> Result<bool> {
         if !dir.join("postnaru.db").try_exists()? {
@@ -155,15 +178,16 @@ impl State {
             return Ok(false);
         }
         match Self::open(dir, config, true) {
-            Ok(_) => Ok(true),
+            Ok(state) => Ok(state.get("active")?.as_deref() == Some("1")),
             Err(Error("activation-incomplete")) => Ok(false),
             Err(error) => Err(error),
         }
     }
 
-    fn check_retry_activation(&self) -> Result<()> {
+    pub(crate) fn check_retry_activation(&self) -> Result<()> {
         match self.get("active")?.as_deref() {
             Some("1") => return Err(Error("state-already-exists")),
+            Some("setup") => return Ok(()),
             Some("0") => (),
             _ => return Err(Error("state-corrupt")),
         }
@@ -182,7 +206,8 @@ impl State {
         if !dir.join("identity").is_file() || !dir.join("postnaru.db").is_file() {
             return Err(Error("state-missing-restore-required"));
         }
-        let flags = if mode == OpenMode::ReadOnly {
+        let readonly = matches!(mode, OpenMode::ReadOnly | OpenMode::PreviewActivation);
+        let flags = if readonly {
             OpenFlags::SQLITE_OPEN_READ_ONLY
         } else {
             OpenFlags::SQLITE_OPEN_READ_WRITE
@@ -190,7 +215,7 @@ impl State {
         let db = Connection::open_with_flags(dir.join("postnaru.db"), flags)?;
         db.busy_timeout(std::time::Duration::from_secs(5))?;
         let state = Self { db };
-        if mode != OpenMode::ReadOnly {
+        if !readonly {
             state
                 .db
                 .execute_batch("PRAGMA synchronous=FULL; PRAGMA foreign_keys=ON;")?;
@@ -211,7 +236,7 @@ impl State {
                 let label = config
                     .legacy_label(&saved)
                     .ok_or(Error("account-or-label-changed"))?;
-                if mode != OpenMode::ReadOnly {
+                if !readonly {
                     tx.execute("ALTER TABLE copies ADD COLUMN gmail_label TEXT", [])?;
                     tx.execute(
                         "UPDATE copies SET gmail_label=? WHERE stage='in_flight'",
@@ -225,10 +250,18 @@ impl State {
             Some("2") => return Err(Error("account-or-transport-changed")),
             _ => return Err(Error("state-corrupt")),
         }
-        if mode == OpenMode::RetryActivation {
+        if matches!(
+            mode,
+            OpenMode::RetryActivation | OpenMode::PreviewActivation
+        ) {
             state.check_retry_activation()?;
-        } else if state.get("active")?.as_deref() != Some("1") {
-            return Err(Error("activation-incomplete"));
+        } else {
+            match state.get("active")?.as_deref() {
+                Some("1") => (),
+                Some("setup") if readonly => (),
+                Some("setup") => return Err(Error("onboarding-confirmation-required")),
+                _ => return Err(Error("activation-incomplete")),
+            }
         }
         tx.commit()?;
         Ok(state)
@@ -247,6 +280,62 @@ impl State {
         )?;
         Ok(())
     }
+    pub fn copy_label(&self, config: &Config) -> Result<String> {
+        let label = match self.get("gmail_label")? {
+            Some(saved) => saved,
+            // New activations always save a choice. Only older volumes reach this fallback.
+            None => match std::env::var("GMAIL_LABEL") {
+                Ok(legacy) => legacy,
+                Err(std::env::VarError::NotPresent) => config.copy_label().unwrap_or("").into(),
+                Err(std::env::VarError::NotUnicode(_)) => return Err(Error("gmail-label-invalid")),
+            },
+        };
+        config.validate_label(&label)?;
+        Ok(label)
+    }
+    pub fn set_copy_label(&self, config: &Config, label: &str) -> Result<()> {
+        config.validate_label(label)?;
+        self.set("gmail_label", label)
+    }
+    /// Only installations activated before the CLI stored the choice can migrate this old variable.
+    pub fn migrate_copy_label(&self, config: &Config) -> Result<()> {
+        if self.get("gmail_label")?.is_none() {
+            self.set("gmail_label", &self.copy_label(config)?)?;
+        }
+        Ok(())
+    }
+    pub(crate) fn needs_initial_copy(&self, folder: &str, epoch: u32, uid: u32) -> Result<bool> {
+        let mut query = self.db.prepare_cached(
+            "SELECT NOT EXISTS(SELECT 1 FROM copies WHERE folder=? AND epoch=? AND uid=?
+                               AND stage NOT IN ('pending','prepared'))",
+        )?;
+        Ok(query.query_row(params![folder, epoch, uid], |r| r.get(0))?)
+    }
+    pub(crate) fn save_folder_selection(&self, names: &[String]) -> Result<()> {
+        let names = serde_json::to_string(names).map_err(|_| Error("state-corrupt"))?;
+        self.set("onboarding_folders", &names)
+    }
+    pub(crate) fn start_folder(
+        &self,
+        name: &str,
+        epoch: u32,
+        next_uid: u32,
+        now: i64,
+    ) -> Result<()> {
+        if let Some(folder) = self.folder(name)? {
+            if folder.blocked || folder.epoch != epoch {
+                return Err(Error("uidvalidity-changed"));
+            }
+            self.observe_uidnext(&folder, next_uid)?;
+            self.db.execute(
+                "UPDATE folders SET next_uid=?, activated=? WHERE name=?",
+                params![next_uid, now, name],
+            )?;
+            Ok(())
+        } else {
+            self.add_folder(name, epoch, next_uid, now)
+        }
+    }
     pub fn add_folder(&self, name: &str, epoch: u32, next_uid: u32, activated: i64) -> Result<()> {
         self.db.execute(
             "INSERT INTO folders(name,epoch,next_uid,activated) VALUES(?,?,?,?)",
@@ -257,6 +346,14 @@ impl State {
     /// Interactive installations use only the folders whose boundaries the user approved.
     /// Older volumes and noninteractive activations retain their configuration-based scope.
     pub fn confirmed_folders(&self) -> Result<Option<Vec<String>>> {
+        if let Some(json) = self.get("onboarding_folders")? {
+            let names: Vec<String> =
+                serde_json::from_str(&json).map_err(|_| Error("state-corrupt"))?;
+            if names.is_empty() {
+                return Err(Error("state-corrupt"));
+            }
+            return Ok(Some(names));
+        }
         if self.get("onboarding_import")?.is_none() {
             return Ok(None);
         }
@@ -327,11 +424,11 @@ impl State {
         uid: u32,
         received: i64,
         now: i64,
-    ) -> Result<()> {
-        self.db.prepare_cached(
-            "INSERT INTO copies(folder,epoch,uid,operation,created,internal_date) VALUES(?,?,?,?,?,?)"
+    ) -> Result<bool> {
+        let inserted = self.db.prepare_cached(
+            "INSERT INTO copies(folder,epoch,uid,operation,created,internal_date) VALUES(?,?,?,?,?,?) ON CONFLICT(folder,epoch,uid) DO NOTHING"
         )?.execute(params![folder, epoch, uid, uuid::Uuid::new_v4().to_string(), now, received])?;
-        Ok(())
+        Ok(inserted == 1)
     }
     pub fn jobs(&self, condition: &str, now: i64) -> Result<Vec<Job>> {
         self.query_jobs(
@@ -432,6 +529,7 @@ impl State {
             .collect::<std::result::Result<Vec<_>, _>>()?;
         Ok(Status {
             running,
+            onboarding_required: self.get("active")?.as_deref() == Some("setup"),
             last_cycle: self.get("last_cycle")?,
             last_success: self.get("last_success")?,
             last_error: self.get("last_error")?,
@@ -449,6 +547,7 @@ impl State {
 
 #[derive(Serialize)]
 pub struct Status {
+    pub onboarding_required: bool,
     pub running: bool,
     pub last_cycle: Option<String>,
     pub last_success: Option<String>,

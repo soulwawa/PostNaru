@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, InitialImport},
+    config::{Config, DEFAULT_GMAIL_LABEL, GmailTransport, InitialImport},
     engine,
     error::{Error, Result},
     menu::{Choice, Page, Screen},
@@ -119,7 +119,7 @@ fn choose_range(
         };
         let mut hint = format!("Enter {enter}   Q 취소");
         loop {
-            let arg = screen.line(read, &completed, prompt, &hint, "")?;
+            let arg = screen.line(read, &completed, prompt, &hint, "", true)?;
             if arg.is_empty() {
                 if index == initial {
                     return Ok(default);
@@ -140,17 +140,85 @@ fn choose_range(
     }
 }
 
+fn choose_label(
+    read: &mut impl FnMut() -> io::Result<Key>,
+    screen: &mut Screen<'_, impl Write>,
+    completed: &[&str],
+    config: &mut Config,
+) -> Result<()> {
+    let initial = match config.copy_label() {
+        Some(DEFAULT_GMAIL_LABEL) => 0,
+        Some(_) => 1,
+        None => 2,
+    };
+    let mut notice = "";
+    loop {
+        let choice = match screen.pick(read, completed, &mut Page::Label, initial, notice)? {
+            Choice::Focused(i) => Some(i),
+            Choice::Typed(s) => s.parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
+        };
+        let label = match choice {
+            Some(0) => DEFAULT_GMAIL_LABEL.to_owned(),
+            Some(1) => {
+                let (mut hint, invalid) = match config.gmail_transport {
+                    GmailTransport::Imap => (
+                        "영문·숫자·-·_ 최대 100자 · Enter 적용 · 빈칸으로 돌아가기",
+                        "1~100자의 영문·숫자·하이픈·밑줄을 쓰세요. INBOX는 예약된 이름입니다.",
+                    ),
+                    GmailTransport::Api => (
+                        "최대 100바이트 · Enter 적용 · 빈칸으로 돌아가기",
+                        "제어 문자 없이 100바이트 이내로 입력하세요.",
+                    ),
+                };
+                loop {
+                    let name =
+                        screen.line(read, completed, "새 Gmail 라벨 이름", hint, "", false)?;
+                    if name.is_empty() {
+                        return Ok(());
+                    }
+                    if config.validate_label(&name).is_ok() {
+                        break name;
+                    }
+                    hint = invalid;
+                }
+            }
+            Some(2) => String::new(),
+            Some(3) => return Ok(()),
+            _ => {
+                notice = "1부터 4까지의 번호를 선택하세요.";
+                continue;
+            }
+        };
+        config.gmail_label_override = Some(label);
+        return Ok(());
+    }
+}
+
 fn confirm_start(
     read: &mut impl FnMut() -> io::Result<Key>,
     screen: &mut Screen<'_, impl Write>,
     completed: &[&str],
     counts: &[(&str, usize)],
+    config: &mut Config,
+    repeated: bool,
     mut notice: &str,
 ) -> Result<bool> {
     loop {
-        match screen.pick(read, completed, &mut Page::Review(counts), 0, notice)? {
-            Choice::Focused(1) => return Ok(true),
-            Choice::Focused(2) => return Ok(false),
+        let label = config.copy_label().unwrap_or("");
+        match screen.pick(
+            read,
+            completed,
+            &mut Page::Review {
+                counts,
+                label,
+                repeated,
+            },
+            1,
+            notice,
+        )? {
+            Choice::Focused(0) => choose_label(read, screen, completed, config)?,
+            Choice::Focused(2) => return Ok(true),
+            Choice::Focused(3) => return Ok(false),
             Choice::Focused(_) => return Err(Error("onboarding-cancelled")),
             Choice::Typed(value) => match value.to_ascii_lowercase().as_str() {
                 "s" | "시작" => return Ok(true),
@@ -170,6 +238,7 @@ pub async fn first_start<S: Source>(
     out: &mut impl Write,
 ) -> Result<()> {
     let mut screen = Screen::new(out);
+    let history = State::setup_history(&config.state_dir, config)?;
     screen.status(&[], "네이버 메일함을 확인하고 있습니다…")?;
     let names = engine::selected_folders(source, config).await?;
     let mut selected = config.clone();
@@ -195,13 +264,21 @@ pub async fn first_start<S: Source>(
             let preview = if selected.initial_import == InitialImport::NewOnly {
                 engine::boundaries(source, &selected).await?
             } else {
-                engine::preview(source, &selected, now()).await?
+                engine::preview_with_history(source, &selected, now(), history.as_ref()).await?
             };
             let counts: Vec<_> = preview
                 .iter()
                 .map(|row| (config.display_folder(&row.name), row.selected))
                 .collect();
-            if !confirm_start(read, &mut screen, &completed, &counts, notice)? {
+            if !confirm_start(
+                read,
+                &mut screen,
+                &completed,
+                &counts,
+                &mut selected,
+                history.is_some(),
+                notice,
+            )? {
                 break;
             }
             screen.status(&completed, "선택한 범위와 최신 메일함을 확인하고 있습니다…")?;

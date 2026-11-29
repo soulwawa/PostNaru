@@ -120,7 +120,7 @@ pub struct Config {
     pub initial_import: InitialImport,
 }
 
-const DEFAULT_GMAIL_LABEL: &str = "PostNaru";
+pub const DEFAULT_GMAIL_LABEL: &str = "PostNaru";
 pub const SMART_FOLDERS: [&str; 4] = ["청구·결제", "프로모션", "SNS", "카페"];
 
 /// IMAP4rev1 mailbox names use modified UTF-7. SQLite keeps the same wire names as before.
@@ -168,9 +168,6 @@ impl Config {
             Err(std::env::VarError::NotPresent) => (),
             Err(std::env::VarError::NotUnicode(_)) => return Err(Error("initial-import-invalid")),
         }
-        c.gmail_label_override = std::env::var_os("GMAIL_LABEL")
-            .map(|v| v.into_string().map_err(|_| Error("gmail-label-invalid")))
-            .transpose()?;
         if let Some(value) = std::env::var_os("NAVER_EXTRA_FOLDERS") {
             let invalid = Error("naver-extra-folders-invalid");
             let value = value.to_str().ok_or(invalid)?.trim();
@@ -220,13 +217,7 @@ impl Config {
     }
     pub fn validate(&self) -> Result<()> {
         let safe = |s: &str| !s.is_empty() && !s.chars().any(char::is_control);
-        if self.copy_label().is_some_and(|label| {
-            !safe(label)
-                || label.len() > 100
-                || (self.gmail_transport == GmailTransport::Imap && !valid_imap_label(label))
-        }) {
-            return Err(Error("gmail-label-invalid"));
-        }
+        self.validate_label(self.copy_label().unwrap_or(""))?;
         let credential_files = self
             .naver_password_file
             .as_deref()
@@ -256,6 +247,16 @@ impl Config {
             || !(self.uses_env_credentials() || credential_files)
         {
             return Err(Error("config-invalid"));
+        }
+        Ok(())
+    }
+    pub fn validate_label(&self, label: &str) -> Result<()> {
+        if !label.is_empty()
+            && (label.len() > 100
+                || label.chars().any(char::is_control)
+                || (self.gmail_transport == GmailTransport::Imap && !valid_imap_label(label)))
+        {
+            return Err(Error("gmail-label-invalid"));
         }
         Ok(())
     }

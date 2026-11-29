@@ -62,8 +62,8 @@ fn verify_after_recreation() {
     let dir = dir();
     let _lock = state::lock(&dir).unwrap();
     let config = postnaru::config::Config::load(&dir.join("synthetic-config.toml")).unwrap();
-    assert_eq!(config.copy_label(), None);
     let state = State::open(&dir, &config, false).unwrap();
+    assert_eq!(state.copy_label(&config).unwrap(), "");
     let folder = state.folder("INBOX").unwrap().unwrap();
     assert_eq!(folder.epoch, 0);
     assert_eq!(folder.next_uid, 43);
