@@ -15,6 +15,13 @@ pub struct State {
     pub db: Connection,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum InitialCopy {
+    New,
+    Retry,
+    Excluded,
+}
+
 #[derive(PartialEq, Eq)]
 enum OpenMode {
     ReadOnly,
@@ -304,12 +311,45 @@ impl State {
         }
         Ok(())
     }
-    pub(crate) fn needs_initial_copy(&self, folder: &str, epoch: u32, uid: u32) -> Result<bool> {
+    pub(crate) fn initial_copy(
+        &self,
+        folder: &str,
+        epoch: u32,
+        uid: u32,
+        received: i64,
+        include_unconfirmed: bool,
+    ) -> Result<InitialCopy> {
         let mut query = self.db.prepare_cached(
-            "SELECT NOT EXISTS(SELECT 1 FROM copies WHERE folder=? AND epoch=? AND uid=?
-                               AND stage NOT IN ('pending','prepared'))",
+            "SELECT stage, gmail_id IS NULL AND digest<>'' AND internal_date IS ?4
+             FROM copies WHERE folder=?1 AND epoch=?2 AND uid=?3",
         )?;
-        Ok(query.query_row(params![folder, epoch, uid], |r| r.get(0))?)
+        let entry = query
+            .query_row(params![folder, epoch, uid, received], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, bool>(1)?))
+            })
+            .optional()?;
+        Ok(
+            match entry
+                .as_ref()
+                .map(|(stage, same_source)| (stage.as_str(), *same_source))
+            {
+                None | Some(("pending" | "prepared", _)) => InitialCopy::New,
+                Some(("in_flight" | "retry_requested", true)) if include_unconfirmed => {
+                    InitialCopy::Retry
+                }
+                _ => InitialCopy::Excluded,
+            },
+        )
+    }
+
+    pub(crate) fn request_copy_retry(&self, folder: &str, epoch: u32, uid: u32) -> Result<()> {
+        let changed = self.db.prepare_cached(
+            "UPDATE copies SET stage='retry_requested',retry_at=0 WHERE folder=? AND epoch=? AND uid=? AND stage='in_flight'"
+        )?.execute(params![folder, epoch, uid])?;
+        if changed != 1 {
+            return Err(Error("initial-preview-changed"));
+        }
+        Ok(())
     }
     pub(crate) fn save_folder_selection(&self, names: &[String]) -> Result<()> {
         let names = serde_json::to_string(names).map_err(|_| Error("state-corrupt"))?;
@@ -440,12 +480,18 @@ impl State {
         let mut jobs = self.jobs("stage='in_flight'", now)?;
         for folder in folders {
             jobs.extend(self.query_jobs(
-                "WHERE folder=? AND retry_at<=? AND stage IN ('pending','prepared')
-                 ORDER BY (stage='pending' AND internal_date IS NOT NULL),id LIMIT ?",
+                "WHERE folder=? AND retry_at<=? AND stage IN ('pending','prepared','retry_requested')
+                 ORDER BY (stage IN ('pending','retry_requested') AND internal_date IS NOT NULL),id LIMIT ?",
                 params![folder, now, i64::try_from(limit).unwrap_or(i64::MAX)],
             )?);
         }
-        jobs.sort_by_key(|j| (j.stage == "pending" && j.internal_date.is_some(), j.id));
+        jobs.sort_by_key(|j| {
+            (
+                matches!(j.stage.as_str(), "pending" | "retry_requested")
+                    && j.internal_date.is_some(),
+                j.id,
+            )
+        });
         Ok(jobs)
     }
     fn query_jobs(&self, clause: &str, params: impl rusqlite::Params) -> Result<Vec<Job>> {

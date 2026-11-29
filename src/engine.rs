@@ -4,13 +4,13 @@ use crate::{
     gmail::{Destination, marked, owned},
     hash,
     source::{Snapshot, Source},
-    state::{Job, State},
+    state::{InitialCopy, Job, State},
 };
 use rusqlite::params;
 use serde::Serialize;
 use std::{
     cmp::Reverse,
-    collections::{BinaryHeap, HashSet},
+    collections::{BTreeSet, BinaryHeap, HashSet},
 };
 
 #[derive(Default, Serialize)]
@@ -76,7 +76,18 @@ pub struct FolderPreview {
     /// Matches the chosen range before excluding retained delivery history.
     pub in_range: usize,
     pub selected: usize,
+    pub(crate) retry_uids: BTreeSet<u32>,
     observed_next: u32,
+}
+
+impl FolderPreview {
+    fn count(&mut self, uid: u32, choice: InitialCopy) {
+        self.in_range += 1;
+        self.selected += usize::from(choice != InitialCopy::Excluded);
+        if choice == InitialCopy::Retry {
+            self.retry_uids.insert(uid);
+        }
+    }
 }
 
 pub(crate) async fn boundaries<S: Source>(
@@ -92,6 +103,7 @@ pub(crate) async fn boundaries<S: Source>(
             unread: 0,
             in_range: 0,
             selected: 0,
+            retry_uids: BTreeSet::new(),
             observed_next: snapshot.next_uid,
         });
     }
@@ -103,7 +115,7 @@ async fn scan_initial<S: Source>(
     rows: &mut [FolderPreview],
     mode: InitialImport,
     now: i64,
-    mut queue: impl FnMut(&FolderPreview, u32, i64) -> Result<bool>,
+    mut queue: impl FnMut(&FolderPreview, u32, i64) -> Result<InitialCopy>,
 ) -> Result<()> {
     let mut latest = BinaryHeap::new();
     for (index, row) in rows.iter_mut().enumerate() {
@@ -139,16 +151,14 @@ async fn scan_initial<S: Source>(
                     }
                     _ => (),
                 }
-                row.in_range += 1;
-                row.selected += usize::from(queue(row, uid, received)?);
+                row.count(uid, queue(row, uid, received)?);
                 Ok(())
             })
             .await?;
     }
     for Reverse((received, uid, index)) in latest.into_sorted_vec() {
         let row = &mut rows[index];
-        row.in_range += 1;
-        row.selected += usize::from(queue(row, uid, received)?);
+        row.count(uid, queue(row, uid, received)?);
     }
     Ok(())
 }
@@ -173,9 +183,15 @@ pub(crate) async fn preview_with_history<S: Source>(
         &mut rows,
         config.initial_import,
         now,
-        |row, uid, _| {
-            history.map_or(Ok(true), |state| {
-                state.needs_initial_copy(&row.name, row.snapshot.epoch, uid)
+        |row, uid, received| {
+            history.map_or(Ok(InitialCopy::New), |state| {
+                state.initial_copy(
+                    &row.name,
+                    row.snapshot.epoch,
+                    uid,
+                    received,
+                    config.initial_import == InitialImport::Unread,
+                )
             })
         },
     )
@@ -201,13 +217,19 @@ pub(crate) async fn activate_with_preview<S: Source>(
 ) -> Result<()> {
     let tx = state.db.unchecked_transaction()?;
     state.check_retry_activation()?;
-    if state.get("active")?.as_deref() == Some("setup") {
+    let repeated = state.get("active")?.as_deref() == Some("setup");
+    if repeated {
         if approved.is_none() {
             return Err(Error("onboarding-confirmation-required"));
         }
         // These stages precede the durable remote-write intent. Keep all dispatched receipts.
         tx.execute(
             "DELETE FROM copies WHERE stage IN ('pending','prepared')",
+            [],
+        )?;
+        // A new confirmation replaces any unused one-time retries with the newly selected scope.
+        tx.execute(
+            "UPDATE copies SET stage='in_flight' WHERE stage='retry_requested'",
             [],
         )?;
     }
@@ -222,7 +244,19 @@ pub(crate) async fn activate_with_preview<S: Source>(
             config.initial_import,
             now,
             |row, uid, received| {
-                state.enqueue_initial(&row.name, row.snapshot.epoch, uid, received, now)
+                let epoch = row.snapshot.epoch;
+                if state.enqueue_initial(&row.name, epoch, uid, received, now)? {
+                    return Ok(InitialCopy::New);
+                }
+                if repeated
+                    && config.initial_import == InitialImport::Unread
+                    && state.initial_copy(&row.name, epoch, uid, received, true)?
+                        == InitialCopy::Retry
+                {
+                    state.request_copy_retry(&row.name, epoch, uid)?;
+                    return Ok(InitialCopy::Retry);
+                }
+                Ok(InitialCopy::Excluded)
             },
         )
         .await?;
@@ -239,6 +273,7 @@ pub(crate) async fn activate_with_preview<S: Source>(
                 preview.name != actual.name
                     || preview.in_range != actual.in_range
                     || preview.selected != actual.selected
+                    || preview.retry_uids != actual.retry_uids
                     || preview.snapshot.epoch != actual.snapshot.epoch
                     || actual.snapshot.next_uid < preview.observed_next
             })
@@ -366,20 +401,27 @@ pub async fn cycle<S: Source, D: Destination>(
         if !names.contains(&job.folder) {
             continue;
         }
-        let result = if job.stage == "in_flight" {
-            recover(state, dest, &job)
-                .await
-                .map(|()| report.recovered += 1)
-        } else if !checked_folders.contains(job.folder.as_str()) {
+        if job.stage != "in_flight"
+            && (!checked_folders.contains(job.folder.as_str()) || dispatched >= max_copies)
+        {
             continue;
-        } else if dispatched < max_copies {
+        }
+        let result = async {
+            if matches!(job.stage.as_str(), "in_flight" | "retry_requested") {
+                if recover(state, dest, &job).await? {
+                    report.recovered += 1;
+                    return Ok(());
+                }
+                if job.stage != "retry_requested" {
+                    return Err(Error("copy-outcome-unknown"));
+                }
+            }
             dispatched += 1;
-            copy(state, source, dest, config, &job, copy_label)
-                .await
-                .map(|()| report.copied += 1)
-        } else {
-            continue;
-        };
+            copy(state, source, dest, config, &job, copy_label).await?;
+            report.copied += 1;
+            Ok(())
+        }
+        .await;
         if let Err(e) = result {
             if e.fatal() {
                 return Err(e);
@@ -390,6 +432,15 @@ pub async fn cycle<S: Source, D: Destination>(
                     .query_row("SELECT stage FROM copies WHERE id=?", [job.id], |r| {
                         r.get(0)
                     })?;
+            if stage == "retry_requested"
+                && matches!(
+                    e.0,
+                    "copy-multiple-matches" | "copy-content-unverified" | "copy-label-unverified"
+                )
+            {
+                // Gmail showed evidence of a prior write. A later disappearance must not trigger another one.
+                state.stage(job.id, "in_flight", Some(e.0))?;
+            }
             if stage != "in_flight"
                 && matches!(
                     e.0,
@@ -402,7 +453,12 @@ pub async fn cycle<S: Source, D: Destination>(
                         | "reserved-header-present"
                 )
             {
-                state.stage(job.id, "held", Some(e.0))?;
+                let next = if stage == "retry_requested" {
+                    "in_flight"
+                } else {
+                    "held"
+                };
+                state.stage(job.id, next, Some(e.0))?;
             }
             state.retry(&job, e, now)?;
             report.problems += 1;
@@ -510,7 +566,7 @@ pub async fn cycle<S: Source, D: Destination>(
     let unresolved: i64 = state.db.query_row(
         "WITH scope(name) AS (SELECT value FROM json_each(?1))
          SELECT (SELECT count(*) FROM copies WHERE folder IN (SELECT name FROM scope)
-                 AND (stage IN ('held','in_flight') OR error IS NOT NULL))
+                 AND (stage IN ('held','in_flight','retry_requested') OR error IS NOT NULL))
               + (SELECT count(*) FROM events JOIN copies ON copies.id=events.copy_id
                  WHERE copies.folder IN (SELECT name FROM scope) AND events.stage IN ('uncertain','held'))",
         [scope], |r| r.get(0))?;
@@ -567,18 +623,20 @@ async fn copy<S: Source, D: Destination>(
         return Err(Error("ambiguous-arrival"));
     }
     let raw = marked(&mail.raw, &job.operation)?;
-    state.db.execute(
-        "UPDATE copies SET stage='prepared',digest=?,initial_seen=?,internal_date=? WHERE id=?",
-        params![digest, mail.seen, mail.internal_date, job.id],
-    )?;
+    if job.stage != "retry_requested" {
+        state.db.execute(
+            "UPDATE copies SET stage='prepared',digest=?,initial_seen=?,internal_date=? WHERE id=?",
+            params![digest, mail.seen, mail.internal_date, job.id],
+        )?;
+    }
     let label = match name {
         Some(name) => Some(dest.label(name).await?),
         None => None,
     };
-    // Recovery must verify the label requested at dispatch, even after a settings change.
+    // Consume a one-time retry before dispatch. A crash or lost reply can only trigger reconciliation.
     state.db.execute(
-        "UPDATE copies SET stage='in_flight',error='copy-outcome-unknown',gmail_label=? WHERE id=?",
-        params![name, job.id],
+        "UPDATE copies SET stage='in_flight',error='copy-outcome-unknown',gmail_label=?,initial_seen=? WHERE id=?",
+        params![name, mail.seen, job.id],
     )?;
     let id = dest.insert(&raw, mail.seen, label.as_deref()).await?;
     let message = dest
@@ -596,15 +654,18 @@ async fn copy<S: Source, D: Destination>(
     state.finish_copy(job, &id)
 }
 
-async fn recover<D: Destination>(state: &State, dest: &mut D, job: &Job) -> Result<()> {
+async fn recover<D: Destination>(state: &State, dest: &mut D, job: &Job) -> Result<bool> {
     let label: Option<String> = state.db.query_row(
         "SELECT gmail_label FROM copies WHERE id=?",
         [job.id],
         |row| row.get(0),
     )?;
     let messages = dest.reconcile(job, label.as_deref()).await?;
+    if messages.is_empty() {
+        return Ok(false);
+    }
     if messages.len() != 1 {
-        return Err(Error("copy-outcome-unknown"));
+        return Err(Error("copy-multiple-matches"));
     }
     let message = &messages[0];
     if !message
@@ -614,5 +675,6 @@ async fn recover<D: Destination>(state: &State, dest: &mut D, job: &Job) -> Resu
     {
         return Err(Error("copy-content-unverified"));
     }
-    state.finish_copy(job, &message.id)
+    state.finish_copy(job, &message.id)?;
+    Ok(true)
 }

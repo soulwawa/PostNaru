@@ -1,13 +1,14 @@
 use crate::{
     config::{Config, app_password, valid_imap_label},
     error::{Error, Result},
-    gmail::{Destination, Message, owned},
+    gmail::{Destination, Message, has_operation, owned},
     hash,
     source::{connect, imap_error, timed},
     state::Job,
 };
 use async_imap::{
     Session,
+    imap_proto::{AttributeValue, MailboxDatum, MessageSection, Response, SectionPath, Status},
     types::{Fetch, Flag, Name, NameAttribute},
 };
 use futures_util::TryStreamExt;
@@ -358,6 +359,87 @@ async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     Ok(verified.message.id)
 }
 
+// A missing copy can authorize one resend. EOF, a partial FETCH, or a tagged NO is not a negative result.
+async fn recovery_command<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    command: &str,
+    mut collect: impl FnMut(&Response<'_>) -> Result<()>,
+) -> Result<()> {
+    let tag = s.run_command(command).await.map_err(imap_error)?;
+    loop {
+        let response = s
+            .read_response()
+            .await
+            .map_err(|_| Error("network"))?
+            .ok_or(Error("network"))?;
+        match response.parsed() {
+            Response::Done {
+                tag: done, status, ..
+            } if done == &tag => {
+                return if *status == Status::Ok {
+                    Ok(())
+                } else {
+                    Err(Error("imap-rejected"))
+                };
+            }
+            Response::Data {
+                status: Status::Bye,
+                ..
+            } => return Err(Error("network")),
+            row => collect(row)?,
+        }
+    }
+}
+
+async fn marked_uids<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    batch: &[u32],
+    operation: &str,
+) -> Result<Vec<u32>> {
+    let set = batch
+        .iter()
+        .map(u32::to_string)
+        .collect::<Vec<_>>()
+        .join(",");
+    let mut remaining: HashSet<_> = batch.iter().copied().collect();
+    let mut marked = Vec::new();
+    recovery_command(
+        s,
+        &format!("UID FETCH {set} (UID BODY.PEEK[HEADER.FIELDS (X-PostNaru-Operation)])"),
+        |row| {
+            if let Response::Fetch(_, attrs) = row {
+                let mut uid = None;
+                let mut header = None;
+                for attr in attrs {
+                    match attr {
+                        AttributeValue::Uid(value) => uid = Some(*value),
+                        AttributeValue::BodySection {
+                            section: Some(SectionPath::Full(MessageSection::Header)),
+                            data: Some(value),
+                            ..
+                        } => header = Some(value.as_ref()),
+                        _ => (),
+                    }
+                }
+                if let Some(header) = header {
+                    let uid = uid
+                        .filter(|uid| remaining.remove(uid))
+                        .ok_or(Error("reconciliation-incomplete"))?;
+                    if has_operation(header, operation) {
+                        marked.push(uid);
+                    }
+                }
+            }
+            Ok(())
+        },
+    )
+    .await?;
+    if !remaining.is_empty() {
+        return Err(Error("reconciliation-incomplete"));
+    }
+    Ok(marked)
+}
+
 async fn recover<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
     job: &Job,
@@ -368,28 +450,41 @@ async fn recover<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     let mut found = Vec::new();
     let mut ids = HashSet::new();
     let mut candidates = 0;
+    let since = chrono::DateTime::from_timestamp(job.created.saturating_sub(86400), 0)
+        .ok_or(Error("state-corrupt"))?;
+    let search = format!("UID SEARCH SINCE {}", since.format("%d-%b-%Y"));
     for (folder, trash) in folders(s).await? {
         s.examine(&folder).await.map_err(imap_error)?;
-        let uids = s
-            .uid_search(format!(
-                "X-GM-RAW \"in:anywhere after:{}\"",
-                job.created.saturating_sub(86400)
-            ))
-            .await
-            .map_err(imap_error)?;
-        candidates += uids.len();
-        // shortcut: scan at most 10,000 recent candidates; large or unindexed results stay uncertain.
-        if candidates > 10000 || uids.contains(&0) {
-            return Err(Error("reconciliation-too-large"));
+        let mut uids = Vec::new();
+        let mut searched = false;
+        recovery_command(s, &search, |row| {
+            if let Response::MailboxData(MailboxDatum::Search(batch)) = row {
+                searched = true;
+                candidates += batch.len();
+                if candidates > 10000 || batch.contains(&0) {
+                    return Err(Error("reconciliation-too-large"));
+                }
+                uids.extend_from_slice(batch);
+            }
+            Ok(())
+        })
+        .await?;
+        if !searched {
+            return Err(Error("reconciliation-incomplete"));
         }
-        for uid in uids {
-            if let Some(fetched) = fetch_uid(s, uid, true, max, trash).await?
-                && fetched
+        for batch in uids.chunks(100) {
+            for uid in marked_uids(s, batch, &job.operation).await? {
+                let fetched = fetch_uid(s, uid, true, max, trash)
+                    .await?
+                    .ok_or(Error("reconciliation-incomplete"))?;
+                if !fetched
                     .message
                     .raw
                     .as_ref()
                     .is_some_and(|b| owned(b, &job.operation, &job.digest))
-            {
+                {
+                    return Err(Error("copy-content-unverified"));
+                }
                 // A failed second write is held. Recovery never re-labels mail the user may have moved.
                 if !fetched.message.trash
                     && label.is_some_and(|name| !fetched.labels.iter().any(|l| l == name))
@@ -398,6 +493,9 @@ async fn recover<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
                 }
                 if ids.insert(fetched.message.id.clone()) {
                     found.push(fetched.message);
+                    if found.len() > 1 {
+                        return Ok(found);
+                    }
                 }
             }
         }
@@ -475,6 +573,15 @@ mod tests {
             literal: Some(raw.to_vec()),
             status: (!lost).then_some("OK"),
         }
+    }
+    fn marker_header(uid: u32, header: &str) -> Step {
+        step(
+            format!("UID FETCH {uid} (UID BODY.PEEK[HEADER.FIELDS (X-PostNaru-Operation)])"),
+            format!(
+                "* 1 FETCH (UID {uid} BODY[HEADER.FIELDS (X-PostNaru-Operation)] {{{}}}\r\n{header})\r\n",
+                header.len()
+            ),
+        )
     }
     async fn session(script: Vec<Step>) -> (Session<DuplexStream>, tokio::task::JoinHandle<()>) {
         let (client, server) = tokio::io::duplex(65536);
@@ -792,19 +899,14 @@ mod tests {
             let mut script = vec![
                 step("LIST \"\" *", LIST),
                 step("EXAMINE \"[Gmail]/All Mail\"", SELECT),
-                step(
-                    "UID SEARCH X-GM-RAW \"in:anywhere after:1799913600\"",
-                    b"* SEARCH 7\r\n",
-                ),
+                step("UID SEARCH SINCE 14-Jan-2027", b"* SEARCH 7\r\n"),
+                marker_header(7, "X-PostNaru-Operation: trial-1\r\n\r\n"),
             ];
             script.extend(fetches(&raw, actual, "", true));
             if label_ok {
                 for name in ["Spam", "Trash"] {
                     script.push(step(format!("EXAMINE \"[Gmail]/{name}\""), SELECT));
-                    script.push(step(
-                        "UID SEARCH X-GM-RAW \"in:anywhere after:1799913600\"",
-                        b"* SEARCH\r\n",
-                    ));
+                    script.push(step("UID SEARCH SINCE 14-Jan-2027", b"* SEARCH\r\n"));
                 }
             }
             let (mut s, task) = session(script).await;
@@ -824,6 +926,63 @@ mod tests {
             drop(s);
             task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn rejected_or_incomplete_recovery_search_cannot_authorize_a_retry() {
+        let search = "UID SEARCH SINCE 14-Jan-2027";
+        let mut rejected = step(search, b"* SEARCH\r\n");
+        rejected.status = Some("NO");
+        let mut partial = marker_header(7, "\r\n");
+        partial.status = Some("BAD");
+        for (tail, expected) in [
+            (vec![rejected], "imap-rejected"),
+            (vec![step(search, [])], "reconciliation-incomplete"),
+            (
+                vec![step(search, b"* SEARCH 7\r\n"), partial],
+                "imap-rejected",
+            ),
+            (
+                vec![
+                    step(search, b"* SEARCH 7\r\n"),
+                    step(marker_header(7, "").command, []),
+                ],
+                "reconciliation-incomplete",
+            ),
+        ] {
+            let mut script = vec![
+                step("LIST \"\" *", LIST),
+                step("EXAMINE \"[Gmail]/All Mail\"", SELECT),
+            ];
+            script.extend(tail);
+            let (mut s, task) = session(script).await;
+            assert_eq!(
+                recover(&mut s, &job(), None, 25000128).await.err(),
+                Some(Error(expected))
+            );
+            drop(s);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_matching_gmail_marker_with_changed_content_is_not_a_missing_copy() {
+        let mut raw = marked(MIME, "trial-1").unwrap();
+        raw.push(b'!');
+        let mut script = vec![
+            step("LIST \"\" *", LIST),
+            step("EXAMINE \"[Gmail]/All Mail\"", SELECT),
+            step("UID SEARCH SINCE 14-Jan-2027", b"* SEARCH 7\r\n"),
+            marker_header(7, "x-postnaru-operation: trial-1\r\n\r\n"),
+        ];
+        script.extend(fetches(&raw, LABEL, "", true));
+        let (mut s, task) = session(script).await;
+        assert_eq!(
+            recover(&mut s, &job(), Some(LABEL), 25000128).await.err(),
+            Some(Error("copy-content-unverified"))
+        );
+        drop(s);
+        task.await.unwrap();
     }
 
     #[tokio::test]

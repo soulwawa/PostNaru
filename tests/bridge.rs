@@ -18,7 +18,8 @@ struct FakeSource {
     mail: BTreeMap<(String, u32), Mail>,
     writes: Vec<(String, u32)>,
     after_snapshot: Option<Mail>,
-    snapshots_before_delivery: usize,
+    snapshots_before_change: usize,
+    toggle_seen_on_snapshot: Vec<u32>,
     error: Option<Error>,
     lost_store: bool,
     fail_store_commit: Option<PathBuf>,
@@ -56,10 +57,16 @@ impl Source for FakeSource {
         }
         let (epoch, next_uid) = *self.folders.entry(folder.into()).or_insert((1, 1));
         let exists = self.mail.keys().filter(|(name, _)| name == folder).count() as u32;
-        if self.snapshots_before_delivery > 0 {
-            self.snapshots_before_delivery -= 1;
-        } else if let Some(mail) = self.after_snapshot.take() {
-            self.add(folder, mail);
+        if self.snapshots_before_change > 0 {
+            self.snapshots_before_change -= 1;
+        } else {
+            if let Some(mail) = self.after_snapshot.take() {
+                self.add(folder, mail);
+            }
+            for uid in std::mem::take(&mut self.toggle_seen_on_snapshot) {
+                let mail = self.mail.get_mut(&(folder.into(), uid)).unwrap();
+                mail.seen = !mail.seen;
+            }
         }
         Ok(Snapshot {
             epoch,
@@ -425,7 +432,7 @@ async fn label_drafts_only_apply_after_start_and_are_used_after_reopening() {
 }
 
 #[tokio::test]
-async fn repeated_onboarding_previews_only_unsent_mail_and_keeps_original_recovery_records() {
+async fn unread_onboarding_includes_unconfirmed_mail_and_recovers_existing_original() {
     let mut r = Rig::inactive();
     r.config.smart_folders = true;
     r.config.initial_import = InitialImport::Unread;
@@ -482,16 +489,18 @@ async fn repeated_onboarding_previews_only_unsent_mail_and_keeps_original_recove
     r.source.folders.get_mut("INBOX").unwrap().0 = 0;
     let (result, screen) = r.first_start("1\n\nL↓\nNewLabel\n→\n").await;
     result.unwrap();
-    assert!(screen.contains("범위 대상 3통 · 이력 제외 2통"));
-    assert!(screen.contains("받은메일함 3통 2통 1통"));
-    assert!(screen.contains("처음 가져올 메일 합계 1통"));
+    assert!(screen.contains("범위 대상 3통 · 이력 제외 1통"));
+    assert!(screen.contains("미확정 1통 포함"));
+    assert!(screen.contains("받은메일함 3통 1통 2통"));
+    assert!(screen.contains("처음 가져올 메일 합계 2통"));
     r.reopen();
     assert_eq!(r.state.confirmed_folders().unwrap().unwrap(), ["INBOX"]);
     assert_eq!(r.count("copies", "stage='pending'"), 1);
     assert_eq!(
-        r.state.jobs("stage='in_flight'", i64::MAX).unwrap()[0].operation,
+        r.state.jobs("stage='retry_requested'", i64::MAX).unwrap()[0].operation,
         receipt.operation
     );
+    r.config.max_copies_per_cycle = 2;
     let report = r.cycle(now + 300).await.unwrap();
     assert_eq!(
         (report.copied, report.recovered, report.problems),
@@ -512,6 +521,190 @@ async fn repeated_onboarding_previews_only_unsent_mail_and_keeps_original_recove
     assert_eq!(
         r.state.confirmed_folders().unwrap().unwrap(),
         ["INBOX", "SNS"]
+    );
+}
+
+#[tokio::test]
+async fn unread_onboarding_delivers_new_and_previously_missing_mail_once_across_batches() {
+    let mut r = Rig::inactive();
+    let now = postnaru::now();
+    r.config.initial_import = InitialImport::Unread;
+    r.config.smart_folders = true;
+    let mut received = now - 1000;
+    for (folder, count) in [
+        ("INBOX".into(), 21),
+        (mailbox_name("청구·결제"), 32),
+        (mailbox_name("프로모션"), 25),
+    ] {
+        for _ in 0..count {
+            r.source.add(&folder, mail(false, received));
+            received += 1;
+        }
+        r.source.folders.get_mut(&folder).unwrap().0 = 0;
+    }
+    r.activate(now).await.unwrap();
+    r.config.max_copies_per_cycle = 5;
+    r.gmail.reject_before_insert = true;
+    r.cycle(now + 1).await.unwrap();
+    assert_eq!(r.count("copies", "folder='INBOX' AND stage='in_flight'"), 5);
+    r.gmail.reject_before_insert = false;
+    State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    let (cancelled, screen) = r.first_start("\n\nq").await;
+    assert_eq!(cancelled, Err(Error("onboarding-cancelled")));
+    assert!(screen.contains("처음 가져올 메일 합계 78통"));
+    assert!(screen.contains("범위 대상 78통 · 이력 제외 0통"));
+    assert!(screen.contains("미확정 5통 포함"));
+    assert_eq!(r.count("copies", "stage='in_flight'"), 5);
+    assert_eq!(r.count("copies", "stage='pending'"), 73);
+    r.first_start("\n\n→\n").await.0.unwrap();
+    assert!(r.gmail.mail.is_empty());
+    assert_eq!(r.count("copies", "stage='retry_requested'"), 5);
+    r.reopen();
+    r.config.max_copies_per_cycle = 25;
+    let mut copied = 0;
+    for i in 0..4 {
+        let report = r.cycle(now + 2 + i).await.unwrap();
+        assert!(report.copied <= 25);
+        copied += report.copied;
+    }
+    assert_eq!(
+        (copied, r.gmail.inserts, r.gmail.recovery_labels.len()),
+        (78, 78, 5)
+    );
+    assert_eq!(r.count("copies", "stage='done'"), 78);
+    assert_eq!(r.cycle(now + 100).await.unwrap().copied, 0);
+    assert!(r.source.writes.is_empty());
+}
+
+#[tokio::test]
+async fn explicit_retry_requires_a_complete_empty_lookup_and_is_consumed_before_resend() {
+    let mut r = Rig::inactive();
+    let now = postnaru::now();
+    r.config.initial_import = InitialImport::Unread;
+    r.source.add("INBOX", mail(false, now - 30));
+    r.activate(now).await.unwrap();
+    r.gmail.reject_before_insert = true;
+    r.cycle(now + 1).await.unwrap();
+    let job = r
+        .state
+        .jobs("stage='in_flight'", i64::MAX)
+        .unwrap()
+        .pop()
+        .unwrap();
+    State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    r.first_start("\n\n→\n").await.0.unwrap();
+    r.gmail.reject_before_insert = false;
+    r.gmail.error = Some(Error("network"));
+    r.cycle(now + 10).await.unwrap();
+    assert_eq!(r.count("copies", "stage='retry_requested'"), 1);
+    r.gmail.error = None;
+    for id in ["a", "b"] {
+        r.gmail.mail.insert(
+            id.into(),
+            Message {
+                id: id.into(),
+                seen: false,
+                trash: false,
+                raw: Some(marked(MIME, &job.operation).unwrap()),
+            },
+        );
+    }
+    r.cycle(now + 4000).await.unwrap();
+    assert_eq!(r.gmail.inserts, 0);
+    assert_eq!(r.count("copies", "stage='in_flight'"), 1);
+    r.gmail.mail.clear();
+    r.cycle(now + 6000).await.unwrap();
+    assert_eq!(r.gmail.inserts, 0);
+    State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    r.first_start("\n\n→\n").await.0.unwrap();
+    r.gmail.lose_response = true;
+    r.cycle(now + 8000).await.unwrap();
+    assert_eq!(r.gmail.inserts, 1);
+    assert_eq!(
+        r.state.jobs("stage='in_flight'", i64::MAX).unwrap()[0].operation,
+        job.operation
+    );
+    r.gmail.mail.clear();
+    r.reopen();
+    r.cycle(now + 12000).await.unwrap();
+    assert_eq!(r.gmail.inserts, 1);
+    assert_eq!(r.count("copies", "stage='in_flight'"), 1);
+}
+
+#[tokio::test]
+async fn reselecting_unread_limits_retries_to_the_approved_mailboxes_and_current_unread_scope() {
+    let mut r = Rig::inactive();
+    let now = postnaru::now();
+    r.config.initial_import = InitialImport::Unread;
+    r.config.smart_folders = true;
+    r.source.add("INBOX", mail(false, now - 100));
+    r.source.add("INBOX", mail(false, now - 99));
+    r.source.add("SNS", mail(false, now - 98));
+    r.activate(now).await.unwrap();
+    r.gmail.reject_before_insert = true;
+    r.cycle(now + 1).await.unwrap();
+    r.source
+        .mail
+        .get_mut(&("INBOX".to_owned(), 2))
+        .unwrap()
+        .seen = true;
+    State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    r.first_start("1\n\n→\n").await.0.unwrap();
+    assert_eq!(
+        r.count(
+            "copies",
+            "stage='retry_requested' AND uid=1 AND folder='INBOX'"
+        ),
+        1
+    );
+    assert_eq!(r.count("copies", "stage='in_flight'"), 2);
+    State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    let (result, screen) = r.first_start("\n3\n3\n→\n").await;
+    result.unwrap();
+    assert!(screen.contains("범위 대상 3통 · 이력 제외 3통"));
+    assert_eq!(r.count("copies", "stage='in_flight'"), 3);
+    r.gmail.reject_before_insert = false;
+    r.cycle(now + 1000).await.unwrap();
+    assert_eq!(r.gmail.inserts, 0);
+}
+
+#[tokio::test]
+async fn unchanged_retry_count_still_requires_the_same_uids_and_original_content() {
+    let mut r = Rig::inactive();
+    let now = postnaru::now();
+    r.config.initial_import = InitialImport::Unread;
+    r.source.add("INBOX", mail(false, now - 100));
+    r.source.add("INBOX", mail(false, now - 99));
+    r.source.folders.get_mut("INBOX").unwrap().0 = 0;
+    r.activate(now).await.unwrap();
+    r.gmail.reject_before_insert = true;
+    r.cycle(now + 1).await.unwrap();
+    State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    r.source.mail.get_mut(&("INBOX".into(), 2)).unwrap().seen = true;
+    // Between preview and confirmation, the other UID becomes the only unread message.
+    r.source.snapshots_before_change = 2;
+    r.source.toggle_seen_on_snapshot = vec![1, 2];
+    let (result, screen) = r.first_start("\n\n→\nq").await;
+    assert_eq!(result, Err(Error("onboarding-cancelled")));
+    assert!(screen.contains("메일함이 바뀌었습니다."));
+    assert_eq!(r.count("copies", "stage='in_flight'"), 2);
+    r.first_start("\n\n→\n").await.0.unwrap();
+    assert_eq!(r.count("copies", "stage='retry_requested' AND uid=2"), 1);
+    r.source
+        .mail
+        .get_mut(&("INBOX".into(), 2))
+        .unwrap()
+        .raw
+        .push(b'!');
+    r.gmail.reject_before_insert = false;
+    r.cycle(now + 100).await.unwrap();
+    assert_eq!(r.gmail.inserts, 0);
+    assert_eq!(
+        r.count(
+            "copies",
+            "uid=2 AND stage='in_flight' AND error='source-content-changed'"
+        ),
+        1
     );
 }
 
@@ -603,7 +796,7 @@ async fn changed_counts_need_new_confirmation_before_activation() {
         let before = postnaru::now() - 60;
         r.source.add("INBOX", mail(false, before));
         // Deliver during the preview, after its UID boundary has been read.
-        r.source.snapshots_before_delivery = 1;
+        r.source.snapshots_before_change = 1;
         r.source.after_snapshot = Some(mail(false, before));
         let next = if confirm_again { "→" } else { "" };
         let (result, screen) = r.first_start(&format!("\n2\n→\n{next}\n")).await;

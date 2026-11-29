@@ -125,6 +125,19 @@ pub fn owned(raw: &[u8], operation: &str, digest: &str) -> bool {
     positions.len() == 1 && hash(&raw[positions[0] + marker.len()..]) == digest
 }
 
+pub(crate) fn has_operation(raw: &[u8], operation: &str) -> bool {
+    let field = b"X-PostNaru-Operation:";
+    raw.split(|b| *b == b'\n')
+        .map(|line| line.strip_suffix(b"\r").unwrap_or(line))
+        .take_while(|line| !line.is_empty())
+        .any(|line| {
+            line.split_at_checked(field.len())
+                .is_some_and(|(name, value)| {
+                    name.eq_ignore_ascii_case(field) && value.trim_ascii() == operation.as_bytes()
+                })
+        })
+}
+
 pub struct Gmail {
     client: Client,
     credentials: Credentials,
@@ -365,18 +378,34 @@ impl Destination for Gmail {
             if let Some(messages) = list["messages"].as_array() {
                 for m in messages {
                     let id = m["id"].as_str().ok_or(Error("invalid-api-response"))?;
-                    if let Some(message) = self.get(id, true).await?
-                        && message
-                            .raw
-                            .as_ref()
-                            .is_some_and(|raw| owned(raw, &job.operation, &job.digest))
-                    {
+                    let message = self
+                        .get(id, true)
+                        .await?
+                        .ok_or(Error("reconciliation-incomplete"))?;
+                    if message.id != id {
+                        return Err(Error("gmail-id-mismatch"));
+                    }
+                    let raw = message
+                        .raw
+                        .as_deref()
+                        .ok_or(Error("invalid-api-response"))?;
+                    if has_operation(raw, &job.operation) {
+                        if !owned(raw, &job.operation, &job.digest) {
+                            return Err(Error("copy-content-unverified"));
+                        }
                         matches.push(message);
                         if matches.len() > 1 {
                             return Ok(matches);
                         }
                     }
                 }
+            } else if list.get("messages").is_some()
+                || list["resultSizeEstimate"].as_u64() != Some(0)
+            {
+                return Err(Error("invalid-api-response"));
+            }
+            if list.get("nextPageToken").is_some_and(|v| !v.is_string()) {
+                return Err(Error("invalid-api-pagination"));
             }
             match list["nextPageToken"].as_str() {
                 Some(next) if next != page => page = next.into(),

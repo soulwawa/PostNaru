@@ -59,6 +59,7 @@ pub(crate) struct ReviewRow<'a> {
     pub name: &'a str,
     pub in_range: usize,
     pub planned: usize,
+    pub retries: usize,
 }
 
 pub(crate) enum Page<'a> {
@@ -300,6 +301,7 @@ impl Layout {
     ) -> usize {
         let total: usize = counts.iter().map(|r| r.planned).sum();
         let in_range: usize = counts.iter().map(|r| r.in_range).sum();
+        let retries: usize = counts.iter().map(|r| r.retries).sum();
         let excluded = in_range - total;
         let sum = self.columns(" 처음 가져올 메일 합계", &format!("{total}통 "));
         lines.push(style(sum).black().on_cyan().bold().to_string());
@@ -310,6 +312,18 @@ impl Layout {
             ],
             "  ·  ",
         ));
+        if retries > 0 {
+            let retry_summary = if self.width < 48 {
+                format!("미확정 {retries}통 · 없으면 1회 재전송")
+            } else {
+                format!("미확정 {retries}통 포함 · Gmail에서 찾지 못하면 1회 재전송")
+            };
+            lines.extend(
+                self.wrap(retry_summary.split_whitespace(), " ")
+                    .into_iter()
+                    .map(|line| style(line).yellow().to_string()),
+            );
+        }
         if self.height >= 22 {
             lines.push(String::new());
         }
@@ -328,8 +342,10 @@ impl Layout {
         }
         let buttons = self.actions(focus.checked_sub(1));
         let keys = self.hints(&["방향키 이동", "Enter 결정", "Esc 뒤로", "Q 취소"]);
-        let note = if excluded > 0 {
-            "전송 결과를 확인 중인 메일도 이력에 포함됩니다."
+        let note = if retries > 0 {
+            "Gmail 검색에 누락된 메일은 중복될 수 있습니다."
+        } else if excluded > 0 {
+            "이력 제외에는 전송 완료·삭제·보류 기록이 포함됩니다."
         } else {
             "시작 후에는 새 메일도 계속 받습니다."
         };
@@ -739,6 +755,7 @@ mod tests {
             name,
             in_range,
             planned,
+            retries: usize::from(name == "받은메일함"),
         });
         let mut offset = 0;
         let mut seen = Vec::new();

@@ -314,6 +314,7 @@ pub async fn first_start<S: Source>(
                         name: config.display_folder(&row.name),
                         in_range: row.in_range,
                         planned: row.selected,
+                        retries: row.retry_uids.len(),
                     })
                     .collect();
                 let completed = [folders.as_str(), range.as_str()];
