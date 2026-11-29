@@ -482,6 +482,8 @@ async fn repeated_onboarding_previews_only_unsent_mail_and_keeps_original_recove
     r.source.folders.get_mut("INBOX").unwrap().0 = 0;
     let (result, screen) = r.first_start("1\n\nL↓\nNewLabel\n→\n").await;
     result.unwrap();
+    assert!(screen.contains("범위 대상 3통 · 이력 제외 2통"));
+    assert!(screen.contains("받은메일함 3통 2통 1통"));
     assert!(screen.contains("처음 가져올 메일 합계 1통"));
     r.reopen();
     assert_eq!(r.state.confirmed_folders().unwrap().unwrap(), ["INBOX"]);
@@ -523,7 +525,7 @@ async fn arrows_choose_mailboxes_edit_the_range_and_require_enter_to_start() {
     r.source.add("SNS", mail(true, before + 1));
     // Clear both, recheck only SNS, preview unread, then revisit and take the newest message.
     let (result, screen) = r
-        .first_start("←←↓ \n→→↑→ \n↓\n↓↓\n\n↓\n20\x7f\x7f1\n→\n")
+        .first_start("←←↓ \n→→↑→ \n↓\n↓↓\n↓\n20\x7f\x7f1\n→\n")
         .await;
     result.unwrap();
     assert!(screen.contains("메일함을 한 곳 이상 선택하세요."));
@@ -535,6 +537,41 @@ async fn arrows_choose_mailboxes_edit_the_range_and_require_enter_to_start() {
     }
     assert_eq!(r.state.confirmed_folders().unwrap().unwrap(), ["SNS"]);
     assert_eq!(r.count("copies", "folder='SNS' AND uid=2"), 1);
+}
+
+#[tokio::test]
+async fn back_retraces_steps_and_preserves_checked_folders_range_and_label() {
+    let mut r = Rig::inactive();
+    r.config.initial_import = InitialImport::Unread;
+    r.config.smart_folders = true;
+    let before = postnaru::now() - 20;
+    r.source.add("INBOX", mail(false, before));
+    r.source.add("SNS", mail(false, before));
+    let keys = concat!(
+        "↓←\n\x1b\n",                    // Return to folders, then keep only INBOX.
+        "3\n42\x1b↓\n2\x1b↓\n2020-\x1b", // Back out of count, days, and date.
+        "↑↑\n1\n",                       // Preview the most recent message.
+        "L↓\nDiscard\x1b\x1b",           // Name → label options → review.
+        "L↓\nKept\n\x1b\x1b",            // Keep the label draft while revisiting both steps.
+        "\n\n\n→\n",                     // Accept the saved folder, count and label choices.
+    );
+    let (result, screen) = r.first_start(keys).await;
+    result.unwrap();
+    for visible in [
+        "전체 안 읽음 2통 · 선택 안 읽음 1통",
+        "› · 해제 2. SNS",
+        "1개 · 안 읽음 1통",
+        "최근 며칠",
+        "시작 날짜를 YYYY-MM-DD",
+        "새 Gmail 라벨 이름 · 가져올 메일 1통",
+        "Gmail 라벨 Kept",
+    ] {
+        assert!(screen.contains(visible), "{visible}");
+    }
+    assert_eq!(r.state.confirmed_folders().unwrap().unwrap(), ["INBOX"]);
+    assert_eq!(r.state.copy_label(&r.config).unwrap(), "Kept");
+    assert_eq!(r.count("copies", "stage='pending'"), 1);
+    assert!(r.source.writes.is_empty());
 }
 
 #[tokio::test]
@@ -554,6 +591,7 @@ async fn menu_ranges_preview_the_same_counts_as_the_stored_jobs() {
         let (result, screen) = r.first_start(&format!("전체\n{range}\nS\n")).await;
         result.unwrap();
         assert!(screen.contains(&format!("처음 가져올 메일 합계 {count}통")));
+        assert!(screen.contains(&format!("범위 대상 {count}통 · 이력 제외 0통")));
         assert_eq!(r.count("copies", "stage='pending'"), count);
     }
 }

@@ -73,6 +73,8 @@ pub struct FolderPreview {
     pub name: String,
     pub snapshot: Snapshot,
     pub unread: usize,
+    /// Matches the chosen range before excluding retained delivery history.
+    pub in_range: usize,
     pub selected: usize,
     observed_next: u32,
 }
@@ -88,6 +90,7 @@ pub(crate) async fn boundaries<S: Source>(
             name,
             snapshot,
             unread: 0,
+            in_range: 0,
             selected: 0,
             observed_next: snapshot.next_uid,
         });
@@ -136,6 +139,7 @@ async fn scan_initial<S: Source>(
                     }
                     _ => (),
                 }
+                row.in_range += 1;
                 row.selected += usize::from(queue(row, uid, received)?);
                 Ok(())
             })
@@ -143,6 +147,7 @@ async fn scan_initial<S: Source>(
     }
     for Reverse((received, uid, index)) in latest.into_sorted_vec() {
         let row = &mut rows[index];
+        row.in_range += 1;
         row.selected += usize::from(queue(row, uid, received)?);
     }
     Ok(())
@@ -232,6 +237,7 @@ pub(crate) async fn activate_with_preview<S: Source>(
         if approved.len() != rows.len()
             || approved.iter().zip(&rows).any(|(preview, actual)| {
                 preview.name != actual.name
+                    || preview.in_range != actual.in_range
                     || preview.selected != actual.selected
                     || preview.snapshot.epoch != actual.snapshot.epoch
                     || actual.snapshot.next_uid < preview.observed_next

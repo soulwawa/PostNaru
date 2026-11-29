@@ -2,7 +2,7 @@ use crate::{
     config::{Config, DEFAULT_GMAIL_LABEL, GmailTransport, InitialImport},
     engine,
     error::{Error, Result},
-    menu::{Choice, Page, Screen},
+    menu::{Choice, Page, ReviewRow, Screen},
     now,
     source::Source,
     state::State,
@@ -19,6 +19,7 @@ fn choose_folders(
     config: &Config,
     available: &[(String, usize)],
     selected: &[String],
+    focus: &mut usize,
 ) -> Result<Vec<String>> {
     let counts: Vec<_> = available
         .iter()
@@ -37,10 +38,11 @@ fn choose_folders(
                 counts: &counts,
                 checks: &mut checks,
             },
-            0,
+            *focus,
             notice,
         )? {
-            Choice::Focused(_) => (),
+            Choice::Back => return Err(Error("onboarding-cancelled")),
+            Choice::Focused(i) => *focus = i,
             Choice::Typed(value) if value == "전체" => checks.fill(true),
             Choice::Typed(value) => {
                 let numbers: Option<BTreeSet<usize>> = value
@@ -75,7 +77,7 @@ fn choose_range(
     screen: &mut Screen<'_, impl Write>,
     folders: &str,
     default: InitialImport,
-) -> Result<InitialImport> {
+) -> Result<Option<InitialImport>> {
     let initial = match default {
         InitialImport::NewOnly => 0,
         InitialImport::Unread => 1,
@@ -90,8 +92,10 @@ fn choose_range(
         preset: &preset,
     };
     let mut notice = "";
+    let mut focus = initial;
     loop {
-        let index = match screen.pick(read, &completed, &mut page, initial, notice)? {
+        let index = match screen.pick(read, &completed, &mut page, focus, notice)? {
+            Choice::Back | Choice::Focused(5) => return Ok(None),
             Choice::Focused(i) => i,
             Choice::Typed(value) => match value.as_str() {
                 "1" => 0,
@@ -99,15 +103,17 @@ fn choose_range(
                 "3" => 2,
                 "4" => 3,
                 "5" => 4,
+                "이전" | "뒤로" => return Ok(None),
                 _ => {
                     notice = "1부터 5까지의 번호를 선택하세요.";
                     continue;
                 }
             },
         };
+        focus = index;
         let (key, prompt) = match index {
-            0 => return Ok(InitialImport::NewOnly),
-            1 => return Ok(InitialImport::Unread),
+            0 => return Ok(Some(InitialImport::NewOnly)),
+            1 => return Ok(Some(InitialImport::Unread)),
             2 => ("count", "선택한 메일함을 합쳐 최근 몇 통을 가져올까요?"),
             3 => ("days", "최근 며칠 동안의 메일을 가져올까요?"),
             _ => ("since", "시작 날짜를 YYYY-MM-DD로 입력하세요 (한국 시간)"),
@@ -119,16 +125,19 @@ fn choose_range(
         };
         let mut hint = format!("Enter {enter}   Q 취소");
         loop {
-            let arg = screen.line(read, &completed, prompt, &hint, "", true)?;
+            let Some(arg) = screen.line(read, &completed, prompt, &hint, "", true)? else {
+                notice = "";
+                break;
+            };
             if arg.is_empty() {
                 if index == initial {
-                    return Ok(default);
+                    return Ok(Some(default));
                 }
                 notice = "";
                 break;
             }
             if let Ok(mode) = format!("{key}:{arg}").parse() {
-                return Ok(mode);
+                return Ok(Some(mode));
             }
             hint = if key == "since" {
                 "유효한 날짜를 YYYY-MM-DD 형식으로 입력하세요."
@@ -145,6 +154,7 @@ fn choose_label(
     screen: &mut Screen<'_, impl Write>,
     completed: &[&str],
     config: &mut Config,
+    planned: usize,
 ) -> Result<()> {
     let initial = match config.copy_label() {
         Some(DEFAULT_GMAIL_LABEL) => 0,
@@ -152,14 +162,19 @@ fn choose_label(
         None => 2,
     };
     let mut notice = "";
-    loop {
-        let choice = match screen.pick(read, completed, &mut Page::Label, initial, notice)? {
-            Choice::Focused(i) => Some(i),
-            Choice::Typed(s) => s.parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
-        };
+    let mut focus = initial;
+    'options: loop {
+        let choice =
+            match screen.pick(read, completed, &mut Page::Label { planned }, focus, notice)? {
+                Choice::Back => return Ok(()),
+                Choice::Focused(i) => Some(i),
+                Choice::Typed(s) => s.parse::<usize>().ok().and_then(|n| n.checked_sub(1)),
+            };
         let label = match choice {
             Some(0) => DEFAULT_GMAIL_LABEL.to_owned(),
             Some(1) => {
+                focus = 1;
+                let prompt = format!("새 Gmail 라벨 이름 · 가져올 메일 {planned}통");
                 let (mut hint, invalid) = match config.gmail_transport {
                     GmailTransport::Imap => (
                         "영문·숫자·-·_ 최대 100자 · Enter 적용 · 빈칸으로 돌아가기",
@@ -171,15 +186,13 @@ fn choose_label(
                     ),
                 };
                 loop {
-                    let name =
-                        screen.line(read, completed, "새 Gmail 라벨 이름", hint, "", false)?;
-                    if name.is_empty() {
-                        return Ok(());
+                    let name = screen.line(read, completed, &prompt, hint, "", false)?;
+                    match name {
+                        None => continue 'options,
+                        Some(s) if s.is_empty() => continue 'options,
+                        Some(s) if config.validate_label(&s).is_ok() => break s,
+                        _ => hint = invalid,
                     }
-                    if config.validate_label(&name).is_ok() {
-                        break name;
-                    }
-                    hint = invalid;
                 }
             }
             Some(2) => String::new(),
@@ -194,35 +207,42 @@ fn choose_label(
     }
 }
 
+enum ReviewAction {
+    Start,
+    BackToRange,
+    BackToFolders,
+}
+
 fn confirm_start(
     read: &mut impl FnMut() -> io::Result<Key>,
     screen: &mut Screen<'_, impl Write>,
     completed: &[&str],
-    counts: &[(&str, usize)],
+    counts: &[ReviewRow<'_>],
     config: &mut Config,
-    repeated: bool,
     mut notice: &str,
-) -> Result<bool> {
+) -> Result<ReviewAction> {
     loop {
         let label = config.copy_label().unwrap_or("");
         match screen.pick(
             read,
             completed,
-            &mut Page::Review {
-                counts,
-                label,
-                repeated,
-            },
+            &mut Page::Review { counts, label },
             1,
             notice,
         )? {
-            Choice::Focused(0) => choose_label(read, screen, completed, config)?,
-            Choice::Focused(2) => return Ok(true),
-            Choice::Focused(3) => return Ok(false),
+            Choice::Focused(0) => choose_label(
+                read,
+                screen,
+                completed,
+                config,
+                counts.iter().map(|r| r.planned).sum(),
+            )?,
+            Choice::Focused(2) => return Ok(ReviewAction::Start),
+            Choice::Back | Choice::Focused(3) => return Ok(ReviewAction::BackToRange),
             Choice::Focused(_) => return Err(Error("onboarding-cancelled")),
             Choice::Typed(value) => match value.to_ascii_lowercase().as_str() {
-                "s" | "시작" => return Ok(true),
-                "r" | "다시 선택" => return Ok(false),
+                "s" | "시작" => return Ok(ReviewAction::Start),
+                "r" | "다시 선택" => return Ok(ReviewAction::BackToFolders),
                 "" => return Err(Error("onboarding-cancelled")),
                 _ => notice = "시작하려면 ‘이 설정으로 시작’을 고르고 Enter를 누르세요.",
             },
@@ -245,51 +265,90 @@ pub async fn first_start<S: Source>(
     selected.folders.clone_from(&names);
     // The operator chooses individual mailboxes, including when all current ones are chosen.
     selected.smart_folders = false;
-    loop {
+    let mut folder_focus = 0;
+    'folders: loop {
         screen.status(&[], "네이버 메일함의 안 읽은 통수를 확인하고 있습니다…")?;
         let mut available = Vec::new();
         for name in &names {
             available.push((name.clone(), source.unread_count(name).await?));
         }
-        selected.folders =
-            choose_folders(read, &mut screen, config, &available, &selected.folders)?;
-        let folders = format!("{}개 선택", selected.folders.len());
-        selected.initial_import =
-            choose_range(read, &mut screen, &folders, selected.initial_import)?;
-        let range = selected.initial_import.description()?;
-        let completed = [folders.as_str(), range.as_str()];
-        let mut notice = "";
-        loop {
-            screen.status(&completed, "예상 통수를 계산하고 있습니다…")?;
-            let preview = if selected.initial_import == InitialImport::NewOnly {
-                engine::boundaries(source, &selected).await?
-            } else {
-                engine::preview_with_history(source, &selected, now(), history.as_ref()).await?
-            };
-            let counts: Vec<_> = preview
+        selected.folders = choose_folders(
+            read,
+            &mut screen,
+            config,
+            &available,
+            &selected.folders,
+            &mut folder_focus,
+        )?;
+        let folder_count = selected.folders.len();
+        let summary = |unread: usize| format!("{folder_count}개 · 안 읽음 {unread}통");
+        let mut folders = summary(
+            available
                 .iter()
-                .map(|row| (config.display_folder(&row.name), row.selected))
-                .collect();
-            if !confirm_start(
-                read,
-                &mut screen,
-                &completed,
-                &counts,
-                &mut selected,
-                history.is_some(),
-                notice,
-            )? {
-                break;
-            }
-            screen.status(&completed, "선택한 범위와 최신 메일함을 확인하고 있습니다…")?;
-            let state = State::for_activation(&config.state_dir, config)?;
-            match engine::activate_with_preview(&state, source, &selected, now(), Some(&preview))
-                .await
-            {
-                Err(Error("initial-preview-changed")) => {
-                    notice = "메일함이 바뀌었습니다. 새 예상 통수를 확인해 주세요.";
+                .filter(|(name, _)| selected.folders.contains(name))
+                .map(|(_, unread)| unread)
+                .sum(),
+        );
+        'range: loop {
+            let Some(mode) = choose_range(read, &mut screen, &folders, selected.initial_import)?
+            else {
+                continue 'folders;
+            };
+            selected.initial_import = mode;
+            let range = mode.description()?;
+            let mut notice = "";
+            loop {
+                screen.status(&[&folders, &range], "예상 통수를 계산하고 있습니다…")?;
+                let preview = if mode == InitialImport::NewOnly {
+                    engine::boundaries(source, &selected).await?
+                } else {
+                    let preview =
+                        engine::preview_with_history(source, &selected, now(), history.as_ref())
+                            .await?;
+                    folders = summary(preview.iter().map(|row| row.unread).sum());
+                    preview
+                };
+                let counts: Vec<_> = preview
+                    .iter()
+                    .map(|row| ReviewRow {
+                        name: config.display_folder(&row.name),
+                        in_range: row.in_range,
+                        planned: row.selected,
+                    })
+                    .collect();
+                let completed = [folders.as_str(), range.as_str()];
+                match confirm_start(
+                    read,
+                    &mut screen,
+                    &completed,
+                    &counts,
+                    &mut selected,
+                    notice,
+                )? {
+                    ReviewAction::BackToRange => continue 'range,
+                    ReviewAction::BackToFolders => continue 'folders,
+                    ReviewAction::Start => (),
                 }
-                result => return result,
+                let planned: usize = counts.iter().map(|row| row.planned).sum();
+                screen.status(
+                    &completed,
+                    &format!("처음 가져올 메일 {planned}통을 다시 확인하고 있습니다…"),
+                )?;
+                let state = State::for_activation(&config.state_dir, config)?;
+                match engine::activate_with_preview(
+                    &state,
+                    source,
+                    &selected,
+                    now(),
+                    Some(&preview),
+                )
+                .await
+                {
+                    Err(Error("initial-preview-changed")) => {
+                        notice = "메일함이 바뀌었습니다. 새 예상 통수를 확인해 주세요.";
+                    }
+                    result => return result,
+                }
             }
         }
     }

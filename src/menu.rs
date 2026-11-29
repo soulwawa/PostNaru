@@ -1,15 +1,16 @@
 use crate::error::{Error, Result};
-use console::{Key, Term, measure_text_width, style, truncate_str};
+use console::{Alignment, Key, Term, measure_text_width, pad_str, style, truncate_str};
 use std::io::{self, Write};
 
 pub(crate) enum Choice {
     Focused(usize),
     Typed(String),
+    Back,
 }
 
 fn next_key(read: &mut impl FnMut() -> io::Result<Key>) -> Result<Key> {
     let mut read_or_cancel = || match read() {
-        Ok(Key::CtrlC | Key::Escape | Key::Char('\x04')) => Err(Error("onboarding-cancelled")),
+        Ok(Key::CtrlC | Key::Char('\x04')) => Err(Error("onboarding-cancelled")),
         Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(Error("onboarding-cancelled")),
         result => Ok(result?),
     };
@@ -35,10 +36,30 @@ const RANGES: [&str; 5] = [
     "최근 N일",
     "지정 날짜부터",
 ];
-const ACTIONS: [&str; 3] = ["취소", "이 설정으로 시작", "다시 선택"];
+const ACTIONS: [&str; 3] = ["취소", "이 설정으로 시작", "이전 단계"];
 const LABEL_OPTIONS: [&str; 4] = ["기본값 사용", "이름 변경", "라벨 끄기", "돌아가기"];
 
 type Counts<'a> = &'a [(&'a str, usize)];
+
+fn folder_totals(counts: Counts<'_>, checks: &[bool]) -> [String; 2] {
+    let all: usize = counts.iter().map(|(_, unread)| unread).sum();
+    let selected: usize = counts
+        .iter()
+        .zip(checks)
+        .filter(|(_, checked)| **checked)
+        .map(|((_, unread), _)| unread)
+        .sum();
+    [
+        format!("전체 안 읽음 {all}통"),
+        format!("선택 안 읽음 {selected}통"),
+    ]
+}
+
+pub(crate) struct ReviewRow<'a> {
+    pub name: &'a str,
+    pub in_range: usize,
+    pub planned: usize,
+}
 
 pub(crate) enum Page<'a> {
     Folders {
@@ -50,11 +71,12 @@ pub(crate) enum Page<'a> {
         preset: &'a str,
     },
     Review {
-        counts: Counts<'a>,
+        counts: &'a [ReviewRow<'a>],
         label: &'a str,
-        repeated: bool,
     },
-    Label,
+    Label {
+        planned: usize,
+    },
 }
 
 struct Layout {
@@ -117,13 +139,22 @@ impl Layout {
             }
         }
         for (i, result) in completed.iter().enumerate() {
-            let mark = if self.height >= 14 {
+            let mark = if self.height >= 18 {
                 lines.push(self.rule(false));
                 "✓"
             } else {
                 "─ ✓"
             };
-            lines.push(self.columns(&format!("{mark} {}/3  {}", i + 1, STEPS[i]), result));
+            let (title, value) = if self.width < 44 {
+                let step = ["메일함", "범위"][i];
+                (
+                    format!("{mark} {}/3 {step}", i + 1),
+                    result.trim_end_matches(" (한국 시간)"),
+                )
+            } else {
+                (format!("{mark} {}/3  {}", i + 1, STEPS[i]), *result)
+            };
+            lines.push(self.columns(&title, value));
         }
         let stage = completed.len();
         lines.push(self.rule(true));
@@ -186,7 +217,7 @@ impl Layout {
             })
             .collect();
         if measure_text_width(&labels.join("  ")) > self.width {
-            let compact: Vec<_> = ["취소", "시작", "다시 선택"]
+            let compact: Vec<_> = ["취소", "시작", "이전 단계"]
                 .iter()
                 .enumerate()
                 .map(|(i, label)| {
@@ -242,39 +273,71 @@ impl Layout {
         lines.extend(keys);
     }
 
+    fn review_columns(
+        &self,
+        name: &str,
+        in_range: &str,
+        excluded: &str,
+        planned: &str,
+        breakdown: bool,
+    ) -> String {
+        if breakdown && self.width >= 52 {
+            let values =
+                [in_range, excluded, planned].map(|s| pad_str(s, 11, Alignment::Right, None));
+            self.columns(name, &values.join("  "))
+        } else {
+            self.columns(name, planned)
+        }
+    }
+
     fn review(
         &self,
         lines: &mut Vec<String>,
-        counts: Counts<'_>,
+        counts: &[ReviewRow<'_>],
         label: &str,
-        repeated: bool,
         focus: usize,
         offset: &mut usize,
     ) -> usize {
-        let total: usize = counts.iter().map(|(_, n)| n).sum();
+        let total: usize = counts.iter().map(|r| r.planned).sum();
+        let in_range: usize = counts.iter().map(|r| r.in_range).sum();
+        let excluded = in_range - total;
         let sum = self.columns(" 처음 가져올 메일 합계", &format!("{total}통 "));
         lines.push(style(sum).black().on_cyan().bold().to_string());
+        lines.extend(self.wrap(
+            [
+                format!("범위 대상 {in_range}통"),
+                format!("이력 제외 {excluded}통"),
+            ],
+            "  ·  ",
+        ));
         if self.height >= 22 {
             lines.push(String::new());
         }
         if self.height >= 18 {
             lines.push(
-                style(self.columns("메일함", "가져올 메일"))
-                    .dim()
-                    .to_string(),
+                style(self.review_columns(
+                    "메일함",
+                    "범위 대상",
+                    "이력 제외",
+                    "가져올 메일",
+                    excluded > 0,
+                ))
+                .dim()
+                .to_string(),
             );
         }
         let buttons = self.actions(focus.checked_sub(1));
-        let keys = self.hints(&["방향키 이동", "Enter 결정", "Q 취소"]);
-        let note = if repeated {
-            "기존 전송 이력을 제외한 합계입니다."
+        let keys = self.hints(&["방향키 이동", "Enter 결정", "Esc 뒤로", "Q 취소"]);
+        let note = if excluded > 0 {
+            "전송 결과를 확인 중인 메일도 이력에 포함됩니다."
         } else {
             "시작 후에는 새 메일도 계속 받습니다."
         };
-        // Reserve the note, rule, label selector, buttons, key hints, and trailing cursor.
+        let show_note = self.height >= 18;
+        // Reserve the note if visible, rule, label selector, buttons, key hints, and cursor.
         let space = self
             .height
-            .saturating_sub(lines.len() + buttons.len() + keys.len() + 4)
+            .saturating_sub(lines.len() + buttons.len() + keys.len() + 3 + usize::from(show_note))
             .max(1);
         let page_size = if counts.len() > space {
             space.saturating_sub(1).max(1)
@@ -282,8 +345,14 @@ impl Layout {
             space
         };
         *offset = (*offset).min(counts.len().saturating_sub(page_size));
-        for (name, count) in counts.iter().skip(*offset).take(page_size) {
-            lines.push(self.columns(name, &format!("{count}통")));
+        for row in counts.iter().skip(*offset).take(page_size) {
+            lines.push(self.review_columns(
+                row.name,
+                &format!("{}통", row.in_range),
+                &format!("{}통", row.in_range - row.planned),
+                &format!("{}통", row.planned),
+                excluded > 0,
+            ));
         }
         if page_size < counts.len() {
             lines.push(
@@ -299,7 +368,9 @@ impl Layout {
         } else if self.height >= 22 && counts.len() < space {
             lines.push(String::new());
         }
-        lines.push(style(self.clip(note)).dim().to_string());
+        if show_note {
+            lines.push(style(self.clip(note)).dim().to_string());
+        }
         lines.push(self.rule(false));
         let cursor = if focus == 0 { "›" } else { " " };
         let value = if label.is_empty() { "끄기" } else { label };
@@ -368,7 +439,7 @@ impl<'a, W: Write> Screen<'a, W> {
         hint: &str,
         initial: &str,
         cancel_word: bool,
-    ) -> Result<String> {
+    ) -> Result<Option<String>> {
         let layout = Layout::terminal();
         let mut lines = layout.header(completed);
         lines.extend(
@@ -378,6 +449,7 @@ impl<'a, W: Write> Screen<'a, W> {
                 .map(|line| style(line).bold().to_string()),
         );
         lines.extend(layout.wrap(hint.split_whitespace(), " "));
+        lines.extend(layout.hints(&["Esc 뒤로", "Ctrl+C 취소"]));
         lines.push(layout.rule(false));
         self.show(&layout, &lines, true)?;
         let mut text = initial.to_owned();
@@ -389,17 +461,18 @@ impl<'a, W: Write> Screen<'a, W> {
             )?;
             self.out.flush()?;
             let key = next_key(read);
-            if key.is_err() || matches!(key, Ok(Key::Enter)) {
+            if key.is_err() || matches!(key, Ok(Key::Enter | Key::Escape)) {
                 self.out.write_all(b"\r\x1b[K")?;
                 self.out.flush()?;
             }
             match key? {
+                Key::Escape => return Ok(None),
                 Key::Enter => {
                     let value = text.trim();
                     if cancel_word && (value.eq_ignore_ascii_case("q") || value == "취소") {
                         return Err(Error("onboarding-cancelled"));
                     }
-                    return Ok(value.to_owned());
+                    return Ok(Some(value.to_owned()));
                 }
                 Key::Backspace => {
                     text.pop();
@@ -420,9 +493,9 @@ impl<'a, W: Write> Screen<'a, W> {
     ) -> Result<Choice> {
         let count = match page {
             Page::Folders { counts, .. } => counts.len(),
-            Page::Range { .. } => RANGES.len(),
+            Page::Range { .. } => RANGES.len() + 1,
             Page::Review { .. } => ACTIONS.len() + 1,
-            Page::Label => LABEL_OPTIONS.len(),
+            Page::Label { .. } => LABEL_OPTIONS.len(),
         };
         if focus >= count {
             return Err(Error("onboarding-no-options"));
@@ -440,6 +513,7 @@ impl<'a, W: Write> Screen<'a, W> {
             match page {
                 Page::Folders { counts, checks } => {
                     let selected = checks.iter().filter(|v| **v).count();
+                    lines.extend(layout.wrap(folder_totals(counts, checks), "  ·  "));
                     lines.push(layout.columns(&format!("선택 {selected}/{count}개"), "안 읽음"));
                     layout.options(
                         &mut lines,
@@ -451,7 +525,7 @@ impl<'a, W: Write> Screen<'a, W> {
                             "→ 선택",
                             "Space 전환",
                             "Enter 다음",
-                            "Q 취소",
+                            "Esc/Q 취소",
                         ],
                         |i| {
                             let (name, unread) = counts[i];
@@ -478,8 +552,11 @@ impl<'a, W: Write> Screen<'a, W> {
                         &mut lines,
                         count,
                         focus,
-                        &["↑↓ 이동", "Enter 선택", "Q 취소"],
+                        &["↑↓ 이동", "Enter 선택", "Esc 뒤로", "Q 취소"],
                         |i| {
+                            if i == RANGES.len() {
+                                return ("‹ 이전 단계".into(), "메일함 선택".into());
+                            }
                             let default = if i == *initial {
                                 if i < 2 || layout.width < 48 {
                                     "기본값".to_owned()
@@ -493,21 +570,20 @@ impl<'a, W: Write> Screen<'a, W> {
                         },
                     );
                 }
-                Page::Review {
-                    counts,
-                    label,
-                    repeated,
-                } => {
-                    page_size =
-                        layout.review(&mut lines, counts, label, *repeated, focus, &mut offset);
+                Page::Review { counts, label } => {
+                    page_size = layout.review(&mut lines, counts, label, focus, &mut offset);
                 }
-                Page::Label => {
-                    lines.push(style("Gmail 라벨").bold().to_string());
+                Page::Label { planned } => {
+                    lines.push(
+                        style(layout.columns("Gmail 라벨", &format!("가져올 메일 {planned}통")))
+                            .bold()
+                            .to_string(),
+                    );
                     layout.options(
                         &mut lines,
                         count,
                         focus,
-                        &["↑↓ 이동", "Enter 선택", "Q 취소"],
+                        &["↑↓ 이동", "Enter 선택", "Esc 뒤로", "Q 취소"],
                         |i| {
                             let value = if i == 0 {
                                 crate::config::DEFAULT_GMAIL_LABEL
@@ -522,6 +598,7 @@ impl<'a, W: Write> Screen<'a, W> {
             self.show(&layout, &lines, false)?;
             notice = initial_notice;
             match next_key(read)? {
+                Key::Escape => return Ok(Choice::Back),
                 Key::Char('q' | 'Q') => return Err(Error("onboarding-cancelled")),
                 Key::ArrowUp => focus = focus.saturating_sub(1),
                 Key::ArrowDown => focus = (focus + 1).min(last),
@@ -555,14 +632,27 @@ impl<'a, W: Write> Screen<'a, W> {
                     }
                 }
                 Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
-                    return Ok(Choice::Typed(self.line(
+                    let prompt = match page {
+                        Page::Folders { counts, checks } => {
+                            format!("직접 입력 · {}", folder_totals(counts, checks).join(" · "))
+                        }
+                        Page::Review { counts, .. } => format!(
+                            "직접 입력 · 가져올 메일 {}통",
+                            counts.iter().map(|r| r.planned).sum::<usize>()
+                        ),
+                        Page::Label { planned } => format!("직접 입력 · 가져올 메일 {planned}통"),
+                        Page::Range { .. } => "직접 입력".to_owned(),
+                    };
+                    if let Some(text) = self.line(
                         read,
                         completed,
-                        "직접 입력",
+                        &prompt,
                         "Enter 확인   Q 취소",
                         &c.to_string(),
                         true,
-                    )?));
+                    )? {
+                        return Ok(Choice::Typed(text));
+                    }
                 }
                 _ => (),
             }
@@ -639,17 +729,27 @@ mod tests {
             height: 15,
         };
         let counts = [
-            ("받은메일함", 12),
-            ("한글 이름이 화면보다 훨씬 긴 개인 메일함입니다", 7),
-            ("프로모션", 3),
-            ("SNS", 2),
-            ("카페", 0),
-        ];
+            ("받은메일함", 14, 12),
+            ("한글 이름이 화면보다 훨씬 긴 개인 메일함입니다", 7, 7),
+            ("프로모션", 3, 3),
+            ("SNS", 2, 2),
+            ("카페", 0, 0),
+        ]
+        .map(|(name, in_range, planned)| ReviewRow {
+            name,
+            in_range,
+            planned,
+        });
         let mut offset = 0;
         let mut seen = Vec::new();
         loop {
-            let mut lines = layout.header(&["5개 선택", "현재 안 읽은 메일"]);
-            let size = layout.review(&mut lines, &counts, "PostNaru", true, 1, &mut offset);
+            let mut lines = layout.header(&["5개 · 안 읽음 198통", "최근 26통"]);
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("메일함") && line.contains("198통"))
+            );
+            let size = layout.review(&mut lines, &counts, "PostNaru", 1, &mut offset);
             assert!(lines.len() < layout.height);
             assert!(
                 lines
@@ -662,10 +762,11 @@ mod tests {
                     .any(|line| line.contains("합계") && line.contains("24통"))
             );
             assert!(lines.iter().any(|line| line.contains("› 취소")));
+            assert!(lines.iter().any(|line| line.contains("범위 대상 26통")));
+            assert!(lines.iter().any(|line| line.contains("이력 제외 2통")));
             assert!(lines.iter().any(|line| line.contains("] 다음")));
-            for (index, (name, count)) in counts.iter().enumerate().skip(offset).take(size) {
-                let row = layout.columns(name, &format!("{count}통"));
-                assert!(lines.contains(&row));
+            for (index, row) in counts.iter().enumerate().skip(offset).take(size) {
+                assert!(lines.contains(&layout.columns(row.name, &format!("{}통", row.planned))));
                 seen.push(index);
             }
             if offset + size >= counts.len() {
