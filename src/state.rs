@@ -334,7 +334,9 @@ impl State {
                 .map(|(stage, same_source)| (stage.as_str(), *same_source))
             {
                 None | Some(("pending" | "prepared", _)) => InitialCopy::New,
-                Some(("in_flight" | "retry_requested", true)) if include_unconfirmed => {
+                Some(("in_flight" | "marker_only" | "retry_requested", true))
+                    if include_unconfirmed =>
+                {
                     InitialCopy::Retry
                 }
                 _ => InitialCopy::Excluded,
@@ -344,7 +346,7 @@ impl State {
 
     pub(crate) fn request_copy_retry(&self, folder: &str, epoch: u32, uid: u32) -> Result<()> {
         let changed = self.db.prepare_cached(
-            "UPDATE copies SET stage='retry_requested',retry_at=0 WHERE folder=? AND epoch=? AND uid=? AND stage='in_flight'"
+            "UPDATE copies SET stage='retry_requested',retry_at=0 WHERE folder=? AND epoch=? AND uid=? AND stage IN ('in_flight','marker_only')"
         )?.execute(params![folder, epoch, uid])?;
         if changed != 1 {
             return Err(Error("initial-preview-changed"));
@@ -477,10 +479,10 @@ impl State {
         )
     }
     pub fn due_copies(&self, folders: &HashSet<&str>, now: i64, limit: usize) -> Result<Vec<Job>> {
-        let mut jobs = self.jobs("stage='in_flight'", now)?;
+        let mut jobs = self.jobs("stage IN ('in_flight','marker_only')", now)?;
         for folder in folders {
             jobs.extend(self.query_jobs(
-                "WHERE folder=? AND retry_at<=? AND stage IN ('pending','prepared','retry_requested')
+                "WHERE folder=? AND retry_at<=? AND stage IN ('pending','prepared','retry_requested','linking')
                  ORDER BY (stage IN ('pending','retry_requested') AND internal_date IS NOT NULL),id LIMIT ?",
                 params![folder, now, i64::try_from(limit).unwrap_or(i64::MAX)],
             )?);
@@ -533,6 +535,41 @@ impl State {
     pub fn finish_copy(&self, job: &Job, gmail_id: &str) -> Result<()> {
         self.db.execute("UPDATE copies SET stage='done',gmail_id=?,last_seen=initial_seen,retry_at=0,error=NULL WHERE id=?",
             params![gmail_id,job.id])?;
+        Ok(())
+    }
+    pub(crate) fn job_label(&self, id: i64) -> Result<Option<String>> {
+        Ok(self
+            .db
+            .query_row("SELECT gmail_label FROM copies WHERE id=?", [id], |row| {
+                row.get(0)
+            })?)
+    }
+    pub(crate) fn reserve_link(
+        &self,
+        id: i64,
+        gmail_id: &str,
+        seen: bool,
+        label: Option<&str>,
+    ) -> Result<()> {
+        // Commit the stable destination and its read baseline before the first label write.
+        let changed = self.db.execute(
+            "UPDATE copies SET stage='linking',gmail_id=?2,last_seen=?3,gmail_label=?4,retry_at=0,error=NULL
+             WHERE id=?1 AND gmail_id IS NULL AND NOT EXISTS (SELECT 1 FROM copies WHERE gmail_id=?2)",
+            params![id, gmail_id, seen, label],
+        )?;
+        if changed != 1 {
+            return Err(Error("existing-already-linked"));
+        }
+        Ok(())
+    }
+    pub(crate) fn finish_link(&self, id: i64, gmail_id: &str) -> Result<()> {
+        let changed = self.db.execute(
+            "UPDATE copies SET stage='done',retry_at=0,error=NULL WHERE id=? AND stage='linking' AND gmail_id=?",
+            params![id, gmail_id],
+        )?;
+        if changed != 1 {
+            return Err(Error("state-corrupt"));
+        }
         Ok(())
     }
     pub fn observe(&mut self, job: &Job, seen: bool, trash: bool, now: i64) -> Result<()> {

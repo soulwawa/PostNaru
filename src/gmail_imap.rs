@@ -1,7 +1,10 @@
 use crate::{
     config::{Config, app_password, valid_imap_label},
     error::{Error, Result},
-    gmail::{Destination, Message, has_operation, owned},
+    gmail::{
+        Destination, MAX_TRACE_BYTES, Message, has_operation, matches_original,
+        original_message_id, owned,
+    },
     hash,
     source::{connect, imap_error, timed},
     state::Job,
@@ -9,7 +12,7 @@ use crate::{
 use async_imap::{
     Session,
     imap_proto::{AttributeValue, MailboxDatum, MessageSection, Response, SectionPath, Status},
-    types::{Fetch, Flag, Name, NameAttribute},
+    types::{Name, NameAttribute},
 };
 use futures_util::TryStreamExt;
 use std::{collections::HashSet, fmt::Debug};
@@ -76,26 +79,23 @@ async fn names<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
 
 async fn folders<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
-) -> Result<Vec<(String, bool)>> {
+) -> Result<Vec<(String, NameAttribute<'static>)>> {
     let names = names(s).await?;
     [
         NameAttribute::All,
         NameAttribute::Junk,
         NameAttribute::Trash,
     ]
-    .iter()
+    .into_iter()
     .map(|attribute| {
         let found: Vec<_> = names
             .iter()
-            .filter(|n| n.attributes().contains(attribute))
+            .filter(|n| n.attributes().contains(&attribute))
             .collect();
         if found.len() != 1 || found[0].attributes().contains(&NameAttribute::NoSelect) {
             return Err(Error("gmail-imap-special-folders-missing"));
         }
-        Ok((
-            found[0].name().to_owned(),
-            *attribute == NameAttribute::Trash,
-        ))
+        Ok((found[0].name().to_owned(), attribute))
     })
     .collect()
 }
@@ -154,13 +154,80 @@ struct Fetched {
     labels: Vec<String>,
 }
 
-fn one(messages: Vec<Fetch>, uid: u32) -> Result<Option<Fetch>> {
-    let mut matches = messages.into_iter().filter(|m| m.uid == Some(uid));
-    let first = matches.next();
-    if matches.next().is_some() {
-        return Err(Error("gmail-imap-ambiguous-uid"));
-    }
-    Ok(first)
+// Keep only a complete response to our FETCH. Unsolicited flag updates may interleave.
+async fn fetch_fields<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    uid: u32,
+    expected_size: Option<usize>,
+    in_trash: bool,
+) -> Result<Option<(Fetched, Option<usize>)>> {
+    let field = if expected_size.is_some() {
+        "BODY.PEEK[]"
+    } else {
+        "RFC822.SIZE"
+    };
+    let command = format!("UID FETCH {uid} (UID X-GM-MSGID FLAGS X-GM-LABELS {field})");
+    let mut result = None;
+    recovery_command(s, &command, |row| {
+        let Response::Fetch(_, attrs) = row else {
+            return Ok(());
+        };
+        let (mut response_uid, mut number, mut flags, mut labels, mut size, mut body) =
+            (None, None, None, None, None, None);
+        for attr in attrs {
+            match attr {
+                AttributeValue::Uid(value) => response_uid = Some(*value),
+                AttributeValue::GmailMsgId(value) => number = Some(*value),
+                AttributeValue::Flags(value) => flags = Some(value),
+                AttributeValue::GmailLabels(value) => labels = Some(value),
+                AttributeValue::Rfc822Size(value) => size = Some(*value as usize),
+                AttributeValue::BodySection {
+                    section: None,
+                    index: None,
+                    data: Some(value),
+                }
+                | AttributeValue::Rfc822(Some(value)) => body = Some(value.as_ref()),
+                _ => (),
+            }
+        }
+        if response_uid != Some(uid) || (number.is_none() && size.is_none() && body.is_none()) {
+            return Ok(());
+        }
+        if result.is_some() {
+            return Err(Error("gmail-imap-ambiguous-uid"));
+        }
+        let number = number
+            .filter(|n| *n != 0)
+            .ok_or(Error("gmail-imap-id-missing"))?;
+        let flags = flags.ok_or(Error("imap-missing-flags"))?;
+        let labels = labels.ok_or(Error("gmail-imap-labels-missing"))?;
+        let raw = if let Some(expected) = expected_size {
+            let bytes = body.ok_or(Error("imap-missing-body"))?;
+            if bytes.len() != expected {
+                return Err(Error("incomplete-destination-body"));
+            }
+            Some(bytes.to_vec())
+        } else {
+            None
+        };
+        result = Some((
+            Fetched {
+                message: Message {
+                    id: format!("{number:x}"),
+                    seen: flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")),
+                    trash: in_trash
+                        || flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted"))
+                        || labels.iter().any(|l| l.eq_ignore_ascii_case("\\Trash")),
+                    raw,
+                },
+                labels: labels.iter().map(ToString::to_string).collect(),
+            },
+            size,
+        ));
+        Ok(())
+    })
+    .await?;
+    Ok(result)
 }
 
 async fn fetch_uid<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -170,69 +237,23 @@ async fn fetch_uid<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     max: usize,
     in_trash: bool,
 ) -> Result<Option<Fetched>> {
-    let messages = s
-        .uid_fetch(
-            uid.to_string(),
-            "(UID X-GM-MSGID FLAGS X-GM-LABELS RFC822.SIZE)",
-        )
-        .await
-        .map_err(imap_error)?
-        .try_collect()
-        .await
-        .map_err(imap_error)?;
-    let Some(mut fetched) = one(messages, uid)? else {
+    let Some((metadata, size)) = fetch_fields(s, uid, None, in_trash).await? else {
         return Ok(None);
     };
-    let number = *fetched
-        .gmail_msg_id()
-        .ok_or(Error("gmail-imap-id-missing"))?;
-    if number == 0 {
-        return Err(Error("gmail-imap-id-missing"));
+    if !raw {
+        return Ok(Some(metadata));
     }
-    let body = if raw {
-        let size = fetched.size.ok_or(Error("imap-missing-size"))? as usize;
-        if size > max {
-            return Err(Error("message-too-large"));
-        }
-        let messages = s
-            .uid_fetch(
-                uid.to_string(),
-                "(UID X-GM-MSGID FLAGS X-GM-LABELS BODY.PEEK[])",
-            )
-            .await
-            .map_err(imap_error)?
-            .try_collect()
-            .await
-            .map_err(imap_error)?;
-        fetched = one(messages, uid)?.ok_or(Error("copy-verification-missing"))?;
-        if fetched.gmail_msg_id() != Some(&number) {
-            return Err(Error("gmail-id-mismatch"));
-        }
-        let bytes = fetched.body().ok_or(Error("imap-missing-body"))?;
-        if bytes.len() != size || bytes.len() > max {
-            return Err(Error("incomplete-destination-body"));
-        }
-        Some(bytes.to_vec())
-    } else {
-        None
-    };
-    let labels: Vec<String> = fetched
-        .gmail_labels()
-        .ok_or(Error("gmail-imap-labels-missing"))?
-        .iter()
-        .map(|v| v.to_string())
-        .collect();
-    Ok(Some(Fetched {
-        message: Message {
-            id: format!("{number:x}"),
-            seen: fetched.flags().any(|f| f == Flag::Seen),
-            trash: in_trash
-                || fetched.flags().any(|f| f == Flag::Deleted)
-                || labels.iter().any(|l| l.eq_ignore_ascii_case("\\Trash")),
-            raw: body,
-        },
-        labels,
-    }))
+    let size = size.ok_or(Error("imap-missing-size"))?;
+    if size > max {
+        return Err(Error("message-too-large"));
+    }
+    let (fetched, _) = fetch_fields(s, uid, Some(size), in_trash)
+        .await?
+        .ok_or(Error("copy-verification-missing"))?;
+    if fetched.message.id != metadata.message.id {
+        return Err(Error("gmail-id-mismatch"));
+    }
+    Ok(Some(fetched))
 }
 
 async fn lookup<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -242,17 +263,14 @@ async fn lookup<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     max: usize,
 ) -> Result<Option<Message>> {
     let number = id_number(id)?;
-    for (folder, trash) in folders(s).await? {
+    for (folder, kind) in folders(s).await? {
         s.examine(&folder).await.map_err(imap_error)?;
-        let uids = s
-            .uid_search(format!("X-GM-MSGID {number}"))
-            .await
-            .map_err(imap_error)?;
+        let uids = search_uids(s, &format!("X-GM-MSGID {number}"), 2).await?;
         if uids.len() > 1 || uids.contains(&0) {
             return Err(Error("gmail-imap-ambiguous-uid"));
         }
         if let Some(uid) = uids.into_iter().next()
-            && let Some(fetched) = fetch_uid(s, uid, raw, max, trash).await?
+            && let Some(fetched) = fetch_uid(s, uid, raw, max, kind == NameAttribute::Trash).await?
         {
             if fetched.message.id != id {
                 return Err(Error("gmail-id-mismatch"));
@@ -337,26 +355,65 @@ async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         }
     }
     let (uid, fetched) = matched.ok_or(Error("copy-content-unverified"))?;
+    add_verified_label(s, uid, fetched, label, max).await
+}
+
+async fn add_verified_label<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    uid: u32,
+    fetched: Fetched,
+    label: Option<&str>,
+    max: usize,
+) -> Result<String> {
     let Some(label) = label else {
         return Ok(fetched.message.id);
     };
-    let _: Vec<_> = s
-        .uid_store(uid.to_string(), format!("+X-GM-LABELS (\"{label}\")"))
-        .await
-        .map_err(imap_error)?
-        .try_collect()
-        .await
-        .map_err(imap_error)?;
+    if !valid_imap_label(label) {
+        return Err(Error("gmail-imap-label-invalid"));
+    }
+    if fetched.labels.iter().any(|l| l == label) {
+        return Ok(fetched.message.id);
+    }
+    recovery_command(
+        s,
+        &format!("UID STORE {uid} +X-GM-LABELS (\"{label}\")"),
+        |_| Ok(()),
+    )
+    .await?;
     let verified = fetch_uid(s, uid, false, max, false)
         .await?
         .ok_or(Error("copy-verification-missing"))?;
     if verified.message.id != fetched.message.id {
         return Err(Error("gmail-id-mismatch"));
     }
-    if !verified.labels.iter().any(|l| l == label) {
+    if verified.message.trash || !verified.labels.iter().any(|l| l == label) {
         return Err(Error("copy-label-unverified"));
     }
     Ok(verified.message.id)
+}
+
+async fn search_uids<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    criteria: &str,
+    limit: usize,
+) -> Result<Vec<u32>> {
+    let mut uids = Vec::new();
+    let mut searched = false;
+    recovery_command(s, &format!("UID SEARCH {criteria}"), |row| {
+        if let Response::MailboxData(MailboxDatum::Search(batch)) = row {
+            searched = true;
+            if uids.len() + batch.len() > limit || batch.contains(&0) {
+                return Err(Error("reconciliation-too-large"));
+            }
+            uids.extend_from_slice(batch);
+        }
+        Ok(())
+    })
+    .await?;
+    if !searched {
+        return Err(Error("reconciliation-incomplete"));
+    }
+    Ok(uids)
 }
 
 // A missing copy can authorize one resend. EOF, a partial FETCH, or a tagged NO is not a negative result.
@@ -452,29 +509,14 @@ async fn recover<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     let mut candidates = 0;
     let since = chrono::DateTime::from_timestamp(job.created.saturating_sub(86400), 0)
         .ok_or(Error("state-corrupt"))?;
-    let search = format!("UID SEARCH SINCE {}", since.format("%d-%b-%Y"));
-    for (folder, trash) in folders(s).await? {
+    let search = format!("SINCE {}", since.format("%d-%b-%Y"));
+    for (folder, kind) in folders(s).await? {
         s.examine(&folder).await.map_err(imap_error)?;
-        let mut uids = Vec::new();
-        let mut searched = false;
-        recovery_command(s, &search, |row| {
-            if let Response::MailboxData(MailboxDatum::Search(batch)) = row {
-                searched = true;
-                candidates += batch.len();
-                if candidates > 10000 || batch.contains(&0) {
-                    return Err(Error("reconciliation-too-large"));
-                }
-                uids.extend_from_slice(batch);
-            }
-            Ok(())
-        })
-        .await?;
-        if !searched {
-            return Err(Error("reconciliation-incomplete"));
-        }
+        let uids = search_uids(s, &search, 10000 - candidates).await?;
+        candidates += uids.len();
         for batch in uids.chunks(100) {
             for uid in marked_uids(s, batch, &job.operation).await? {
-                let fetched = fetch_uid(s, uid, true, max, trash)
+                let fetched = fetch_uid(s, uid, true, max, kind == NameAttribute::Trash)
                     .await?
                     .ok_or(Error("reconciliation-incomplete"))?;
                 if !fetched
@@ -501,6 +543,97 @@ async fn recover<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         }
     }
     Ok(found)
+}
+
+fn verify_original(fetched: &Fetched, source: &[u8]) -> Result<()> {
+    if fetched.message.trash
+        || fetched
+            .labels
+            .iter()
+            .any(|name| name.eq_ignore_ascii_case("\\Spam") || name.eq_ignore_ascii_case("\\Junk"))
+    {
+        return Err(Error("existing-mail-in-spam-or-trash"));
+    }
+    if !fetched
+        .message
+        .raw
+        .as_deref()
+        .is_some_and(|raw| matches_original(raw, source))
+    {
+        return Err(Error("existing-original-mismatch"));
+    }
+    Ok(())
+}
+
+async fn find_original<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    source: &[u8],
+    message_id: &str,
+) -> Result<Option<Message>> {
+    let escaped = message_id.replace('\\', "\\\\").replace('"', "\\\"");
+    let criteria = format!("HEADER Message-ID \"{escaped}\"");
+    let mut found: Option<Message> = None;
+    for (folder, kind) in folders(s).await? {
+        s.examine(&folder).await.map_err(imap_error)?;
+        let uids = search_uids(s, &criteria, 100).await?;
+        let uid = match uids.as_slice() {
+            [] => continue,
+            [uid] => *uid,
+            _ => return Err(Error("existing-multiple-matches")),
+        };
+        if kind != NameAttribute::All {
+            return Err(Error("existing-mail-in-spam-or-trash"));
+        }
+        let fetched = fetch_uid(s, uid, true, source.len() + MAX_TRACE_BYTES, false)
+            .await?
+            .ok_or(Error("reconciliation-incomplete"))?;
+        verify_original(&fetched, source)?;
+        found = Some(fetched.message);
+    }
+    Ok(found)
+}
+
+async fn label_original<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    id: &str,
+    source: &[u8],
+    label: Option<&str>,
+) -> Result<()> {
+    let number = id_number(id)?;
+    let all = folders(s)
+        .await?
+        .into_iter()
+        .find(|(_, kind)| *kind == NameAttribute::All)
+        .ok_or(Error("gmail-imap-special-folders-missing"))?
+        .0;
+    let mailbox = if label.is_some() {
+        s.select(&all).await
+    } else {
+        s.examine(&all).await
+    }
+    .map_err(imap_error)?;
+    if mailbox.uid_validity.is_none() {
+        return Err(Error("imap-missing-uid-metadata"));
+    }
+    let uids = search_uids(s, &format!("X-GM-MSGID {number}"), 2).await?;
+    let [uid] = uids.as_slice() else {
+        return Err(Error("existing-link-unavailable"));
+    };
+    let max = source.len() + MAX_TRACE_BYTES;
+    let fetched = fetch_uid(s, *uid, true, max, false)
+        .await?
+        .ok_or(Error("existing-link-unavailable"))?;
+    if fetched.message.id != id {
+        return Err(Error("gmail-id-mismatch"));
+    }
+    verify_original(&fetched, source)?;
+    if let Some(name) = label
+        && !fetched.labels.iter().any(|l| l == name)
+    {
+        ensure_label(s, name).await?;
+        add_verified_label(s, *uid, fetched, Some(name), max).await?;
+    }
+    Ok(())
 }
 
 impl Destination for GmailImap {
@@ -533,6 +666,15 @@ impl Destination for GmailImap {
     }
     async fn reconcile(&mut self, job: &Job, label: Option<&str>) -> Result<Vec<Message>> {
         timed(async { recover(&mut self.connect().await?, job, label, self.max_bytes).await }).await
+    }
+    async fn find_original(&mut self, source: &[u8]) -> Result<Option<Message>> {
+        let Some(id) = original_message_id(source) else {
+            return Ok(None);
+        };
+        timed(async { find_original(&mut self.connect().await?, source, id).await }).await
+    }
+    async fn label_original(&mut self, id: &str, source: &[u8], label: Option<&str>) -> Result<()> {
+        timed(async { label_original(&mut self.connect().await?, id, source, label).await }).await
     }
 }
 
@@ -665,6 +807,119 @@ mod tests {
             last_seen: false,
             created: 1800000000,
             attempts: 0,
+        }
+    }
+
+    #[tokio::test]
+    async fn historical_search_checks_all_dates_and_only_the_reserved_id_receives_a_label() {
+        let message_id = original_message_id(MIME).unwrap();
+        let search = format!("UID SEARCH HEADER Message-ID \"{message_id}\"");
+        let existing = [
+            b"Delivered-To: old@example.invalid\r\nX-Forwarded-Encrypted: trace\r\n".as_slice(),
+            MIME,
+        ]
+        .concat();
+        let mut script = vec![
+            step("LIST \"\" *", LIST),
+            step("EXAMINE \"[Gmail]/All Mail\"", SELECT),
+            step(&search, b"* SEARCH 7\r\n"),
+        ];
+        script.extend(fetches(&existing, "\\Inbox", "\\Seen", true));
+        for box_name in ["Spam", "Trash"] {
+            script.push(step(format!("EXAMINE \"[Gmail]/{box_name}\""), SELECT));
+            script.push(step(&search, b"* SEARCH\r\n"));
+        }
+        let stable = format!("UID SEARCH X-GM-MSGID {}", id_number(ID).unwrap());
+        for (label, applied) in [(Some(LABEL), false), (Some(LABEL), true), (None, false)] {
+            script.extend([
+                step("LIST \"\" *", LIST),
+                step(
+                    if label.is_some() {
+                        "SELECT \"[Gmail]/All Mail\""
+                    } else {
+                        "EXAMINE \"[Gmail]/All Mail\""
+                    },
+                    SELECT,
+                ),
+                step(&stable, b"* SEARCH 7\r\n"),
+            ]);
+            script.extend(fetches(
+                &existing,
+                if applied { LABEL } else { "\\Inbox" },
+                "\\Seen",
+                true,
+            ));
+            if label.is_some() && !applied {
+                script.extend([
+                    step("LIST \"\" *", LIST),
+                    step("CREATE \"PostNaru-Test\"", []),
+                    step("UID STORE 7 +X-GM-LABELS (\"PostNaru-Test\")", []),
+                ]);
+                script.extend(fetches(&existing, "\\Inbox PostNaru-Test", "\\Seen", false));
+            }
+        }
+        let (mut s, task) = session(script).await;
+        let found = find_original(&mut s, MIME, message_id)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(found.id, ID);
+        assert!(found.seen);
+        for label in [Some(LABEL), Some(LABEL), None] {
+            label_original(&mut s, ID, MIME, label).await.unwrap();
+        }
+        drop(s);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn ambiguous_altered_discarded_and_incomplete_candidates_cannot_authorize_writes() {
+        let id = original_message_id(MIME).unwrap();
+        let search = format!("UID SEARCH HEADER Message-ID \"{id}\"");
+        let mut rejected = step(&search, b"* SEARCH\r\n");
+        rejected.status = Some("NO");
+        let mut changed = vec![step(&search, b"* SEARCH 7\r\n")];
+        changed.extend(fetches(&[MIME, b"!"].concat(), "\\Inbox", "", true));
+        let mut rejected_body = vec![step(&search, b"* SEARCH 7\r\n")];
+        rejected_body.extend(fetches(MIME, "\\Inbox", "\\Seen", true));
+        rejected_body.last_mut().unwrap().status = Some("NO");
+        let mut missing_flags = vec![step(&search, b"* SEARCH 7\r\n")];
+        missing_flags.push(step(
+            "UID FETCH 7 (UID X-GM-MSGID FLAGS X-GM-LABELS RFC822.SIZE)",
+            b"* 1 FETCH (UID 7 X-GM-MSGID 8 X-GM-LABELS () RFC822.SIZE 8)\r\n",
+        ));
+        let mut in_trash = vec![step(&search, b"* SEARCH 7\r\n")];
+        in_trash.extend(fetches(MIME, "\\Inbox", "", true));
+        in_trash.extend([
+            step("EXAMINE \"[Gmail]/Spam\"", SELECT),
+            step(&search, b"* SEARCH\r\n"),
+            step("EXAMINE \"[Gmail]/Trash\"", SELECT),
+            step(&search, b"* SEARCH 8\r\n"),
+        ]);
+        for (steps, code) in [
+            (vec![rejected], "imap-rejected"),
+            (vec![step(&search, [])], "reconciliation-incomplete"),
+            (
+                vec![step(&search, b"* SEARCH 7 8\r\n")],
+                "existing-multiple-matches",
+            ),
+            (changed, "existing-original-mismatch"),
+            (rejected_body, "imap-rejected"),
+            (missing_flags, "imap-missing-flags"),
+            (in_trash, "existing-mail-in-spam-or-trash"),
+        ] {
+            let mut script = vec![
+                step("LIST \"\" *", LIST),
+                step("EXAMINE \"[Gmail]/All Mail\"", SELECT),
+            ];
+            script.extend(steps);
+            let (mut s, task) = session(script).await;
+            assert_eq!(
+                find_original(&mut s, MIME, id).await.err(),
+                Some(Error(code))
+            );
+            drop(s);
+            task.await.unwrap();
         }
     }
 

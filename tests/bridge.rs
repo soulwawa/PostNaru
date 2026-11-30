@@ -1,5 +1,5 @@
 use postnaru::{
-    config::{Config, InitialImport, SMART_FOLDERS, mailbox_name},
+    config::{Config, GmailTransport, InitialImport, SMART_FOLDERS, mailbox_name},
     engine,
     error::{Error, Result},
     gmail::{Destination, Message, marked, owned},
@@ -148,6 +148,17 @@ struct FakeGmail {
     identity: String,
     hang_insert: bool,
     label_error: Option<Error>,
+    originals: BTreeMap<Vec<u8>, String>,
+    linked_labels: BTreeMap<String, String>,
+}
+impl FakeGmail {
+    fn existing(&mut self, id: &str, source: &[u8], seen: bool) {
+        self.originals.insert(source.to_vec(), id.to_owned());
+        self.mail.insert(id.into(), Message {
+            id: id.into(), seen, trash: false,
+            raw: Some([b"Delivered-To: older@example.invalid\r\nX-Forwarded-Encrypted: trace\r\nReceived: trace\r\n".as_slice(), source].concat()),
+        });
+    }
 }
 impl Destination for FakeGmail {
     async fn identity(&mut self) -> Result<String> {
@@ -214,6 +225,25 @@ impl Destination for FakeGmail {
             .cloned()
             .collect())
     }
+    async fn find_original(&mut self, source: &[u8]) -> Result<Option<Message>> {
+        Ok(self
+            .originals
+            .get(source)
+            .and_then(|id| self.mail.get(id))
+            .cloned())
+    }
+    async fn label_original(&mut self, id: &str, _: &[u8], label: Option<&str>) -> Result<()> {
+        if !self.mail.contains_key(id) {
+            return Err(Error("existing-link-unavailable"));
+        }
+        if let Some(label) = label {
+            self.linked_labels.insert(id.to_owned(), label.to_owned());
+            if let Some(e) = self.label_error {
+                return Err(e);
+            }
+        }
+        Ok(())
+    }
 }
 fn mail(seen: bool, date: i64) -> Mail {
     Mail {
@@ -241,6 +271,9 @@ impl Rig {
         r
     }
     fn inactive() -> Self {
+        Self::inactive_with_transport(GmailTransport::Api)
+    }
+    fn inactive_with_transport(gmail_transport: GmailTransport) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let config = Config {
             naver_account: "synthetic@naver.com".into(),
@@ -253,8 +286,9 @@ impl Rig {
             state_dir: dir.path().join("state"),
             naver_password_file: Some(dir.path().join("password")),
             gmail_oauth_file: dir.path().join("oauth"),
-            gmail_transport: Default::default(),
-            gmail_password_file: None,
+            gmail_transport,
+            gmail_password_file: (gmail_transport == GmailTransport::Imap)
+                .then(|| dir.path().join("gmail-password")),
             poll_seconds: 60,
             max_copies_per_cycle: 25,
             max_message_bytes: 25_000_000,
@@ -1016,28 +1050,202 @@ async fn failed_initial_scan_rolls_back_and_changed_historical_source_is_held() 
 }
 
 #[tokio::test]
-async fn old_unread_and_existing_gmail_are_untouched() {
-    let mut r = Rig::new().await;
-    r.gmail.mail.insert(
-        "old".into(),
-        Message {
-            id: "old".into(),
-            seen: false,
-            trash: false,
-            raw: Some(MIME.to_vec()),
-        },
-    );
-    r.cycle(START + 1).await.unwrap();
-    assert_eq!(r.gmail.inserts, 0);
-    assert_eq!(r.gmail.labels, 0);
-    assert!(!r.gmail.mail["old"].seen);
+async fn resumes_historical_imap_backlog_and_links_existing_originals_without_appending() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    r.config.gmail_label_override = Some("Naver".into());
+    for uid in 1..=199 {
+        let mut item = mail(false, START - 10_000 + uid);
+        item.raw = std::str::from_utf8(MIME)
+            .unwrap()
+            .replace("repeated@", &format!("message-{uid}@"))
+            .into_bytes();
+        if uid <= 21 {
+            r.gmail
+                .existing(&format!("prior{uid}"), &item.raw, uid == 1);
+        }
+        r.source.add("INBOX", item);
+    }
+    r.source.folders.get_mut("INBOX").unwrap().0 = 0;
+    r.activate(START).await.unwrap();
+    // Persist the queue left by the old binary: 19 unconfirmed, one prepared, 179 pending.
+    for uid in 1..=20 {
+        let raw = &r.source.mail[&("INBOX".into(), uid)].raw;
+        let (stage, error) = if uid < 20 {
+            ("in_flight", Some("copy-content-unverified"))
+        } else {
+            ("prepared", None)
+        };
+        r.state
+            .db
+            .execute(
+                "UPDATE copies SET stage=?,error=?,digest=?,gmail_label='Previous' WHERE uid=?",
+                rusqlite::params![stage, error, hash(raw), uid],
+            )
+            .unwrap();
+    }
+    r.reopen();
+    let mut linked = 0;
+    let mut copied = 0;
+    for cycle in 1..=8 {
+        let report = r.cycle(START + cycle * 60).await.unwrap();
+        assert_eq!(report.problems, 0);
+        assert!(report.linked + report.copied <= 25);
+        linked += report.linked;
+        copied += report.copied;
+    }
+    assert_eq!((linked, copied, r.gmail.inserts), (21, 178, 178));
+    assert_eq!(r.count("copies", "stage='done'"), 199);
+    assert_eq!(r.gmail.linked_labels.len(), 21);
+    assert!(r.gmail.linked_labels.values().all(|name| name == "Naver"));
+    assert!(r.source.writes.is_empty());
     assert!(!r.source.mail[&("INBOX".into(), 1)].seen);
-    r.source.add("INBOX", mail(false, START + 2));
-    r.cycle(START + 3).await.unwrap();
-    assert_eq!(r.gmail.inserts, 1);
-    assert!(!r.gmail.mail["old"].seen);
-    assert_eq!(r.count("copies", "gmail_id='old'"), 0);
-    assert_eq!(r.gmail.mail["old"].raw.as_deref(), Some(MIME));
+    r.reopen();
+    r.gmail.mail.get_mut("prior2").unwrap().seen = true;
+    let report = r.cycle(START + 600).await.unwrap();
+    assert_eq!(
+        (
+            report.linked,
+            report.copied,
+            report.read_events,
+            report.problems
+        ),
+        (0, 0, 1, 0)
+    );
+    assert_eq!(r.source.writes, [("INBOX".to_owned(), 2)]);
+}
+
+#[tokio::test]
+async fn an_interrupted_link_keeps_its_target_label_and_read_baseline_across_restart() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    r.source.add("INBOX", mail(false, START - 1));
+    r.gmail.existing("prior", MIME, false);
+    r.activate(START).await.unwrap();
+    r.state.db.execute_batch("CREATE TRIGGER stop_link BEFORE UPDATE ON copies WHEN NEW.stage='done' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    assert_eq!(
+        r.cycle(START + 1).await.err(),
+        Some(Error("state-write-or-read-failed"))
+    );
+    assert_eq!(r.count("copies", "stage='linking' AND gmail_id='prior'"), 1);
+    assert_eq!(r.gmail.linked_labels["prior"], "PostNaru");
+    r.state.db.execute_batch("DROP TRIGGER stop_link").unwrap();
+    r.reopen();
+    r.state.set_copy_label(&r.config, "NewSetting").unwrap();
+    let mut original = r.gmail.mail.remove("prior").unwrap();
+    r.gmail.existing("another", MIME, false);
+    assert_eq!(r.cycle(START + 100).await.unwrap().problems, 1);
+    assert_eq!(r.count("copies", "stage='linking' AND gmail_id='prior'"), 1);
+    original.seen = true;
+    r.gmail.mail.insert("prior".into(), original);
+    let report = r.cycle(START + 4000).await.unwrap();
+    assert_eq!(
+        (report.linked, report.read_events, r.gmail.inserts),
+        (1, 1, 0)
+    );
+    assert_eq!(r.gmail.linked_labels.len(), 1);
+    assert_eq!(r.gmail.linked_labels["prior"], "PostNaru");
+}
+
+#[tokio::test]
+async fn one_existing_gmail_message_cannot_be_bound_to_two_naver_receipts() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    r.config.gmail_label_override = Some(String::new());
+    r.source.add("INBOX", mail(false, START - 2));
+    r.source.add("INBOX", mail(false, START - 1));
+    r.gmail.existing("prior", MIME, false);
+    r.activate(START).await.unwrap();
+    let report = r.cycle(START + 1).await.unwrap();
+    assert_eq!((report.linked, report.problems, r.gmail.inserts), (1, 1, 0));
+    assert_eq!(
+        r.count("copies", "stage='held' AND error='existing-already-linked'"),
+        1
+    );
+    assert!(r.gmail.linked_labels.is_empty());
+    assert!(r.source.writes.is_empty());
+}
+
+#[tokio::test]
+async fn a_lost_label_reply_uses_the_cycle_budget_before_the_next_unconfirmed_receipt() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    r.config.max_copies_per_cycle = 1;
+    for (uid, id) in [(1, "first"), (2, "second")] {
+        let mut item = mail(false, START - uid);
+        item.raw.extend_from_slice(id.as_bytes());
+        r.gmail.existing(id, &item.raw, false);
+        r.source.add("INBOX", item);
+    }
+    r.activate(START).await.unwrap();
+    for (key, item) in &r.source.mail {
+        r.state
+            .db
+            .execute(
+                "UPDATE copies SET stage='in_flight',digest=? WHERE uid=?",
+                rusqlite::params![hash(&item.raw), key.1],
+            )
+            .unwrap();
+    }
+    r.gmail.label_error = Some(Error("network"));
+    let report = r.cycle(START + 1).await.unwrap();
+    assert_eq!((report.linked, report.problems, r.gmail.inserts), (0, 2, 0));
+    assert_eq!(r.gmail.linked_labels.len(), 1);
+    assert_eq!(r.count("copies", "stage='linking'"), 1);
+    assert_eq!(r.count("copies", "stage='in_flight'"), 1);
+}
+
+#[tokio::test]
+async fn old_unread_and_existing_gmail_are_untouched() {
+    for transport in [GmailTransport::Api, GmailTransport::Imap] {
+        let mut r = Rig::inactive_with_transport(transport);
+        r.source.add("INBOX", mail(false, START - 500));
+        r.gmail.existing("old", MIME, false);
+        let original = r.gmail.mail["old"].raw.clone();
+        r.activate(START).await.unwrap();
+        r.cycle(START + 1).await.unwrap();
+        assert_eq!(r.gmail.inserts, 0);
+        assert_eq!(r.gmail.labels, 0);
+        assert!(!r.source.mail[&("INBOX".into(), 1)].seen);
+        r.source.add("INBOX", mail(false, START + 2));
+        let report = r.cycle(START + 3).await.unwrap();
+        assert_eq!((r.gmail.inserts, report.linked), (1, 0));
+        assert!(!r.gmail.mail["old"].seen);
+        assert_eq!(r.gmail.mail["old"].raw, original);
+        assert_eq!(r.count("copies", "gmail_id='old'"), 0);
+        assert!(r.gmail.linked_labels.is_empty());
+        assert!(r.source.writes.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn narrowing_onboarding_does_not_adopt_an_unconfirmed_arrival_outside_the_new_scope() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    let now = postnaru::now();
+    r.activate(now - 100).await.unwrap();
+    r.source.add("INBOX", mail(false, now - 80));
+    r.gmail.reject_before_insert = true;
+    r.cycle(now - 70).await.unwrap();
+    assert_eq!(r.count("copies", "stage='in_flight'"), 1);
+    r.gmail.existing("prior", MIME, true);
+    r.gmail.reject_before_insert = false;
+
+    State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    r.first_start("\n1\n→\n").await.0.unwrap();
+    r.reopen();
+    let report = r.cycle(now + 100).await.unwrap();
+    assert_eq!((report.copied, report.linked, report.recovered), (0, 0, 0));
+    assert_eq!(
+        r.count("copies", "stage='marker_only' AND gmail_id IS NULL"),
+        1
+    );
+    assert!(r.gmail.linked_labels.is_empty());
+
+    State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    r.first_start("\n2\n→\n").await.0.unwrap();
+    let report = r.cycle(now + 200).await.unwrap();
+    assert_eq!((report.copied, report.linked, report.problems), (0, 1, 0));
+    assert_eq!(r.gmail.linked_labels["prior"], "PostNaru");
     assert!(r.source.writes.is_empty());
 }
 

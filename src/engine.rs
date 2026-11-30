@@ -1,7 +1,7 @@
 use crate::{
-    config::{Config, InitialImport, SMART_FOLDERS, mailbox_name},
+    config::{Config, GmailTransport, InitialImport, SMART_FOLDERS, mailbox_name},
     error::{Error, Result},
-    gmail::{Destination, marked, owned},
+    gmail::{Destination, marked, matches_original, owned},
     hash,
     source::{Snapshot, Source},
     state::{InitialCopy, Job, State},
@@ -16,6 +16,7 @@ use std::{
 #[derive(Default, Serialize)]
 pub struct Report {
     pub copied: usize,
+    pub linked: usize,
     pub recovered: usize,
     pub read_events: usize,
     pub problems: usize,
@@ -227,10 +228,15 @@ pub(crate) async fn activate_with_preview<S: Source>(
             "DELETE FROM copies WHERE stage IN ('pending','prepared')",
             [],
         )?;
-        // A new confirmation replaces any unused one-time retries with the newly selected scope.
+        // Only explicitly reselected receipts may link unmarked mail under the new boundary.
+        let stage = if config.gmail_transport == GmailTransport::Imap {
+            "marker_only"
+        } else {
+            "in_flight"
+        };
         tx.execute(
-            "UPDATE copies SET stage='in_flight' WHERE stage='retry_requested'",
-            [],
+            "UPDATE copies SET stage=?1 WHERE stage IN ('in_flight','retry_requested') AND stage<>?1",
+            [stage],
         )?;
     }
     let mut rows = boundaries(source, config).await?;
@@ -401,24 +407,37 @@ pub async fn cycle<S: Source, D: Destination>(
         if !names.contains(&job.folder) {
             continue;
         }
-        if job.stage != "in_flight"
+        let unconfirmed = matches!(job.stage.as_str(), "in_flight" | "marker_only");
+        if !unconfirmed
             && (!checked_folders.contains(job.folder.as_str()) || dispatched >= max_copies)
         {
             continue;
         }
         let result = async {
-            if matches!(job.stage.as_str(), "in_flight" | "retry_requested") {
+            if unconfirmed || job.stage == "retry_requested" {
                 if recover(state, dest, &job).await? {
                     report.recovered += 1;
                     return Ok(());
                 }
-                if job.stage != "retry_requested" {
+                if job.stage == "marker_only"
+                    || (unconfirmed && !checked_folders.contains(job.folder.as_str()))
+                {
                     return Err(Error("copy-outcome-unknown"));
                 }
             }
-            dispatched += 1;
-            copy(state, source, dest, config, &job, copy_label).await?;
-            report.copied += 1;
+            if dispatched >= max_copies {
+                return Ok(());
+            }
+            if job.stage != "in_flight" {
+                dispatched += 1;
+            }
+            match copy(state, source, dest, config, &job, copy_label).await? {
+                CopyOutcome::Inserted => report.copied += 1,
+                CopyOutcome::Linked => {
+                    report.linked += 1;
+                    dispatched += usize::from(job.stage == "in_flight");
+                }
+            }
             Ok(())
         }
         .await;
@@ -432,6 +451,10 @@ pub async fn cycle<S: Source, D: Destination>(
                     .query_row("SELECT stage FROM copies WHERE id=?", [job.id], |r| {
                         r.get(0)
                     })?;
+            if job.stage == "in_flight" && stage == "linking" {
+                // A label attempt uses the same budget even when the remote reply is lost.
+                dispatched += 1;
+            }
             if stage == "retry_requested"
                 && matches!(
                     e.0,
@@ -441,17 +464,25 @@ pub async fn cycle<S: Source, D: Destination>(
                 // Gmail showed evidence of a prior write. A later disappearance must not trigger another one.
                 state.stage(job.id, "in_flight", Some(e.0))?;
             }
-            if stage != "in_flight"
-                && matches!(
-                    e.0,
-                    "uidvalidity-changed"
-                        | "source-missing"
-                        | "source-content-changed"
-                        | "message-too-large"
-                        | "ambiguous-arrival"
-                        | "non-crlf-mime"
-                        | "reserved-header-present"
-                )
+            let existing_conflict = matches!(
+                e.0,
+                "existing-original-mismatch"
+                    | "existing-multiple-matches"
+                    | "existing-mail-in-spam-or-trash"
+                    | "existing-already-linked"
+            );
+            if !matches!(stage.as_str(), "in_flight" | "marker_only")
+                && (existing_conflict
+                    || matches!(
+                        e.0,
+                        "uidvalidity-changed"
+                            | "source-missing"
+                            | "source-content-changed"
+                            | "message-too-large"
+                            | "ambiguous-arrival"
+                            | "non-crlf-mime"
+                            | "reserved-header-present"
+                    ))
             {
                 let next = if stage == "retry_requested" {
                     "in_flight"
@@ -566,7 +597,7 @@ pub async fn cycle<S: Source, D: Destination>(
     let unresolved: i64 = state.db.query_row(
         "WITH scope(name) AS (SELECT value FROM json_each(?1))
          SELECT (SELECT count(*) FROM copies WHERE folder IN (SELECT name FROM scope)
-                 AND (stage IN ('held','in_flight','retry_requested') OR error IS NOT NULL))
+                 AND (stage IN ('held','in_flight','marker_only','retry_requested','linking') OR error IS NOT NULL))
               + (SELECT count(*) FROM events JOIN copies ON copies.id=events.copy_id
                  WHERE copies.folder IN (SELECT name FROM scope) AND events.stage IN ('uncertain','held'))",
         [scope], |r| r.get(0))?;
@@ -580,6 +611,11 @@ pub async fn cycle<S: Source, D: Destination>(
     Ok(report)
 }
 
+enum CopyOutcome {
+    Inserted,
+    Linked,
+}
+
 async fn copy<S: Source, D: Destination>(
     state: &State,
     source: &mut S,
@@ -587,10 +623,25 @@ async fn copy<S: Source, D: Destination>(
     config: &Config,
     job: &Job,
     name: Option<&str>,
-) -> Result<()> {
+) -> Result<CopyOutcome> {
     let folder = state.folder(&job.folder)?.ok_or(Error("state-corrupt"))?;
     if folder.blocked {
         return Err(Error("uidvalidity-changed"));
+    }
+    // Ordinary arrivals after activation keep their own identity, even if an older delivery repeats.
+    let historical = config.gmail_transport == GmailTransport::Imap
+        && job
+            .internal_date
+            .is_some_and(|date| date <= folder.activated);
+    if job.stage == "in_flight" && !historical {
+        return Err(Error("copy-outcome-unknown"));
+    }
+    if matches!(
+        job.stage.as_str(),
+        "in_flight" | "retry_requested" | "linking"
+    ) && (job.digest.is_empty() || job.internal_date.is_none())
+    {
+        return Err(Error("source-content-changed"));
     }
     let mail = source
         .fetch(&job.folder, job.epoch, job.uid)
@@ -623,11 +674,37 @@ async fn copy<S: Source, D: Destination>(
         return Err(Error("ambiguous-arrival"));
     }
     let raw = marked(&mail.raw, &job.operation)?;
-    if job.stage != "retry_requested" {
+    if matches!(job.stage.as_str(), "pending" | "prepared") {
         state.db.execute(
             "UPDATE copies SET stage='prepared',digest=?,initial_seen=?,internal_date=? WHERE id=?",
             params![digest, mail.seen, mail.internal_date, job.id],
         )?;
+    }
+    let target = if job.stage == "linking" {
+        let id = job.gmail_id.clone().ok_or(Error("state-corrupt"))?;
+        Some((id, state.job_label(job.id)?))
+    } else if historical && let Some(found) = dest.find_original(&mail.raw).await? {
+        if found.trash
+            || !found
+                .raw
+                .as_deref()
+                .is_some_and(|bytes| matches_original(bytes, &mail.raw))
+        {
+            return Err(Error("existing-original-mismatch"));
+        }
+        state.reserve_link(job.id, &found.id, found.seen, name)?;
+        Some((found.id, name.map(str::to_owned)))
+    } else {
+        None
+    };
+    if let Some((id, label)) = target {
+        dest.label_original(&id, &mail.raw, label.as_deref())
+            .await?;
+        state.finish_link(job.id, &id)?;
+        return Ok(CopyOutcome::Linked);
+    }
+    if job.stage == "in_flight" {
+        return Err(Error("copy-outcome-unknown"));
     }
     let label = match name {
         Some(name) => Some(dest.label(name).await?),
@@ -651,15 +728,12 @@ async fn copy<S: Source, D: Destination>(
     {
         return Err(Error("copy-content-unverified"));
     }
-    state.finish_copy(job, &id)
+    state.finish_copy(job, &id)?;
+    Ok(CopyOutcome::Inserted)
 }
 
 async fn recover<D: Destination>(state: &State, dest: &mut D, job: &Job) -> Result<bool> {
-    let label: Option<String> = state.db.query_row(
-        "SELECT gmail_label FROM copies WHERE id=?",
-        [job.id],
-        |row| row.get(0),
-    )?;
+    let label = state.job_label(job.id)?;
     let messages = dest.reconcile(job, label.as_deref()).await?;
     if messages.is_empty() {
         return Ok(false);

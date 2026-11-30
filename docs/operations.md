@@ -73,7 +73,9 @@ docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/
 
 메일함·범위부터 다시 선택하려면 서비스를 중지하고 `docker compose run --rm bridge reset-onboarding`을 실행하세요. 다음 `./scripts/start.sh`에서 온보딩이 열립니다. 취소하면 대기열과 전송 기록을 보존합니다. 시작을 확정하면 아직 보내지 않은 메일을 새 범위로 계산합니다. **현재 안 읽은 메일 전부**를 골랐을 때는 선택한 메일함에서 지금도 안 읽었고 원래 수신 시각이 일치하는 미확정 메일도 합계에 포함합니다. 전송을 확정했거나 이후 Gmail에서 삭제된 메일은 제외합니다.
 
-**미확정 N통 포함**을 확인하고 시작하면 Gmail 전체보관함·스팸함·휴지통을 먼저 조회합니다. 원래 전송 표식과 원문이 일치하는 메일 한 통을 찾으면 기존 기록에 연결합니다. 조회를 끝까지 마쳐도 찾지 못하면 네이버 원문과 수신 시각을 검증하고 한 번 다시 전송합니다. 조회에 실패하면 재전송을 보류합니다. 둘 이상이 일치하거나 표식은 같지만 내용이 다르면 전송을 멈춥니다. 일반 재시작은 새로운 재전송을 승인하지 않습니다.
+일반 재시작은 이전 전송 표식과 원문이 일치하는 메일을 먼저 복구합니다. 최초 범위의 과거 메일을 IMAP으로 처리할 때는 날짜 제한 없이 Gmail 원본도 찾습니다. 전체보관함에서 원문이 일치하는 한 통을 찾으면 해당 Gmail ID와 읽음 상태를 저장하고 선택한 라벨을 붙입니다. 중지된 기존 설치도 같은 볼륨에서 `./scripts/start.sh`를 실행하면 미확정 건과 대기 건을 이 방식으로 처리합니다.
+
+이미 전송 결과가 불확실한 메일은 일반 재시작에서 조회만으로 대상을 확정할 수 있으면 연결합니다. 재설정에서 **미확정 N통 포함**을 확인하고 시작한 건은 모든 Gmail 조회가 성공한 뒤에도 메일을 찾지 못하면 네이버 원문과 수신 시각을 검증하고 한 번 다시 전송합니다. 검색 실패, 복수 후보, 원문 불일치는 보류합니다. 주기 로그의 `linked`는 기존 원본과 연결한 통수, `copied`는 새로 복사한 통수, `recovered`는 이전 전송 표식으로 복구한 통수입니다.
 
 이전 버전에서 호스트 `./state`에 실제 이력이 있다면 새 Compose가 이를 자동으로 가져오지 않습니다. 이전 서비스를 중지하고 원본을 보존한 상태에서 같은 방식의 계정에 맞는 상태를 복원해야 합니다. 기존 Gmail API 이력과 새 IMAP 이력은 분리합니다. 비어 있지 않은 이전 설치에서 이력을 복구하는 용도로 `activate`를 실행하지 마세요.
 
@@ -97,14 +99,17 @@ docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/
 | `rate-limit`, `provider-transient`, `network` | 백오프 상태 확인. 폴링 간격/메일량을 점검. 제공자 오류 본문은 로그에 저장하지 않음 |
 | `capacity`, `storage-full` | Gmail 용량과 호스트/Docker 디스크를 각각 확인. 프로그램 밖 데이터를 자동 삭제하지 않음 |
 | `held / ambiguous-arrival` | 과거 이동·경계 초·동일 원문+수신 시각 충돌 가능성. 자동 해제/복사하지 않음 |
-| `in_flight` | Gmail 도착 결과 미확정. 일반 실행은 원래 전송 표식과 원문을 조회합니다. 다시 보내려면 온보딩에서 **현재 안 읽은 메일 전부**와 포함 통수를 확인한 뒤 시작하세요. |
+| `in_flight` | Gmail 도착 결과 미확정. 일반 실행에서는 이전 전송 표식을 확인하고, IMAP으로 가져올 과거 메일은 Gmail 기존 원본까지 대조합니다. |
+| `marker_only` | IMAP 재설정에서 이번 범위에 포함되지 않은 미확정 건입니다. 이전에 보낸 메일의 전송 표식만 계속 조회합니다. |
+| `linking`, `existing-link-unavailable` | 원문이 일치한 Gmail 메시지 ID를 저장했습니다. 다음 시도에 같은 ID와 원문을 다시 확인해 라벨 적용을 마칩니다. |
+| `existing-original-mismatch`, `existing-multiple-matches`, `existing-already-linked`, `existing-mail-in-spam-or-trash` | 같은 Message-ID의 후보가 원본과 다르거나 여러 통이거나, 이미 다른 네이버 원본과 연결됐거나 스팸함·휴지통에 있습니다. 해당 건은 보류합니다. |
 | `retry_requested` | 확정한 안 읽은 범위에 포함된 미확정 메일. 완전한 Gmail 조회에서 찾지 못한 경우 한 번만 다시 전송합니다. |
 | `uncertain` 읽음 이벤트 | 이미 반영됐을 수 있음. 재실행하지 않으며 사람 확인 필요. 새 Gmail 전환만 새 이벤트로 처리 |
 | `uidvalidity-changed`, `uidnext-regressed` / blocked folder | 0을 포함한 UIDVALIDITY 변경 또는 UIDNEXT가 저장된 관측 최댓값보다 후퇴함. 해당 폴더를 동결하고 UID 재추정·Message-ID 매칭으로 해제하지 않음 |
 | `source-missing`, `source-content-changed` | 원본 이동/삭제/원문 또는 서버 수신 시각 변경 확인. 같은 본문이라도 수신 시각이 다르면 보류하며, 다른 UID로 읽음을 옮겨 적용하지 않음 |
 | `incomplete-source-body` | RFC822.SIZE와 받은 바이트 불일치. 원문 복사 없이 대기열에서 재시도 |
 | `imap-missing-uid-metadata` | UIDVALIDITY/UIDNEXT 누락 또는 UIDNEXT 0. 명시적인 UIDVALIDITY 0은 호환 처리하지만, 누락을 0으로 대신하지 않음 |
-| `copy-content-unverified` | Gmail raw 재작성 가능성. 실제 원문 보존 시험 전 운영 중지. 자동 MIME 보정 없음 |
+| `copy-content-unverified` | Gmail에서 해당 전송의 표식과 원문을 함께 확인하지 못했습니다. IMAP 과거 메일은 다음 조회에서 정확히 일치하는 기존 원본이 발견되면 연결합니다. |
 | `state-missing-restore-required`, `state-corrupt`, `activation-incomplete` | 해당 디렉터리를 보존하고 백업/활성화 경계를 조사. 조용한 재초기화 없음 |
 | `instance-locked` | 다른 작업이 실행 중. 잠금 파일 삭제로 우회하지 않음 |
 

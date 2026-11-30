@@ -42,6 +42,19 @@ pub trait Destination {
     async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String>;
     async fn get(&mut self, id: &str, raw: bool) -> Result<Option<Message>>;
     async fn reconcile(&mut self, job: &Job, label: Option<&str>) -> Result<Vec<Message>>;
+    /// Read-only lookup of an existing, unmarked historical message.
+    async fn find_original(&mut self, _source: &[u8]) -> Result<Option<Message>> {
+        Ok(None)
+    }
+    /// Recheck the reserved Gmail ID and original before applying its saved label.
+    async fn label_original(
+        &mut self,
+        _id: &str,
+        _source: &[u8],
+        _label: Option<&str>,
+    ) -> Result<()> {
+        Err(Error("original-link-unsupported"))
+    }
 }
 
 pub enum Backend {
@@ -87,6 +100,18 @@ impl Destination for Backend {
         match self {
             Self::Api(g) => g.reconcile(job, label).await,
             Self::Imap(g) => g.reconcile(job, label).await,
+        }
+    }
+    async fn find_original(&mut self, source: &[u8]) -> Result<Option<Message>> {
+        match self {
+            Self::Api(g) => g.find_original(source).await,
+            Self::Imap(g) => g.find_original(source).await,
+        }
+    }
+    async fn label_original(&mut self, id: &str, source: &[u8], label: Option<&str>) -> Result<()> {
+        match self {
+            Self::Api(g) => g.label_original(id, source, label).await,
+            Self::Imap(g) => g.label_original(id, source, label).await,
         }
     }
 }
@@ -135,6 +160,93 @@ pub(crate) fn has_operation(raw: &[u8], operation: &str) -> bool {
                 .is_some_and(|(name, value)| {
                     name.eq_ignore_ascii_case(field) && value.trim_ascii() == operation.as_bytes()
                 })
+        })
+}
+
+/// A single top-level Message-ID is a search key. It is never sufficient to bind a message.
+pub(crate) fn original_message_id(raw: &[u8]) -> Option<&str> {
+    let end = raw.windows(4).position(|part| part == b"\r\n\r\n")?;
+    let mut value: Option<&[u8]> = None;
+    let mut in_id = false;
+    for line in raw[..end].split(|b| *b == b'\n') {
+        let line = line.strip_suffix(b"\r").unwrap_or(line);
+        if line.starts_with(b" ") || line.starts_with(b"\t") {
+            if in_id && !line.trim_ascii().is_empty() {
+                if value.is_some_and(|s| !s.is_empty()) {
+                    return None;
+                }
+                value = Some(line.trim_ascii());
+            }
+        } else {
+            let colon = line.iter().position(|b| *b == b':')?;
+            in_id = line[..colon].eq_ignore_ascii_case(b"Message-ID");
+            if in_id {
+                if value.is_some() {
+                    return None;
+                }
+                value = Some(line[colon + 1..].trim_ascii());
+            }
+        }
+    }
+    let id = std::str::from_utf8(value?).ok()?;
+    let inner = id.strip_prefix('<')?.strip_suffix('>')?;
+    let (local, domain) = inner.split_once('@')?;
+    (id.len() <= 998
+        && !local.is_empty()
+        && !domain.is_empty()
+        && !domain.contains('@')
+        && inner
+            .bytes()
+            .all(|b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>')))
+    .then_some(id)
+}
+
+pub(crate) const MAX_TRACE_BYTES: usize = 64 * 1024;
+
+/// Only complete delivery headers may precede the exact Naver bytes, never an enclosing MIME body.
+pub(crate) fn matches_original(gmail: &[u8], source: &[u8]) -> bool {
+    let Some(prefix) = gmail.strip_suffix(source) else {
+        return false;
+    };
+    if prefix.is_empty() {
+        return true;
+    }
+    const TRACE_FIELDS: &[&[u8]] = &[
+        b"Delivered-To",
+        b"Received",
+        b"X-Received",
+        b"Return-Path",
+        b"Received-SPF",
+        b"Authentication-Results",
+        b"ARC-Seal",
+        b"ARC-Message-Signature",
+        b"ARC-Authentication-Results",
+        b"X-Forwarded-Encrypted",
+        b"X-Forwarded-To",
+        b"X-Forwarded-For",
+        b"X-Google-Smtp-Source",
+    ];
+    if prefix.len() > MAX_TRACE_BYTES || !prefix.ends_with(b"\r\n") {
+        return false;
+    }
+    prefix[..prefix.len() - 1]
+        .split(|b| *b == b'\n')
+        .enumerate()
+        .all(|(i, line)| {
+            let Some(line) = line.strip_suffix(b"\r") else {
+                return false;
+            };
+            if line.is_empty() || line.iter().any(|b| b.is_ascii_control() && *b != b'\t') {
+                return false;
+            }
+            if matches!(line.first(), Some(b' ' | b'\t')) {
+                return i > 0;
+            }
+            line.iter().position(|b| *b == b':').is_some_and(|n| {
+                TRACE_FIELDS
+                    .iter()
+                    .any(|name| name.eq_ignore_ascii_case(&line[..n]))
+            })
         })
 }
 
@@ -424,6 +536,39 @@ mod tests {
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
+
+    #[test]
+    fn only_one_top_level_id_and_intact_original_below_delivery_headers_can_link() {
+        let original = b"mESsAgE-ID:\r\n <one@example.invalid>\r\nSubject: test\r\n\r\nbytes\r\n";
+        assert_eq!(original_message_id(original), Some("<one@example.invalid>"));
+        for invalid in [
+            b"Subject: test\r\n\r\nMessage-ID: <one@test>\r\n".as_slice(),
+            b"Message-ID: <one@test>\r\nMessage-ID: <one@test>\r\n\r\n",
+            b"Message-ID: <one@test>\r\n second\r\n\r\n",
+            b"Message-ID: <one@test> OR ALL\r\n\r\n",
+            b"Message-ID: <one>\r\n\r\n",
+        ] {
+            assert!(original_message_id(invalid).is_none());
+        }
+        assert!(matches_original(original, original));
+        for (prefix, allowed) in [
+            (b"Delivered-To: bridge@example.invalid\r\nReceived: trace\r\n\tcontinued\r\nX-Forwarded-Encrypted: trace\r\nX-Received: trace\r\n".as_slice(), true),
+            (b"Subject: forwarded\r\n\r\n", false),
+            (b"Received: trace\r\n\r\n", false),
+            (b"Received: trace\n", false),
+            (b" received continuation\r\n", false),
+            (b"Subject: changed\r\n", false),
+            (b"Content-Type: message/rfc822\r\n", false),
+            (b"Message-ID: <another@test>\r\n", false),
+            (b"X-PostNaru-Operation: another-job\r\n", false),
+        ] {
+            assert_eq!(matches_original(&[prefix, original].concat(), original), allowed);
+        }
+        assert!(!matches_original(
+            &[original.as_slice(), b"!"].concat(),
+            original
+        ));
+    }
 
     struct Request {
         line: String,
