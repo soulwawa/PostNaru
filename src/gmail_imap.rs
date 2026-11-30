@@ -600,22 +600,36 @@ async fn label_original<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     label: Option<&str>,
 ) -> Result<()> {
     let number = id_number(id)?;
-    let all = folders(s)
-        .await?
-        .into_iter()
+    let mailboxes = folders(s).await?;
+    let all = &mailboxes
+        .iter()
         .find(|(_, kind)| *kind == NameAttribute::All)
         .ok_or(Error("gmail-imap-special-folders-missing"))?
         .0;
     let mailbox = if label.is_some() {
-        s.select(&all).await
+        s.select(all).await
     } else {
-        s.examine(&all).await
+        s.examine(all).await
     }
     .map_err(imap_error)?;
     if mailbox.uid_validity.is_none() {
         return Err(Error("imap-missing-uid-metadata"));
     }
-    let uids = search_uids(s, &format!("X-GM-MSGID {number}"), 2).await?;
+    let criteria = format!("X-GM-MSGID {number}");
+    let uids = search_uids(s, &criteria, 2).await?;
+    if uids.is_empty() {
+        // The user can move an already reserved original while a label reply is pending.
+        for (folder, kind) in &mailboxes {
+            if *kind != NameAttribute::All {
+                s.examine(folder).await.map_err(imap_error)?;
+                match search_uids(s, &criteria, 2).await?.as_slice() {
+                    [] => (),
+                    [_] => return Err(Error("existing-mail-in-spam-or-trash")),
+                    _ => return Err(Error("gmail-imap-ambiguous-uid")),
+                }
+            }
+        }
+    }
     let [uid] = uids.as_slice() else {
         return Err(Error("existing-link-unavailable"));
     };
@@ -868,6 +882,27 @@ mod tests {
         for label in [Some(LABEL), Some(LABEL), None] {
             label_original(&mut s, ID, MIME, label).await.unwrap();
         }
+        drop(s);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn reserved_original_moved_to_trash_is_held_without_label_or_append() {
+        let search = format!("UID SEARCH X-GM-MSGID {}", id_number(ID).unwrap());
+        let script = vec![
+            step("LIST \"\" *", LIST),
+            step("SELECT \"[Gmail]/All Mail\"", SELECT),
+            step(&search, b"* SEARCH\r\n"),
+            step("EXAMINE \"[Gmail]/Spam\"", SELECT),
+            step(&search, b"* SEARCH\r\n"),
+            step("EXAMINE \"[Gmail]/Trash\"", SELECT),
+            step(&search, b"* SEARCH 8\r\n"),
+        ];
+        let (mut s, task) = session(script).await;
+        assert_eq!(
+            label_original(&mut s, ID, MIME, Some(LABEL)).await,
+            Err(Error("existing-mail-in-spam-or-trash"))
+        );
         drop(s);
         task.await.unwrap();
     }

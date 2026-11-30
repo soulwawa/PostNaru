@@ -63,6 +63,11 @@ pub(crate) struct ReviewRow<'a> {
     pub in_range: usize,
     pub planned: usize,
     pub retries: usize,
+    pub completed: usize,
+    pub held: usize,
+    pub discarded: usize,
+    pub linking: usize,
+    pub continuing_outside: usize,
 }
 
 pub(crate) fn invalid_label_hint(transport: GmailTransport, name: &str) -> &'static str {
@@ -156,6 +161,9 @@ impl LabelField {
 }
 
 pub(crate) enum Page<'a> {
+    Resume {
+        progress: &'a str,
+    },
     Folders {
         counts: Counts<'a>,
         checks: &'a mut [bool],
@@ -210,7 +218,7 @@ impl Layout {
         }
     }
 
-    fn header(&self, completed: &[&str]) -> Vec<String> {
+    fn brand(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if self.height >= 16 {
             let brand = " PostNaru ";
@@ -232,6 +240,11 @@ impl Layout {
                 lines.push(String::new());
             }
         }
+        lines
+    }
+
+    fn header(&self, completed: &[&str]) -> Vec<String> {
+        let mut lines = self.brand();
         for (i, result) in completed.iter().enumerate() {
             let mark = if self.height >= 18 {
                 lines.push(self.rule(false));
@@ -396,16 +409,46 @@ impl Layout {
         let total: usize = counts.iter().map(|r| r.planned).sum();
         let in_range: usize = counts.iter().map(|r| r.in_range).sum();
         let retries: usize = counts.iter().map(|r| r.retries).sum();
-        let excluded = in_range - total;
-        let sum = self.columns(" 처음 가져올 메일 합계", &format!("{total}통 "));
+        let outside: usize = counts.iter().map(|r| r.continuing_outside).sum();
+        let completed: usize = counts.iter().map(|r| r.completed).sum();
+        let held: usize = counts.iter().map(|r| r.held).sum();
+        let discarded: usize = counts.iter().map(|r| r.discarded).sum();
+        let linking: usize = counts.iter().map(|r| r.linking).sum();
+        let excluded = in_range + outside - total;
+        let sum = self.columns(" 이번에 처리할 메일 합계", &format!("{total}통 "));
         lines.push(style(sum).black().on_cyan().bold().to_string());
-        lines.extend(self.wrap(
-            [
-                format!("범위 대상 {in_range}통"),
-                format!("이력 제외 {excluded}통"),
-            ],
-            "  ·  ",
-        ));
+        let compact = self.height < 18 && completed + held > 0;
+        let mut breakdown = Vec::new();
+        if compact {
+            breakdown.extend([
+                format!("대상 {in_range}통"),
+                format!("완료 {completed}통"),
+                format!("보류 {held}통"),
+            ]);
+        } else {
+            breakdown.push(format!("범위 대상 {in_range}통"));
+        }
+        if completed + held == 0 {
+            breakdown.push(format!("이력 제외 {excluded}통"));
+        } else if !compact {
+            breakdown.push(format!("이미 완료 {completed}통"));
+            if discarded > 0 {
+                breakdown.push(format!("스팸·휴지통 보류 {discarded}통"));
+            }
+            if held > discarded || discarded == 0 {
+                breakdown.push(format!("보류 {}통", held - discarded));
+            }
+        }
+        if completed + held > 0 && excluded > completed + held {
+            breakdown.push(format!("기타 이력 {}통", excluded - completed - held));
+        }
+        if outside > 0 {
+            breakdown.push(format!("범위 밖 연결 마무리 {outside}통 포함"));
+        }
+        lines.extend(self.wrap(breakdown, if compact { " · " } else { "  ·  " }));
+        if linking > 0 && self.height >= 18 {
+            lines.push(self.clip(&format!("기존 Gmail 메일과 연결 마무리 {linking}통 포함")));
+        }
         if retries > 0 {
             let retry_summary = if self.width < 48 {
                 format!("미확정 {retries}통 · 없으면 1회 재전송")
@@ -427,7 +470,7 @@ impl Layout {
                     "메일함",
                     "범위 대상",
                     "이력 제외",
-                    "가져올 메일",
+                    "처리 예정",
                     excluded > 0,
                 ))
                 .dim()
@@ -495,7 +538,7 @@ impl Layout {
             lines.push(self.review_columns(
                 row.name,
                 &format!("{}통", row.in_range),
-                &format!("{}통", row.in_range - row.planned),
+                &format!("{}통", row.in_range + row.continuing_outside - row.planned),
                 &format!("{}통", row.planned),
                 excluded > 0,
             ));
@@ -599,6 +642,10 @@ impl<'a, W: Write> Screen<'a, W> {
         self.show(&layout, &lines, true)
     }
 
+    pub(crate) fn clear(&mut self) -> Result<()> {
+        self.show(&Layout::terminal(), &[], true)
+    }
+
     pub(crate) fn line(
         &mut self,
         read: &mut impl FnMut() -> io::Result<Key>,
@@ -660,6 +707,7 @@ impl<'a, W: Write> Screen<'a, W> {
         mut notice: &str,
     ) -> Result<Choice> {
         let count = match page {
+            Page::Resume { .. } => 3,
             Page::Folders { counts, .. } => counts.len(),
             Page::Range { .. } => RANGES.len() + 1,
             Page::Review { .. } => ACTIONS.len() + 1,
@@ -674,12 +722,33 @@ impl<'a, W: Write> Screen<'a, W> {
         let initial_notice = notice;
         loop {
             let layout = Layout::terminal();
-            let mut lines = layout.header(completed);
+            let mut lines = if matches!(page, Page::Resume { .. }) {
+                layout.brand()
+            } else {
+                layout.header(completed)
+            };
             if !notice.is_empty() {
                 lines.push(style(layout.clip(notice)).yellow().bold().to_string());
             }
             let mut page_size = 1;
             match page {
+                Page::Resume { progress } => {
+                    lines.push(layout.rule(true));
+                    lines.push(style("저장된 연동 설정").bold().to_string());
+                    lines.extend(layout.wrap(progress.split(" · "), " · "));
+                    layout.options(
+                        &mut lines,
+                        count,
+                        focus,
+                        &["↑↓ 이동", "Enter 결정", "Esc/Q 취소"],
+                        |i| {
+                            (
+                                ["이어서 시작", "설정 다시 선택", "취소"][i].into(),
+                                String::new(),
+                            )
+                        },
+                    );
+                }
                 Page::Folders { counts, checks } => {
                     let selected = checks.iter().filter(|v| **v).count();
                     lines.extend(layout.wrap(folder_totals(counts, checks), "  ·  "));
@@ -868,6 +937,7 @@ impl<'a, W: Write> Screen<'a, W> {
                 }
                 Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
                     let prompt = match page {
+                        Page::Resume { .. } => continue,
                         Page::Folders { counts, checks } => {
                             format!("직접 입력 · {}", folder_totals(counts, checks).join(" · "))
                         }
@@ -992,6 +1062,11 @@ mod tests {
             in_range,
             planned,
             retries: usize::from(name == "받은메일함"),
+            completed: 0,
+            held: 0,
+            discarded: 0,
+            linking: 0,
+            continuing_outside: 0,
         });
         let mut offset = 0;
         let mut seen = Vec::new();
@@ -1061,5 +1136,30 @@ mod tests {
                 .any(|line| line.contains("합계") && line.contains("24통"))
         );
         assert!(lines.iter().any(|line| line.contains("되돌리기")));
+
+        let mut resumed = counts;
+        resumed[0].in_range = 200;
+        resumed[0].planned = 186;
+        resumed[0].completed = 12;
+        resumed[0].held = 2;
+        resumed[0].discarded = 2;
+        resumed[0].linking = 3;
+        resumed[0].retries = 4;
+        let mut lines = layout.header(&["5개 · 안 읽음 212통", "현재 안 읽은 메일"]);
+        layout.review(
+            &mut lines,
+            &resumed,
+            &config,
+            1,
+            &ReviewField::Buttons,
+            &mut 0,
+        );
+        assert!(lines.len() < layout.height);
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("완료 12통") && line.contains("보류 2통"))
+        );
+        assert!(lines.iter().any(|line| line.contains("› 취소")));
     }
 }

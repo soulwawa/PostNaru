@@ -19,7 +19,29 @@ pub struct State {
 pub(crate) enum InitialCopy {
     New,
     Retry,
+    Linking,
+    Completed,
+    Held,
+    Discarded,
     Excluded,
+}
+
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct QueueProgress {
+    pub completed: usize,
+    pub retrying: usize,
+    pub held: usize,
+    pub waiting: usize,
+}
+
+impl std::fmt::Display for QueueProgress {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "완료 {}통 · 재시도 {}통 · 보류 {}통 · 대기 {}통",
+            self.completed, self.retrying, self.held, self.waiting
+        )
+    }
 }
 
 #[derive(PartialEq, Eq)]
@@ -320,7 +342,8 @@ impl State {
         include_unconfirmed: bool,
     ) -> Result<InitialCopy> {
         let mut query = self.db.prepare_cached(
-            "SELECT stage, gmail_id IS NULL AND digest<>'' AND internal_date IS ?4
+            "SELECT CASE WHEN stage='held' AND error='existing-mail-in-spam-or-trash' THEN 'discarded' ELSE stage END,
+                    gmail_id IS NULL AND digest<>'' AND internal_date IS ?4
              FROM copies WHERE folder=?1 AND epoch=?2 AND uid=?3",
         )?;
         let entry = query
@@ -334,6 +357,10 @@ impl State {
                 .map(|(stage, same_source)| (stage.as_str(), *same_source))
             {
                 None | Some(("pending" | "prepared", _)) => InitialCopy::New,
+                Some(("linking", _)) => InitialCopy::Linking,
+                Some(("done" | "gone", _)) => InitialCopy::Completed,
+                Some(("held", _)) => InitialCopy::Held,
+                Some(("discarded", _)) => InitialCopy::Discarded,
                 Some(("in_flight" | "marker_only" | "retry_requested", true))
                     if include_unconfirmed =>
                 {
@@ -342,6 +369,35 @@ impl State {
                 _ => InitialCopy::Excluded,
             },
         )
+    }
+
+    pub(crate) fn linking_count(&self, folder: &str) -> Result<usize> {
+        Ok(self
+            .db
+            .prepare_cached("SELECT count(*) FROM copies WHERE folder=? AND stage='linking'")?
+            .query_row([folder], |r| r.get::<_, i64>(0))? as usize)
+    }
+
+    pub fn queue_progress(&self, folders: &[String]) -> Result<QueueProgress> {
+        let scope = serde_json::to_string(folders).map_err(|_| Error("state-corrupt"))?;
+        let mut stmt = self.db.prepare_cached(
+            "SELECT stage, error IS NOT NULL, count(*) FROM copies
+             WHERE folder IN (SELECT value FROM json_each(?)) GROUP BY stage, error IS NOT NULL",
+        )?;
+        let mut rows = stmt.query([scope])?;
+        let mut counts = QueueProgress::default();
+        while let Some(row) = rows.next()? {
+            let n = row.get::<_, i64>(2)? as usize;
+            match row.get::<_, String>(0)?.as_str() {
+                "done" | "gone" => counts.completed += n,
+                "held" => counts.held += n,
+                "in_flight" | "marker_only" | "retry_requested" => counts.retrying += n,
+                "pending" | "prepared" | "linking" if row.get(1)? => counts.retrying += n,
+                "pending" | "prepared" | "linking" => counts.waiting += n,
+                _ => return Err(Error("state-corrupt")),
+            }
+        }
+        Ok(counts)
     }
 
     pub(crate) fn request_copy_retry(&self, folder: &str, epoch: u32, uid: u32) -> Result<()> {
@@ -483,12 +539,13 @@ impl State {
         for folder in folders {
             jobs.extend(self.query_jobs(
                 "WHERE folder=? AND retry_at<=? AND stage IN ('pending','prepared','retry_requested','linking')
-                 ORDER BY (stage IN ('pending','retry_requested') AND internal_date IS NOT NULL),id LIMIT ?",
+                 ORDER BY (attempts>0), (stage IN ('pending','retry_requested') AND internal_date IS NOT NULL),id LIMIT ?",
                 params![folder, now, i64::try_from(limit).unwrap_or(i64::MAX)],
             )?);
         }
         jobs.sort_by_key(|j| {
             (
+                j.attempts > 0,
                 matches!(j.stage.as_str(), "pending" | "retry_requested")
                     && j.internal_date.is_some(),
                 j.id,

@@ -148,6 +148,7 @@ struct FakeGmail {
     identity: String,
     hang_insert: bool,
     label_error: Option<Error>,
+    original_search_error: Option<Error>,
     originals: BTreeMap<Vec<u8>, String>,
     linked_labels: BTreeMap<String, String>,
 }
@@ -226,6 +227,9 @@ impl Destination for FakeGmail {
             .collect())
     }
     async fn find_original(&mut self, source: &[u8]) -> Result<Option<Message>> {
+        if let Some(e) = self.original_search_error {
+            return Err(e);
+        }
         Ok(self
             .originals
             .get(source)
@@ -380,9 +384,9 @@ async fn first_start_saves_only_the_confirmed_folders_and_range_across_restart()
     result.unwrap();
     assert!(screen.contains("목록에 있는 번호"));
     assert!(screen.contains("3. 프로모션 1통"));
-    assert!(screen.contains("처음 가져올 메일 합계 2통"));
+    assert!(screen.contains("이번에 처리할 메일 합계 2통"));
     assert!(screen.contains("최근 1통"));
-    assert!(screen.contains("처음 가져올 메일 합계 1통"));
+    assert!(screen.contains("이번에 처리할 메일 합계 1통"));
     assert_eq!(
         r.state.confirmed_folders().unwrap().unwrap(),
         [promo.as_str()]
@@ -532,10 +536,10 @@ async fn unread_onboarding_includes_unconfirmed_mail_and_recovers_existing_origi
     r.source.folders.get_mut("INBOX").unwrap().0 = 0;
     let (result, screen) = r.first_start("1\n\nL↓\nNewLabel\n→\n").await;
     result.unwrap();
-    assert!(screen.contains("범위 대상 3통 · 이력 제외 1통"));
+    assert!(screen.contains("범위 대상 3통 · 이미 완료 1통 · 보류 0통"));
     assert!(screen.contains("미확정 1통 포함"));
     assert!(screen.contains("받은메일함 3통 1통 2통"));
-    assert!(screen.contains("처음 가져올 메일 합계 2통"));
+    assert!(screen.contains("이번에 처리할 메일 합계 2통"));
     r.reopen();
     assert_eq!(r.state.confirmed_folders().unwrap().unwrap(), ["INBOX"]);
     assert_eq!(r.count("copies", "stage='pending'"), 1);
@@ -594,7 +598,7 @@ async fn unread_onboarding_delivers_new_and_previously_missing_mail_once_across_
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
     let (cancelled, screen) = r.first_start("\n\nq").await;
     assert_eq!(cancelled, Err(Error("onboarding-cancelled")));
-    assert!(screen.contains("처음 가져올 메일 합계 78통"));
+    assert!(screen.contains("이번에 처리할 메일 합계 78통"));
     assert!(screen.contains("범위 대상 78통 · 이력 제외 0통"));
     assert!(screen.contains("미확정 5통 포함"));
     assert_eq!(r.count("copies", "stage='in_flight'"), 5);
@@ -702,7 +706,7 @@ async fn reselecting_unread_limits_retries_to_the_approved_mailboxes_and_current
     );
     assert_eq!(r.count("copies", "stage='in_flight'"), 2);
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
-    let (result, screen) = r.first_start("\n3\n3\n→\n").await;
+    let (result, screen) = r.first_start("전체\n3\n3\n→\n").await;
     result.unwrap();
     assert!(screen.contains("범위 대상 3통 · 이력 제외 3통"));
     assert_eq!(r.count("copies", "stage='in_flight'"), 3);
@@ -769,7 +773,7 @@ async fn arrows_choose_mailboxes_edit_the_range_and_require_enter_to_start() {
     assert!(screen.contains("› ✓ 선택 2. SNS"));
     let (first_preview, revised) = screen.split_once("최근 몇 통").unwrap();
     for preview in [first_preview, revised] {
-        assert!(preview.contains("처음 가져올 메일 합계 1통"));
+        assert!(preview.contains("이번에 처리할 메일 합계 1통"));
     }
     assert_eq!(r.state.confirmed_folders().unwrap().unwrap(), ["SNS"]);
     assert_eq!(r.count("copies", "folder='SNS' AND uid=2"), 1);
@@ -826,7 +830,7 @@ async fn menu_ranges_preview_the_same_counts_as_the_stored_jobs() {
         r.source.add("INBOX", mail(false, now - 60));
         let (result, screen) = r.first_start(&format!("전체\n{range}\nS\n")).await;
         result.unwrap();
-        assert!(screen.contains(&format!("처음 가져올 메일 합계 {count}통")));
+        assert!(screen.contains(&format!("이번에 처리할 메일 합계 {count}통")));
         assert!(screen.contains(&format!("범위 대상 {count}통 · 이력 제외 0통")));
         assert_eq!(r.count("copies", "stage='pending'"), count);
     }
@@ -843,8 +847,8 @@ async fn changed_counts_need_new_confirmation_before_activation() {
         r.source.after_snapshot = Some(mail(false, before));
         let next = if confirm_again { "→" } else { "" };
         let (result, screen) = r.first_start(&format!("\n2\n→\n{next}\n")).await;
-        assert!(screen.contains("처음 가져올 메일 합계 1통"));
-        assert!(screen.contains("처음 가져올 메일 합계 2통"));
+        assert!(screen.contains("이번에 처리할 메일 합계 1통"));
+        assert!(screen.contains("이번에 처리할 메일 합계 2통"));
         if confirm_again {
             result.unwrap();
             assert_eq!(r.count("copies", "stage='pending'"), 2);
@@ -1275,6 +1279,156 @@ async fn an_interrupted_link_keeps_its_target_label_and_read_baseline_across_res
     );
     assert_eq!(r.gmail.linked_labels.len(), 1);
     assert_eq!(r.gmail.linked_labels["prior"], "PostNaru");
+}
+
+#[tokio::test]
+async fn reconfiguration_counts_reserved_links_once_and_finishes_them_even_outside_the_new_range() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    r.config.smart_folders = true;
+    let now = postnaru::now();
+    for uid in 1..=5 {
+        let mut item = mail(false, now - uid);
+        item.raw.extend_from_slice(uid.to_string().as_bytes());
+        r.source.add("INBOX", item);
+    }
+    r.source.add("SNS", mail(false, now - 100));
+    r.first_start("1\n\n↑Custom\n →\n").await.0.unwrap();
+    r.state
+        .db
+        .execute_batch(
+            "UPDATE copies SET stage='done',gmail_id='done' WHERE uid=1;
+        UPDATE copies SET stage='held',error='existing-mail-in-spam-or-trash' WHERE uid=2",
+        )
+        .unwrap();
+    for uid in [3, 4] {
+        let item = r.source.mail.get_mut(&("INBOX".to_owned(), uid)).unwrap();
+        item.seen = uid == 4;
+        let gmail_id = format!("old{uid}");
+        r.gmail.existing(&gmail_id, &item.raw, false);
+        r.state.db.execute("UPDATE copies SET stage='linking',digest=?,gmail_id=?,gmail_label='Custom' WHERE uid=?",
+            rusqlite::params![hash(&item.raw), gmail_id, uid]).unwrap();
+    }
+    State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    r.config.initial_import = InitialImport::Count(1);
+    let (cancel, preview) = r.first_start("\n\nq").await;
+    assert_eq!(cancel, Err(Error("onboarding-cancelled")));
+    for value in [
+        "선택 1/2개",
+        "현재 안 읽은 메일",
+        "Gmail 라벨 Custom",
+        "켜짐 [Space]",
+        "범위 대상 4통",
+        "이미 완료 1통",
+        "보류 1통",
+        "범위 밖 연결 마무리 1통 포함",
+        "이번에 처리할 메일 합계 3통",
+    ] {
+        assert!(preview.contains(value), "{value}");
+    }
+    assert_eq!(r.count("copies", "stage='pending'"), 1);
+    let (result, preview) = r.first_start("\n1\n→\n").await;
+    result.unwrap();
+    assert!(preview.contains("이번에 처리할 메일 합계 2통"));
+    assert!(preview.contains("범위 밖 연결 마무리 2통 포함"));
+    assert_eq!(r.count("copies", "stage='pending'"), 0);
+    let report = r.cycle(now + 10).await.unwrap();
+    assert_eq!((report.linked, report.problems, r.gmail.inserts), (2, 0, 0));
+    assert_eq!(r.gmail.linked_labels.len(), 2);
+    assert!(r.source.writes.is_empty());
+}
+
+#[tokio::test]
+async fn discarded_original_holds_only_its_receipt_even_after_an_explicit_retry() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    r.source.add("INBOX", mail(false, START - 5));
+    let mut other = mail(false, START - 2);
+    other.raw.extend_from_slice(b"other");
+    r.source.add("INBOX", other);
+    r.gmail.existing("discarded", MIME, true);
+    r.gmail.mail.get_mut("discarded").unwrap().trash = true;
+    r.activate(START).await.unwrap();
+    r.state
+        .db
+        .execute(
+            "UPDATE copies SET stage='retry_requested',digest=? WHERE uid=1",
+            [hash(MIME)],
+        )
+        .unwrap();
+    let mut progress = Vec::new();
+    let report = engine::cycle_with_progress(
+        &mut r.state,
+        &mut r.source,
+        &mut r.gmail,
+        &r.config,
+        START + 1,
+        5,
+        |state, folders, issue| {
+            progress.push((state.queue_progress(folders)?.to_string(), issue));
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!((report.copied, report.held, report.problems), (1, 1, 0));
+    assert_eq!(
+        progress.last().unwrap().0,
+        "완료 1통 · 재시도 0통 · 보류 1통 · 대기 0통"
+    );
+    assert!(
+        progress
+            .iter()
+            .any(|(_, e)| *e == Some(Error("existing-mail-in-spam-or-trash")))
+    );
+    assert_eq!(r.state.get("last_error").unwrap().as_deref(), Some(""));
+    r.gmail.mail.get_mut("discarded").unwrap().trash = false;
+    r.reopen();
+    assert_eq!(r.cycle(START + 3600).await.unwrap().problems, 0);
+    assert_eq!(r.count("copies", "stage='held' AND attempts=0"), 1);
+    assert!(r.gmail.linked_labels.is_empty());
+    assert!(r.source.writes.is_empty());
+    assert_eq!(r.gmail.inserts, 1);
+}
+
+#[tokio::test]
+async fn lookup_and_label_timeouts_back_off_while_another_ready_receipt_finishes() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    r.config.max_copies_per_cycle = 1;
+    r.source.add("INBOX", mail(false, START - 2));
+    let mut other = mail(false, START - 1);
+    other.raw.extend_from_slice(b"other");
+    r.source.add("INBOX", other);
+    r.gmail.existing("original", MIME, false);
+    r.activate(START).await.unwrap();
+    r.gmail.original_search_error = Some(Error("network-timeout"));
+    assert_eq!(r.cycle(START + 1).await.unwrap().problems, 1);
+    assert_eq!(
+        r.count(
+            "copies",
+            "uid=1 AND error='gmail-original-search-timeout' AND attempts=1"
+        ),
+        1
+    );
+    assert_eq!(r.gmail.inserts, 0);
+    r.gmail.original_search_error = None;
+    assert_eq!(r.cycle(START + 60).await.unwrap().copied, 1);
+    assert_eq!(r.count("copies", "uid=2 AND stage='done'"), 1);
+    r.gmail.label_error = Some(Error("network-timeout"));
+    assert_eq!(r.cycle(START + 70).await.unwrap().problems, 1);
+    assert_eq!(
+        r.count(
+            "copies",
+            "uid=1 AND stage='linking' AND gmail_id='original' AND error='gmail-label-timeout'"
+        ),
+        1
+    );
+    r.reopen();
+    r.gmail.label_error = None;
+    assert_eq!(r.cycle(START + 71).await.unwrap().linked, 0);
+    assert_eq!(r.cycle(START + 300).await.unwrap().linked, 1);
+    assert_eq!(r.gmail.inserts, 1);
 }
 
 #[tokio::test]
@@ -1996,7 +2150,8 @@ async fn authentication_rate_limit_and_network_retry_are_persistent() {
         r.source.add("INBOX", mail(false, START + 1));
         r.cycle(START + 2).await.unwrap();
         r.gmail.error = Some(Error(code));
-        r.cycle(START + 3).await.unwrap();
+        let report = r.cycle(START + 3).await.unwrap();
+        assert_eq!(report.account_error, (code != "network").then_some(code));
         assert_eq!(
             r.count(
                 "copies",

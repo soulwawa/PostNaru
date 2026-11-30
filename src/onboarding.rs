@@ -245,22 +245,78 @@ fn confirm_start(
     }
 }
 
-/// The caller holds the activation lock. Only explicit confirmation may open the activation DB.
+/// The caller holds the instance lock while the operator decides whether to edit.
+pub fn choose_reconfigure(
+    state: &State,
+    config: &Config,
+    read: &mut impl FnMut() -> io::Result<Key>,
+    out: &mut impl Write,
+) -> Result<bool> {
+    let folders = state
+        .confirmed_folders()?
+        .unwrap_or_else(|| config.folders.clone());
+    let progress = state.queue_progress(&folders)?.to_string();
+    let mut screen = Screen::new(out);
+    let choice = screen.pick(
+        read,
+        &[],
+        &mut Page::Resume {
+            progress: &progress,
+        },
+        0,
+        "",
+    )?;
+    screen.clear()?;
+    match choice {
+        Choice::Focused(0) => Ok(false),
+        Choice::Focused(1) => Ok(true),
+        _ => Err(Error("onboarding-cancelled")),
+    }
+}
+
 pub async fn first_start<S: Source>(
     source: &mut S,
     config: &Config,
     read: &mut impl FnMut() -> io::Result<Key>,
     out: &mut impl Write,
 ) -> Result<()> {
-    let mut screen = Screen::new(out);
     let history = State::setup_history(&config.state_dir, config)?;
+    configure(source, config, history.as_ref(), read, out).await
+}
+
+/// Only the final, explicit confirmation opens a writer and replaces the saved plan.
+pub async fn configure<S: Source>(
+    source: &mut S,
+    config: &Config,
+    history: Option<&State>,
+    read: &mut impl FnMut() -> io::Result<Key>,
+    out: &mut impl Write,
+) -> Result<()> {
+    let mut screen = Screen::new(out);
     screen.status(&[], "네이버 메일함을 확인하고 있습니다…")?;
-    let names = engine::selected_folders(source, config).await?;
+    let mut names = engine::selected_folders(source, config).await?;
     let mut selected = config.clone();
-    if let Some(state) = &history {
-        selected.sync_existing_read = state.sync_existing_read()?;
-    }
     selected.folders.clone_from(&names);
+    if let Some(state) = history {
+        selected.sync_existing_read = state.sync_existing_read()?;
+        selected.gmail_label_override = Some(state.copy_label(config)?);
+        if let Some(saved) = state.get("onboarding_import")? {
+            selected.initial_import =
+                serde_json::from_str(&saved).map_err(|_| Error("state-corrupt"))?;
+        }
+        if let Some(saved) = state.confirmed_folders()? {
+            for name in &saved {
+                if !names.contains(name) {
+                    match source.snapshot(name).await {
+                        Ok(_) => names.push(name.clone()),
+                        Err(Error("imap-rejected")) => (),
+                        Err(e) => return Err(e),
+                    }
+                }
+            }
+            selected.folders = saved;
+        }
+    }
     // The operator chooses individual mailboxes, including when all current ones are chosen.
     selected.smart_folders = false;
     let mut folder_focus = 0;
@@ -298,11 +354,10 @@ pub async fn first_start<S: Source>(
             loop {
                 screen.status(&[&folders, &range], "예상 통수를 계산하고 있습니다…")?;
                 let preview = if mode == InitialImport::NewOnly {
-                    engine::boundaries(source, &selected).await?
+                    engine::boundaries(source, &selected, history).await?
                 } else {
                     let preview =
-                        engine::preview_with_history(source, &selected, now(), history.as_ref())
-                            .await?;
+                        engine::preview_with_history(source, &selected, now(), history).await?;
                     folders = summary(preview.iter().map(|row| row.unread).sum());
                     preview
                 };
@@ -313,6 +368,11 @@ pub async fn first_start<S: Source>(
                         in_range: row.in_range,
                         planned: row.selected,
                         retries: row.retry_uids.len(),
+                        completed: row.completed,
+                        held: row.held,
+                        discarded: row.discarded,
+                        linking: row.linking,
+                        continuing_outside: row.continuing_outside,
                     })
                     .collect();
                 let completed = [folders.as_str(), range.as_str()];
@@ -331,9 +391,15 @@ pub async fn first_start<S: Source>(
                 let planned: usize = counts.iter().map(|row| row.planned).sum();
                 screen.status(
                     &completed,
-                    &format!("처음 가져올 메일 {planned}통을 다시 확인하고 있습니다…"),
+                    &format!("처리할 메일 {planned}통과 선택한 설정을 다시 확인하고 있습니다…"),
                 )?;
-                let state = State::for_activation(&config.state_dir, config)?;
+                let state = if let Some(state) = history
+                    && state.get("active")?.as_deref() == Some("1")
+                {
+                    State::open(&config.state_dir, config, false)?
+                } else {
+                    State::for_activation(&config.state_dir, config)?
+                };
                 match engine::activate_with_preview(
                     &state,
                     source,

@@ -181,17 +181,36 @@ async fn execute(cli: Cli) -> Result<()> {
                 Err(Error("instance-locked")) if if_needed => None,
                 Err(error) => return Err(error),
             };
+            let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
+            let mut edit = None;
             if if_needed && State::already_active(&config.state_dir, &config)? {
-                if interactive {
-                    println!("저장된 메일함과 동기화 이력에서 이어갑니다.");
-                } else {
+                if !interactive {
                     println!("{{\"activation\":\"already-active\",\"remote_writes\":0}}");
+                    return Ok(());
                 }
-                return Ok(());
+                if guard.is_none() {
+                    return Err(Error("instance-locked"));
+                }
+                if !terminal {
+                    println!("저장된 메일함과 동기화 이력에서 이어갑니다.");
+                    return Ok(());
+                }
+                let saved = State::open(&config.state_dir, &config, true)?;
+                let term = console::Term::stdout();
+                if !onboarding::choose_reconfigure(
+                    &saved,
+                    &config,
+                    &mut || term.read_key_raw(),
+                    &mut std::io::stdout().lock(),
+                )? {
+                    println!("저장된 메일함과 동기화 이력에서 이어갑니다.");
+                    return Ok(());
+                }
+                edit = Some(saved);
             }
             let _lock = guard.ok_or(Error("instance-locked"))?;
             if interactive {
-                if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+                if !terminal {
                     return Err(Error("onboarding-terminal-required"));
                 }
                 console::Term::stdout().write_line("  계정 연결 확인 중…")?;
@@ -202,13 +221,14 @@ async fn execute(cli: Cli) -> Result<()> {
             if interactive {
                 let term = console::Term::stdout();
                 term.clear_last_lines(1)?;
-                onboarding::first_start(
-                    &mut source,
-                    &config,
-                    &mut || term.read_key_raw(),
-                    &mut std::io::stdout().lock(),
-                )
-                .await?;
+                let mut out = std::io::stdout().lock();
+                let mut read = || term.read_key_raw();
+                if let Some(saved) = &edit {
+                    onboarding::configure(&mut source, &config, Some(saved), &mut read, &mut out)
+                        .await?;
+                } else {
+                    onboarding::first_start(&mut source, &config, &mut read, &mut out).await?;
+                }
                 println!("선택한 메일함, 시작점과 Gmail 라벨을 저장했습니다.");
             } else {
                 let state = State::for_activation(&config.state_dir, &config)?;
@@ -313,18 +333,43 @@ async fn execute(cli: Cli) -> Result<()> {
             let shutdown = shutdown();
             tokio::pin!(shutdown);
             let mut failures = 0;
+            let mut last_progress = None;
+            let mut show_progress = |state: &State, folders: &[String], issue: Option<Error>| {
+                let counts = state.queue_progress(folders)?;
+                if let Some(e) = issue {
+                    println!("{} · {}", counts, e.progress_message());
+                } else if last_progress != Some(counts) {
+                    println!("{counts}");
+                }
+                last_progress = Some(counts);
+                Ok(())
+            };
             loop {
+                let cycle = engine::cycle_with_progress(
+                    &mut state,
+                    &mut source,
+                    &mut dest,
+                    &config,
+                    now(),
+                    config.max_copies_per_cycle,
+                    &mut show_progress,
+                );
                 let result = tokio::select! {
-                    result=engine::cycle(&mut state,&mut source,&mut dest,&config,now(),config.max_copies_per_cycle)=>result,
-                    _=&mut shutdown=>break,
+                    result = cycle => result,
+                    _ = &mut shutdown => break,
                 };
+                let result = result.and_then(|report| {
+                    println!(
+                        "{}",
+                        serde_json::to_string(&report).map_err(|_| Error("report-serialize"))?
+                    );
+                    match report.account_error {
+                        Some(code) => Err(Error(code)),
+                        None => Ok(()),
+                    }
+                });
                 let delay = match result {
-                    Ok(report) => {
-                        println!(
-                            "{}",
-                            serde_json::to_string(&report)
-                                .map_err(|_| Error("report-serialize"))?
-                        );
+                    Ok(()) => {
                         failures = 0;
                         config.poll_seconds
                     }
@@ -333,6 +378,7 @@ async fn execute(cli: Cli) -> Result<()> {
                             return Err(e);
                         }
                         state.set("last_error", e.0)?;
+                        eprintln!("이번 동기화 주기를 중단했습니다 · {}", e.progress_message());
                         eprintln!("{{\"cycle_error\":\"{}\"}}", e.0);
                         failures += 1;
                         e.delay(failures).max(config.poll_seconds as i64) as u64

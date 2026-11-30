@@ -19,13 +19,17 @@ pub struct Report {
     pub linked: usize,
     pub recovered: usize,
     pub read_events: usize,
+    pub held: usize,
     pub problems: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub account_error: Option<&'static str>,
 }
 
 pub async fn check_identity<D: Destination>(dest: &mut D, config: &Config) -> Result<()> {
     if !dest
         .identity()
-        .await?
+        .await
+        .map_err(|e| e.timeout_at("gmail-account-check-timeout"))?
         .eq_ignore_ascii_case(&config.gmail_account)
     {
         return Err(Error("gmail-account-mismatch"));
@@ -77,33 +81,63 @@ pub struct FolderPreview {
     /// Matches the chosen range before excluding retained delivery history.
     pub in_range: usize,
     pub selected: usize,
+    pub completed: usize,
+    pub held: usize,
+    pub discarded: usize,
+    /// Reserved Gmail links outside the newly chosen range still finish in selected folders.
+    pub continuing_outside: usize,
+    pub linking: usize,
     pub(crate) retry_uids: BTreeSet<u32>,
     observed_next: u32,
 }
 
 impl FolderPreview {
-    fn count(&mut self, uid: u32, choice: InitialCopy) {
+    fn count(&mut self, uid: u32, choice: InitialCopy) -> Result<()> {
         self.in_range += 1;
-        self.selected += usize::from(choice != InitialCopy::Excluded);
-        if choice == InitialCopy::Retry {
-            self.retry_uids.insert(uid);
+        match choice {
+            InitialCopy::New => self.selected += 1,
+            InitialCopy::Retry => {
+                self.selected += 1;
+                self.retry_uids.insert(uid);
+            }
+            InitialCopy::Linking => {
+                self.continuing_outside = self
+                    .continuing_outside
+                    .checked_sub(1)
+                    .ok_or(Error("invalid-source-uids"))?;
+            }
+            InitialCopy::Completed => self.completed += 1,
+            InitialCopy::Held => self.held += 1,
+            InitialCopy::Discarded => {
+                self.held += 1;
+                self.discarded += 1;
+            }
+            InitialCopy::Excluded => (),
         }
+        Ok(())
     }
 }
 
 pub(crate) async fn boundaries<S: Source>(
     source: &mut S,
     config: &Config,
+    history: Option<&State>,
 ) -> Result<Vec<FolderPreview>> {
     let mut rows = Vec::new();
     for name in selected_folders(source, config).await? {
         let snapshot = source.snapshot(&name).await?;
+        let linking = history.map_or(Ok(0), |state| state.linking_count(&name))?;
         rows.push(FolderPreview {
             name,
             snapshot,
             unread: 0,
             in_range: 0,
-            selected: 0,
+            selected: linking,
+            linking,
+            continuing_outside: linking,
+            completed: 0,
+            held: 0,
+            discarded: 0,
             retry_uids: BTreeSet::new(),
             observed_next: snapshot.next_uid,
         });
@@ -152,14 +186,13 @@ async fn scan_initial<S: Source>(
                     }
                     _ => (),
                 }
-                row.count(uid, queue(row, uid, received)?);
-                Ok(())
+                row.count(uid, queue(row, uid, received)?)
             })
             .await?;
     }
     for Reverse((received, uid, index)) in latest.into_sorted_vec() {
         let row = &mut rows[index];
-        row.count(uid, queue(row, uid, received)?);
+        row.count(uid, queue(row, uid, received)?)?;
     }
     Ok(())
 }
@@ -178,7 +211,7 @@ pub(crate) async fn preview_with_history<S: Source>(
     now: i64,
     history: Option<&State>,
 ) -> Result<Vec<FolderPreview>> {
-    let mut rows = boundaries(source, config).await?;
+    let mut rows = boundaries(source, config, history).await?;
     scan_initial(
         source,
         &mut rows,
@@ -217,8 +250,11 @@ pub(crate) async fn activate_with_preview<S: Source>(
     approved: Option<&[FolderPreview]>,
 ) -> Result<()> {
     let tx = state.db.unchecked_transaction()?;
-    state.check_retry_activation()?;
-    let repeated = state.get("active")?.as_deref() == Some("setup");
+    let active = state.get("active")?;
+    if approved.is_none() || active.as_deref() != Some("1") {
+        state.check_retry_activation()?;
+    }
+    let repeated = matches!(active.as_deref(), Some("setup" | "1"));
     if repeated {
         if approved.is_none() {
             return Err(Error("onboarding-confirmation-required"));
@@ -239,7 +275,7 @@ pub(crate) async fn activate_with_preview<S: Source>(
             [stage],
         )?;
     }
-    let mut rows = boundaries(source, config).await?;
+    let mut rows = boundaries(source, config, Some(state)).await?;
     for row in &rows {
         state.start_folder(&row.name, row.snapshot.epoch, row.snapshot.next_uid, now)?;
     }
@@ -254,15 +290,17 @@ pub(crate) async fn activate_with_preview<S: Source>(
                 if state.enqueue_initial(&row.name, epoch, uid, received, now)? {
                     return Ok(InitialCopy::New);
                 }
-                if repeated
-                    && config.initial_import == InitialImport::Unread
-                    && state.initial_copy(&row.name, epoch, uid, received, true)?
-                        == InitialCopy::Retry
-                {
+                let choice = state.initial_copy(
+                    &row.name,
+                    epoch,
+                    uid,
+                    received,
+                    repeated && config.initial_import == InitialImport::Unread,
+                )?;
+                if choice == InitialCopy::Retry {
                     state.request_copy_retry(&row.name, epoch, uid)?;
-                    return Ok(InitialCopy::Retry);
                 }
-                Ok(InitialCopy::Excluded)
+                Ok(choice)
             },
         )
         .await?;
@@ -279,6 +317,11 @@ pub(crate) async fn activate_with_preview<S: Source>(
                 preview.name != actual.name
                     || preview.in_range != actual.in_range
                     || preview.selected != actual.selected
+                    || preview.completed != actual.completed
+                    || preview.held != actual.held
+                    || preview.discarded != actual.discarded
+                    || preview.linking != actual.linking
+                    || preview.continuing_outside != actual.continuing_outside
                     || preview.retry_uids != actual.retry_uids
                     || preview.snapshot.epoch != actual.snapshot.epoch
                     || actual.snapshot.next_uid < preview.observed_next
@@ -315,6 +358,23 @@ pub async fn cycle<S: Source, D: Destination>(
     now: i64,
     max_copies: usize,
 ) -> Result<Report> {
+    cycle_with_progress(state, source, dest, config, now, max_copies, |_, _, _| {
+        Ok(())
+    })
+    .await
+}
+
+pub async fn cycle_with_progress<S: Source, D: Destination>(
+    state: &mut State,
+    source: &mut S,
+    dest: &mut D,
+    config: &Config,
+    now: i64,
+    max_copies: usize,
+    mut progress: impl FnMut(&State, &[String], Option<Error>) -> Result<()>,
+) -> Result<Report> {
+    let began = std::time::Instant::now();
+    let current_time = || now.saturating_add(began.elapsed().as_secs() as i64);
     match state.get("active")?.as_deref() {
         Some("1") => (),
         Some("setup") => return Err(Error("onboarding-confirmation-required")),
@@ -322,9 +382,6 @@ pub async fn cycle<S: Source, D: Destination>(
     }
     let label = state.copy_label(config)?;
     let copy_label = (!label.is_empty()).then_some(label.as_str());
-    check_identity(dest, config).await?;
-    state.set("last_cycle", &now.to_string())?;
-    state.recover_events()?;
     let mut report = Report::default();
     let auto = config.smart_folders && state.get("smart_folders")?.as_deref() == Some("1");
     let names = if let Some(confirmed) = state.confirmed_folders()? {
@@ -343,6 +400,10 @@ pub async fn cycle<S: Source, D: Destination>(
         }
         names
     };
+    progress(state, &names, None)?;
+    check_identity(dest, config).await?;
+    state.set("last_cycle", &now.to_string())?;
+    state.recover_events()?;
     let mut checked_folders = HashSet::new();
     for name in &names {
         let Some(folder) = state.folder(name)? else {
@@ -350,7 +411,7 @@ pub async fn cycle<S: Source, D: Destination>(
                 // Start a newly observed smart mailbox at its current boundary, like add-folder.
                 match add_folder(state, source, name, now).await {
                     Ok(()) => continue,
-                    Err(e) if e.fatal() => return Err(e),
+                    Err(e) if e.fatal() || e.blocks_account() => return Err(e),
                     Err(e) => state.set("last_error", e.0)?,
                 }
             }
@@ -393,7 +454,8 @@ pub async fn cycle<S: Source, D: Destination>(
         }
         .await;
         if let Err(e) = result {
-            if e.fatal() {
+            let e = e.timeout_at("naver-mailbox-timeout");
+            if e.fatal() || e.blocks_account() {
                 return Err(e);
             }
             if matches!(e.0, "uidvalidity-changed" | "uidnext-regressed") {
@@ -403,6 +465,7 @@ pub async fn cycle<S: Source, D: Destination>(
             }
             state.set("last_error", e.0)?;
             report.problems += 1;
+            progress(state, &names, Some(e))?;
         } else {
             checked_folders.insert(name.as_str());
         }
@@ -410,7 +473,6 @@ pub async fn cycle<S: Source, D: Destination>(
 
     let jobs = state.due_copies(&checked_folders, now, max_copies)?;
     let mut dispatched = 0;
-    let mut destination_limited = false;
     for job in jobs {
         if !names.contains(&job.folder) {
             continue;
@@ -463,6 +525,12 @@ pub async fn cycle<S: Source, D: Destination>(
                 // A label attempt uses the same budget even when the remote reply is lost.
                 dispatched += 1;
             }
+            if e.0 == "existing-mail-in-spam-or-trash" {
+                state.stage(job.id, "held", Some(e.0))?;
+                report.held += 1;
+                progress(state, &names, Some(e))?;
+                continue;
+            }
             if stage == "retry_requested"
                 && matches!(
                     e.0,
@@ -476,7 +544,6 @@ pub async fn cycle<S: Source, D: Destination>(
                 e.0,
                 "existing-original-mismatch"
                     | "existing-multiple-matches"
-                    | "existing-mail-in-spam-or-trash"
                     | "existing-already-linked"
             );
             if !matches!(stage.as_str(), "in_flight" | "marker_only")
@@ -498,21 +565,22 @@ pub async fn cycle<S: Source, D: Destination>(
                     "held"
                 };
                 state.stage(job.id, next, Some(e.0))?;
+                report.held += usize::from(next == "held");
             }
-            state.retry(&job, e, now)?;
+            state.retry(&job, e, current_time())?;
             report.problems += 1;
-            if matches!(
-                e.0,
-                "authentication" | "permission" | "rate-limit" | "capacity"
-            ) {
-                destination_limited = true;
+            progress(state, &names, Some(e))?;
+            if e.blocks_account() {
+                report.account_error = Some(e.0);
                 break;
             }
+        } else {
+            progress(state, &names, None)?;
         }
     }
 
     for job in state.jobs("stage='done'", now)? {
-        if destination_limited {
+        if report.account_error.is_some() {
             break;
         }
         if !names.contains(&job.folder) {
@@ -531,12 +599,12 @@ pub async fn cycle<S: Source, D: Destination>(
             Ok(Some(_)) => return Err(Error("gmail-id-mismatch")),
             Ok(None) => state.stage(job.id, "gone", None)?,
             Err(e) => {
-                state.retry(&job, e, now)?;
+                let e = e.timeout_at("gmail-read-timeout");
+                state.retry(&job, e, current_time())?;
                 report.problems += 1;
-                if matches!(
-                    e.0,
-                    "authentication" | "permission" | "rate-limit" | "capacity"
-                ) {
+                progress(state, &names, Some(e))?;
+                if e.blocks_account() {
+                    report.account_error = Some(e.0);
                     break;
                 }
             }
@@ -551,6 +619,9 @@ pub async fn cycle<S: Source, D: Destination>(
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(stmt);
     for (event_id, copy_id) in events {
+        if report.account_error.is_some() {
+            break;
+        }
         let Some(job) = state.jobs(&format!("id={copy_id}"), i64::MAX)?.pop() else {
             return Err(Error("state-corrupt"));
         };
@@ -585,6 +656,7 @@ pub async fn cycle<S: Source, D: Destination>(
                 report.read_events += 1;
             }
             Err(e) => {
+                let e = e.timeout_at("naver-read-timeout");
                 let stage = if matches!(
                     e.0,
                     "uidvalidity-changed" | "source-missing" | "source-content-changed"
@@ -598,6 +670,10 @@ pub async fn cycle<S: Source, D: Destination>(
                     params![stage, e.0, event_id],
                 )?;
                 report.problems += 1;
+                progress(state, &names, Some(e))?;
+                if e.blocks_account() {
+                    report.account_error = Some(e.0);
+                }
             }
         }
     }
@@ -605,16 +681,20 @@ pub async fn cycle<S: Source, D: Destination>(
     let unresolved: i64 = state.db.query_row(
         "WITH scope(name) AS (SELECT value FROM json_each(?1))
          SELECT (SELECT count(*) FROM copies WHERE folder IN (SELECT name FROM scope)
-                 AND (stage IN ('held','in_flight','marker_only','retry_requested','linking') OR error IS NOT NULL))
+                 AND (stage IN ('held','in_flight','marker_only','retry_requested','linking') OR error IS NOT NULL)
+                 AND NOT (stage='held' AND error IS 'existing-mail-in-spam-or-trash'))
               + (SELECT count(*) FROM events JOIN copies ON copies.id=events.copy_id
                  WHERE copies.folder IN (SELECT name FROM scope) AND events.stage IN ('uncertain','held'))",
         [scope], |r| r.get(0))?;
     report.problems = report.problems.max(unresolved as usize);
     if report.problems == 0 {
-        state.set("last_success", &now.to_string())?;
+        state.set("last_success", &current_time().to_string())?;
         state.set("last_error", "")?;
     } else {
-        state.set("last_error", "cycle-has-pending-problems")?;
+        state.set(
+            "last_error",
+            report.account_error.unwrap_or("cycle-has-pending-problems"),
+        )?;
     }
     Ok(report)
 }
@@ -653,7 +733,8 @@ async fn copy<S: Source, D: Destination>(
     }
     let mail = source
         .fetch(&job.folder, job.epoch, job.uid)
-        .await?
+        .await
+        .map_err(|e| e.timeout_at("naver-fetch-timeout"))?
         .ok_or(Error("source-missing"))?;
     if mail.raw.len() > config.max_message_bytes {
         return Err(Error("message-too-large"));
@@ -691,12 +772,19 @@ async fn copy<S: Source, D: Destination>(
     let target = if job.stage == "linking" {
         let id = job.gmail_id.clone().ok_or(Error("state-corrupt"))?;
         Some((id, state.job_label(job.id)?))
-    } else if historical && let Some(found) = dest.find_original(&mail.raw).await? {
-        if found.trash
-            || !found
-                .raw
-                .as_deref()
-                .is_some_and(|bytes| matches_original(bytes, &mail.raw))
+    } else if historical
+        && let Some(found) = dest
+            .find_original(&mail.raw)
+            .await
+            .map_err(|e| e.timeout_at("gmail-original-search-timeout"))?
+    {
+        if found.trash {
+            return Err(Error("existing-mail-in-spam-or-trash"));
+        }
+        if !found
+            .raw
+            .as_deref()
+            .is_some_and(|bytes| matches_original(bytes, &mail.raw))
         {
             return Err(Error("existing-original-mismatch"));
         }
@@ -709,7 +797,8 @@ async fn copy<S: Source, D: Destination>(
     };
     if let Some((id, label)) = target {
         dest.label_original(&id, &mail.raw, label.as_deref())
-            .await?;
+            .await
+            .map_err(|e| e.timeout_at("gmail-label-timeout"))?;
         state.finish_link(job.id, &id)?;
         return Ok(CopyOutcome::Linked);
     }
@@ -717,7 +806,11 @@ async fn copy<S: Source, D: Destination>(
         return Err(Error("copy-outcome-unknown"));
     }
     let label = match name {
-        Some(name) => Some(dest.label(name).await?),
+        Some(name) => Some(
+            dest.label(name)
+                .await
+                .map_err(|e| e.timeout_at("gmail-label-timeout"))?,
+        ),
         None => None,
     };
     // Consume a one-time retry before dispatch. A crash or lost reply can only trigger reconciliation.
@@ -725,10 +818,14 @@ async fn copy<S: Source, D: Destination>(
         "UPDATE copies SET stage='in_flight',error='copy-outcome-unknown',gmail_label=?,initial_seen=? WHERE id=?",
         params![name, mail.seen, job.id],
     )?;
-    let id = dest.insert(&raw, mail.seen, label.as_deref()).await?;
+    let id = dest
+        .insert(&raw, mail.seen, label.as_deref())
+        .await
+        .map_err(|e| e.timeout_at("gmail-insert-timeout"))?;
     let message = dest
         .get(&id, true)
-        .await?
+        .await
+        .map_err(|e| e.timeout_at("gmail-verification-timeout"))?
         .ok_or(Error("copy-verification-missing"))?;
     if message.id != id
         || !message
@@ -744,7 +841,10 @@ async fn copy<S: Source, D: Destination>(
 
 async fn recover<D: Destination>(state: &State, dest: &mut D, job: &Job) -> Result<bool> {
     let label = state.job_label(job.id)?;
-    let messages = dest.reconcile(job, label.as_deref()).await?;
+    let messages = dest
+        .reconcile(job, label.as_deref())
+        .await
+        .map_err(|e| e.timeout_at("gmail-recovery-timeout"))?;
     if messages.is_empty() {
         return Ok(false);
     }
