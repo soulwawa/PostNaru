@@ -2,7 +2,7 @@ use crate::{
     config::{Config, DEFAULT_GMAIL_LABEL, GmailTransport, InitialImport},
     engine,
     error::{Error, Result},
-    menu::{Choice, Page, ReviewRow, Screen},
+    menu::{Choice, Page, ReviewRow, Screen, invalid_label_hint},
     now,
     source::Source,
     state::State,
@@ -175,15 +175,11 @@ fn choose_label(
             Some(1) => {
                 focus = 1;
                 let prompt = format!("새 Gmail 라벨 이름 · 가져올 메일 {planned}통");
-                let (mut hint, invalid) = match config.gmail_transport {
-                    GmailTransport::Imap => (
-                        "영문·숫자·-·_ 최대 100자 · Enter 적용 · 빈칸으로 돌아가기",
-                        "1~100자의 영문·숫자·하이픈·밑줄을 쓰세요. INBOX는 예약된 이름입니다.",
-                    ),
-                    GmailTransport::Api => (
-                        "최대 100바이트 · Enter 적용 · 빈칸으로 돌아가기",
-                        "제어 문자 없이 100바이트 이내로 입력하세요.",
-                    ),
+                let mut hint = match config.gmail_transport {
+                    GmailTransport::Imap => {
+                        "영문·숫자·-·_ 최대 100자 · Enter 적용 · 빈칸으로 돌아가기"
+                    }
+                    GmailTransport::Api => "최대 100바이트 · Enter 적용 · 빈칸으로 돌아가기",
                 };
                 loop {
                     let name = screen.line(read, completed, &prompt, hint, "", false)?;
@@ -191,7 +187,7 @@ fn choose_label(
                         None => continue 'options,
                         Some(s) if s.is_empty() => continue 'options,
                         Some(s) if config.validate_label(&s).is_ok() => break s,
-                        _ => hint = invalid,
+                        Some(s) => hint = invalid_label_hint(config.gmail_transport, &s),
                     }
                 }
             }
@@ -222,11 +218,10 @@ fn confirm_start(
     mut notice: &str,
 ) -> Result<ReviewAction> {
     loop {
-        let label = config.copy_label().unwrap_or("");
         match screen.pick(
             read,
             completed,
-            &mut Page::Review { counts, label },
+            &mut Page::Review { counts, config },
             1,
             notice,
         )? {

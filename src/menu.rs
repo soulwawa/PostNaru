@@ -1,4 +1,7 @@
-use crate::error::{Error, Result};
+use crate::{
+    config::{Config, GmailTransport},
+    error::{Error, Result},
+};
 use console::{Alignment, Key, Term, measure_text_width, pad_str, style, truncate_str};
 use std::io::{self, Write};
 
@@ -62,6 +65,90 @@ pub(crate) struct ReviewRow<'a> {
     pub retries: usize,
 }
 
+pub(crate) fn invalid_label_hint(transport: GmailTransport, name: &str) -> &'static str {
+    match transport {
+        GmailTransport::Imap if name.eq_ignore_ascii_case("INBOX") => "INBOX는 예약된 이름입니다.",
+        GmailTransport::Imap => "영문·숫자·-·_ 1~100자를 쓰세요.",
+        GmailTransport::Api => "제어 문자 없이 100바이트 이내로 입력하세요.",
+    }
+}
+
+struct LabelField {
+    text: String,
+    // A newly focused name is selected in full. Once editing, this is a UTF-8 boundary.
+    cursor: Option<usize>,
+    error: Option<&'static str>,
+}
+
+impl LabelField {
+    fn new(name: &str) -> Self {
+        Self {
+            text: name.to_owned(),
+            cursor: None,
+            error: None,
+        }
+    }
+
+    fn edit(&mut self, key: Key) {
+        let start = self.cursor.unwrap_or(0);
+        let end = self.cursor.unwrap_or(self.text.len());
+        let before = self.text[..start]
+            .char_indices()
+            .next_back()
+            .map_or(0, |(i, _)| i);
+        let after = end + self.text[end..].chars().next().map_or(0, char::len_utf8);
+        self.cursor = Some(match key {
+            Key::ArrowLeft => before,
+            Key::ArrowRight => after,
+            Key::Home => 0,
+            Key::End => self.text.len(),
+            Key::Backspace => {
+                self.text.replace_range(before..end, "");
+                before
+            }
+            Key::Del => {
+                self.text.replace_range(start..after, "");
+                start
+            }
+            Key::Char(c) if !c.is_control() => {
+                self.text.replace_range(start..end, &c.to_string());
+                start + c.len_utf8()
+            }
+            _ => return,
+        });
+        self.error = None;
+    }
+
+    fn display(&self, width: usize) -> String {
+        let Some(cursor) = self.cursor else {
+            let value = if self.text.is_empty() {
+                "끄기"
+            } else {
+                &self.text
+            };
+            return style(truncate_str(value, width, ""))
+                .reverse()
+                .bold()
+                .to_string();
+        };
+        let (left, right) = self.text.split_at(cursor);
+        // Scroll long names horizontally so the caret stays inside the field.
+        let start = left
+            .char_indices()
+            .rev()
+            .take_while(|(i, _)| measure_text_width(&left[*i..]) < width)
+            .last()
+            .map_or(left.len(), |(i, _)| i);
+        let visible = &left[start..];
+        let room = width.saturating_sub(measure_text_width(visible) + 1);
+        format!(
+            "{visible}{}{}",
+            style("│").cyan().bold(),
+            truncate_str(right, room, "")
+        )
+    }
+}
+
 pub(crate) enum Page<'a> {
     Folders {
         counts: Counts<'a>,
@@ -73,7 +160,7 @@ pub(crate) enum Page<'a> {
     },
     Review {
         counts: &'a [ReviewRow<'a>],
-        label: &'a str,
+        config: &'a mut Config,
     },
     Label {
         planned: usize,
@@ -297,6 +384,7 @@ impl Layout {
         counts: &[ReviewRow<'_>],
         label: &str,
         focus: usize,
+        field: Option<&LabelField>,
         offset: &mut usize,
     ) -> usize {
         let total: usize = counts.iter().map(|r| r.planned).sum();
@@ -340,8 +428,25 @@ impl Layout {
                 .to_string(),
             );
         }
-        let buttons = self.actions(focus.checked_sub(1));
-        let keys = self.hints(&["방향키 이동", "Enter 결정", "Esc 뒤로", "Q 취소"]);
+        let buttons = self.actions(focus.checked_sub(1).filter(|_| field.is_none()));
+        let keys = match field {
+            Some(LabelField {
+                error: Some(error), ..
+            }) => {
+                let mut keys = vec![style(self.clip(error)).yellow().bold().to_string()];
+                keys.extend(self.hints(&["Enter 다시 적용", "Esc 되돌리기"]));
+                keys
+            }
+            Some(field) if field.cursor.is_none() => self.hints(&[
+                "입력 새 이름",
+                "←→ 커서",
+                "Enter 옵션",
+                "↓ 버튼",
+                "Esc 복귀",
+            ]),
+            Some(_) => self.hints(&["←→ 커서", "Enter/↓ 적용", "Esc 되돌리기", "빈칸 끄기"]),
+            None => self.hints(&["←→ 버튼", "Enter 결정", "Esc 뒤로", "Q 취소"]),
+        };
         let note = if retries > 0 {
             "Gmail 검색에 누락된 메일은 중복될 수 있습니다."
         } else if excluded > 0 {
@@ -388,10 +493,14 @@ impl Layout {
             lines.push(style(self.clip(note)).dim().to_string());
         }
         lines.push(self.rule(false));
-        let cursor = if focus == 0 { "›" } else { " " };
-        let value = if label.is_empty() { "끄기" } else { label };
-        let setting = self.columns(&format!("{cursor} Gmail 라벨   {value}"), "[L 변경]");
-        lines.push(self.focus(setting, focus == 0));
+        if let Some(field) = field {
+            let prefix = "› Gmail 라벨   ";
+            let room = self.width.saturating_sub(measure_text_width(prefix));
+            lines.push(self.clip(&format!("{prefix}{}", field.display(room))));
+        } else {
+            let value = if label.is_empty() { "끄기" } else { label };
+            lines.push(self.columns(&format!("  Gmail 라벨   {value}"), "[↑ 편집]"));
+        }
         lines.extend(buttons);
         lines.extend(keys);
         page_size
@@ -518,6 +627,7 @@ impl<'a, W: Write> Screen<'a, W> {
         }
         let last = count - 1;
         let mut offset: usize = 0;
+        let mut label_field: Option<LabelField> = None;
         let initial_notice = notice;
         loop {
             let layout = Layout::terminal();
@@ -586,8 +696,15 @@ impl<'a, W: Write> Screen<'a, W> {
                         },
                     );
                 }
-                Page::Review { counts, label } => {
-                    page_size = layout.review(&mut lines, counts, label, focus, &mut offset);
+                Page::Review { counts, config } => {
+                    page_size = layout.review(
+                        &mut lines,
+                        counts,
+                        config.copy_label().unwrap_or(""),
+                        focus,
+                        label_field.as_ref(),
+                        &mut offset,
+                    );
                 }
                 Page::Label { planned } => {
                     lines.push(
@@ -613,13 +730,43 @@ impl<'a, W: Write> Screen<'a, W> {
             }
             self.show(&layout, &lines, false)?;
             notice = initial_notice;
-            match next_key(read)? {
+            let key = next_key(read)?;
+            if let (Page::Review { config, .. }, Some(field)) = (&mut *page, &mut label_field) {
+                match key {
+                    Key::Escape => label_field = None,
+                    Key::Enter if field.cursor.is_none() => return Ok(Choice::Focused(0)),
+                    Key::Enter | Key::ArrowDown => {
+                        if field.cursor.is_some() {
+                            let name = field.text.trim();
+                            if config.validate_label(name).is_err() {
+                                field.error =
+                                    Some(invalid_label_hint(config.gmail_transport, name));
+                                continue;
+                            }
+                            config.gmail_label_override = Some(name.to_owned());
+                        }
+                        if key == Key::Enter {
+                            focus = 1; // Applying a name returns to Cancel.
+                        }
+                        label_field = None;
+                    }
+                    other => field.edit(other),
+                }
+                continue;
+            }
+            match key {
                 Key::Escape => return Ok(Choice::Back),
                 Key::Char('q' | 'Q') => return Err(Error("onboarding-cancelled")),
-                Key::ArrowUp => focus = focus.saturating_sub(1),
+                Key::ArrowUp => match page {
+                    Page::Review { config, .. } => {
+                        label_field = Some(LabelField::new(config.copy_label().unwrap_or("")));
+                    }
+                    _ => focus = focus.saturating_sub(1),
+                },
                 Key::ArrowDown => focus = (focus + 1).min(last),
                 Key::ArrowLeft => match page {
                     Page::Folders { checks, .. } => checks[focus] = false,
+                    Page::Review { .. } => focus = focus.saturating_sub(1).max(1),
                     _ => focus = focus.saturating_sub(1),
                 },
                 Key::ArrowRight => match page {
@@ -739,6 +886,21 @@ mod tests {
     }
 
     #[test]
+    fn label_cursor_edits_multibyte_names_and_scrolls_to_the_caret() {
+        let mut field = LabelField::new("메일함");
+        field.edit(Key::ArrowRight);
+        field.edit(Key::ArrowLeft);
+        field.edit(Key::Backspace);
+        field.edit(Key::Char('일'));
+        assert_eq!(field.text, "메일함");
+        assert_eq!(console::strip_ansi_codes(&field.display(3)), "일│");
+        field.edit(Key::Home);
+        field.edit(Key::Del);
+        assert_eq!(field.text, "일함");
+        assert_eq!(console::strip_ansi_codes(&field.display(4)), "│일");
+    }
+
+    #[test]
     fn narrow_review_keeps_the_total_and_buttons_visible_on_every_page() {
         let layout = Layout {
             width: 35,
@@ -766,7 +928,7 @@ mod tests {
                     .iter()
                     .any(|line| line.contains("메일함") && line.contains("198통"))
             );
-            let size = layout.review(&mut lines, &counts, "PostNaru", 1, &mut offset);
+            let size = layout.review(&mut lines, &counts, "PostNaru", 1, None, &mut offset);
             assert!(lines.len() < layout.height);
             assert!(
                 lines
@@ -792,5 +954,25 @@ mod tests {
             offset += size;
         }
         assert!((0..counts.len()).all(|i| seen.contains(&i)));
+        let mut field = LabelField::new("INBOX");
+        field.edit(Key::End);
+        field.error = Some(invalid_label_hint(GmailTransport::Imap, &field.text));
+        let mut lines = layout.header(&["5개 · 안 읽음 198통", "최근 26통"]);
+        layout.review(
+            &mut lines,
+            &counts,
+            "PostNaru",
+            1,
+            Some(&field),
+            &mut offset,
+        );
+        assert!(lines.len() < layout.height);
+        assert!(lines.iter().any(|line| line.contains("예약된 이름")));
+        assert!(
+            lines
+                .iter()
+                .any(|line| line.contains("합계") && line.contains("24통"))
+        );
+        assert!(lines.iter().any(|line| line.contains("되돌리기")));
     }
 }

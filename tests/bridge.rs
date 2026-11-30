@@ -389,6 +389,8 @@ async fn cancelling_or_losing_input_never_activates_a_fresh_install() {
         "\n\n→\x1b",
         "\n\n→\x03",
         "\n\n→\x04",
+        "\n\n→↑S\n\n",
+        "\n\n→→↑Draft\x03",
         "\n\nL↓\nUnconfirmed\nq",
         "1\n2\nyes\nQ\n",
     ] {
@@ -408,6 +410,12 @@ async fn label_drafts_only_apply_after_start_and_are_used_after_reopening() {
     for (edit, label) in [
         (String::new(), Some("PostNaru")),
         (format!("L↓\n{invalid}\nNaver_2\n"), Some("Naver_2")),
+        ("↑Naver\n".to_owned(), Some("Naver")),
+        ("→↑LSQ\n".to_owned(), Some("LSQ")),
+        ("→→↑→_2\n".to_owned(), Some("PostNaru_2")),
+        ("↑Draft\x1b".to_owned(), Some("PostNaru")),
+        ("↑\x7f\n".to_owned(), None),
+        ("↑\x7f\n↑Q↓".to_owned(), Some("Q")),
         ("↑\n↓↓\n".to_owned(), None),
         ("L↓↓\nL↑↑\n".to_owned(), Some("PostNaru")),
         ("L↓\nQ\n".to_owned(), Some("Q")),
