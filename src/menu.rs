@@ -80,6 +80,12 @@ struct LabelField {
     error: Option<&'static str>,
 }
 
+enum ReviewField {
+    Buttons,
+    Label(LabelField),
+    ExistingRead,
+}
+
 impl LabelField {
     fn new(name: &str) -> Self {
         Self {
@@ -382,9 +388,9 @@ impl Layout {
         &self,
         lines: &mut Vec<String>,
         counts: &[ReviewRow<'_>],
-        label: &str,
+        config: &Config,
         focus: usize,
-        field: Option<&LabelField>,
+        field: &ReviewField,
         offset: &mut usize,
     ) -> usize {
         let total: usize = counts.iter().map(|r| r.planned).sum();
@@ -428,24 +434,34 @@ impl Layout {
                 .to_string(),
             );
         }
-        let buttons = self.actions(focus.checked_sub(1).filter(|_| field.is_none()));
+        let buttons = self.actions(
+            focus
+                .checked_sub(1)
+                .filter(|_| matches!(field, ReviewField::Buttons)),
+        );
+        let read_option = config.can_sync_existing_read();
         let keys = match field {
-            Some(LabelField {
+            ReviewField::Label(LabelField {
                 error: Some(error), ..
             }) => {
                 let mut keys = vec![style(self.clip(error)).yellow().bold().to_string()];
                 keys.extend(self.hints(&["Enter 다시 적용", "Esc 되돌리기"]));
                 keys
             }
-            Some(field) if field.cursor.is_none() => self.hints(&[
+            ReviewField::Label(field) if field.cursor.is_none() => self.hints(&[
                 "입력 새 이름",
                 "←→ 커서",
                 "Enter 옵션",
                 "↓ 버튼",
                 "Esc 복귀",
             ]),
-            Some(_) => self.hints(&["←→ 커서", "Enter/↓ 적용", "Esc 되돌리기", "빈칸 끄기"]),
-            None => self.hints(&["←→ 버튼", "Enter 결정", "Esc 뒤로", "Q 취소"]),
+            ReviewField::Label(_) => {
+                self.hints(&["←→ 커서", "Enter/↓ 적용", "Esc 되돌리기", "빈칸 끄기"])
+            }
+            ReviewField::ExistingRead => {
+                self.hints(&["← 끄기", "→ 켜기", "↓ 라벨", "Esc 버튼", "Q 취소"])
+            }
+            ReviewField::Buttons => self.hints(&["←→ 버튼", "Enter 결정", "Esc 뒤로", "Q 취소"]),
         };
         let note = if retries > 0 {
             "Gmail 검색에 누락된 메일은 중복될 수 있습니다."
@@ -455,10 +471,19 @@ impl Layout {
             "시작 후에는 새 메일도 계속 받습니다."
         };
         let show_note = self.height >= 18;
-        // Reserve the note if visible, rule, label selector, buttons, key hints, and cursor.
+        let show_rule = self.height >= 18 || !read_option;
+        // Leave room below the table for the settings, buttons, hints and cursor.
         let space = self
             .height
-            .saturating_sub(lines.len() + buttons.len() + keys.len() + 3 + usize::from(show_note))
+            .saturating_sub(
+                lines.len()
+                    + buttons.len()
+                    + keys.len()
+                    + 2
+                    + usize::from(show_rule)
+                    + usize::from(show_note)
+                    + usize::from(read_option),
+            )
             .max(1);
         let page_size = if counts.len() > space {
             space.saturating_sub(1).max(1)
@@ -492,13 +517,31 @@ impl Layout {
         if show_note {
             lines.push(style(self.clip(note)).dim().to_string());
         }
-        lines.push(self.rule(false));
-        if let Some(field) = field {
+        if show_rule {
+            lines.push(self.rule(false));
+        }
+        if read_option {
+            let focused = matches!(field, ReviewField::ExistingRead);
+            let cursor = if focused { "›" } else { " " };
+            let name = if self.width >= 62 {
+                "Gmail에서 이미 읽은 메일도 네이버에서 읽음으로 표시"
+            } else {
+                "Gmail 읽음 → 네이버"
+            };
+            let value = if config.sync_existing_read {
+                "켜짐"
+            } else {
+                "꺼짐"
+            };
+            let row = self.columns(&format!("{cursor} {name}"), &format!("{value} [Space]"));
+            lines.push(self.focus(row, focused));
+        }
+        if let ReviewField::Label(field) = field {
             let prefix = "› Gmail 라벨   ";
             let room = self.width.saturating_sub(measure_text_width(prefix));
             lines.push(self.clip(&format!("{prefix}{}", field.display(room))));
         } else {
-            let value = if label.is_empty() { "끄기" } else { label };
+            let value = config.copy_label().unwrap_or("끄기");
             lines.push(self.columns(&format!("  Gmail 라벨   {value}"), "[↑ 편집]"));
         }
         lines.extend(buttons);
@@ -627,7 +670,7 @@ impl<'a, W: Write> Screen<'a, W> {
         }
         let last = count - 1;
         let mut offset: usize = 0;
-        let mut label_field: Option<LabelField> = None;
+        let mut review_field = ReviewField::Buttons;
         let initial_notice = notice;
         loop {
             let layout = Layout::terminal();
@@ -700,9 +743,9 @@ impl<'a, W: Write> Screen<'a, W> {
                     page_size = layout.review(
                         &mut lines,
                         counts,
-                        config.copy_label().unwrap_or(""),
+                        config,
                         focus,
-                        label_field.as_ref(),
+                        &review_field,
                         &mut offset,
                     );
                 }
@@ -731,11 +774,14 @@ impl<'a, W: Write> Screen<'a, W> {
             self.show(&layout, &lines, false)?;
             notice = initial_notice;
             let key = next_key(read)?;
-            if let (Page::Review { config, .. }, Some(field)) = (&mut *page, &mut label_field) {
+            if let (Page::Review { config, .. }, ReviewField::Label(field)) =
+                (&mut *page, &mut review_field)
+            {
                 match key {
-                    Key::Escape => label_field = None,
+                    Key::Escape => review_field = ReviewField::Buttons,
                     Key::Enter if field.cursor.is_none() => return Ok(Choice::Focused(0)),
-                    Key::Enter | Key::ArrowDown => {
+                    Key::ArrowUp if !config.can_sync_existing_read() => (),
+                    Key::Enter | Key::ArrowDown | Key::ArrowUp => {
                         if field.cursor.is_some() {
                             let name = field.text.trim();
                             if config.validate_label(name).is_err() {
@@ -748,9 +794,32 @@ impl<'a, W: Write> Screen<'a, W> {
                         if key == Key::Enter {
                             focus = 1; // Applying a name returns to Cancel.
                         }
-                        label_field = None;
+                        review_field = if key == Key::ArrowUp {
+                            ReviewField::ExistingRead
+                        } else {
+                            ReviewField::Buttons
+                        };
                     }
                     other => field.edit(other),
+                }
+                continue;
+            }
+            if let Page::Review { config, .. } = &mut *page
+                && matches!(review_field, ReviewField::ExistingRead)
+            {
+                match key {
+                    Key::ArrowLeft => config.sync_existing_read = false,
+                    Key::ArrowRight => config.sync_existing_read = true,
+                    Key::Enter | Key::Char(' ') => {
+                        config.sync_existing_read = !config.sync_existing_read
+                    }
+                    Key::ArrowDown => {
+                        review_field =
+                            ReviewField::Label(LabelField::new(config.copy_label().unwrap_or("")))
+                    }
+                    Key::Escape => review_field = ReviewField::Buttons,
+                    Key::Char('q' | 'Q') => return Err(Error("onboarding-cancelled")),
+                    _ => (),
                 }
                 continue;
             }
@@ -759,7 +828,8 @@ impl<'a, W: Write> Screen<'a, W> {
                 Key::Char('q' | 'Q') => return Err(Error("onboarding-cancelled")),
                 Key::ArrowUp => match page {
                     Page::Review { config, .. } => {
-                        label_field = Some(LabelField::new(config.copy_label().unwrap_or("")));
+                        review_field =
+                            ReviewField::Label(LabelField::new(config.copy_label().unwrap_or("")));
                     }
                     _ => focus = focus.saturating_sub(1),
                 },
@@ -773,11 +843,13 @@ impl<'a, W: Write> Screen<'a, W> {
                     Page::Folders { checks, .. } => checks[focus] = true,
                     _ => focus = (focus + 1).min(last),
                 },
-                Key::Char(' ') => {
-                    if let Page::Folders { checks, .. } = page {
-                        checks[focus] = !checks[focus];
+                Key::Char(' ') => match page {
+                    Page::Folders { checks, .. } => checks[focus] = !checks[focus],
+                    Page::Review { config, .. } if config.can_sync_existing_read() => {
+                        config.sync_existing_read = !config.sync_existing_read;
                     }
-                }
+                    _ => (),
+                },
                 Key::Char('l' | 'L') if matches!(page, Page::Review { .. }) => {
                     return Ok(Choice::Focused(0));
                 }
@@ -906,6 +978,8 @@ mod tests {
             width: 35,
             height: 15,
         };
+        let mut config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        config.initial_import = crate::config::InitialImport::Unread;
         let counts = [
             ("받은메일함", 14, 12),
             ("한글 이름이 화면보다 훨씬 긴 개인 메일함입니다", 7, 7),
@@ -928,7 +1002,14 @@ mod tests {
                     .iter()
                     .any(|line| line.contains("메일함") && line.contains("198통"))
             );
-            let size = layout.review(&mut lines, &counts, "PostNaru", 1, None, &mut offset);
+            let size = layout.review(
+                &mut lines,
+                &counts,
+                &config,
+                1,
+                &ReviewField::Buttons,
+                &mut offset,
+            );
             assert!(lines.len() < layout.height);
             assert!(
                 lines
@@ -941,6 +1022,12 @@ mod tests {
                     .any(|line| line.contains("합계") && line.contains("24통"))
             );
             assert!(lines.iter().any(|line| line.contains("› 취소")));
+            assert!(
+                lines
+                    .iter()
+                    .any(|line| line.contains("Gmail 읽음 → 네이버")
+                        && line.contains("꺼짐 [Space]"))
+            );
             assert!(lines.iter().any(|line| line.contains("범위 대상 26통")));
             assert!(lines.iter().any(|line| line.contains("이력 제외 2통")));
             assert!(lines.iter().any(|line| line.contains("] 다음")));
@@ -961,9 +1048,9 @@ mod tests {
         layout.review(
             &mut lines,
             &counts,
-            "PostNaru",
+            &config,
             1,
-            Some(&field),
+            &ReviewField::Label(field),
             &mut offset,
         );
         assert!(lines.len() < layout.height);

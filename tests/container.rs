@@ -19,6 +19,7 @@ fn config() -> postnaru::config::Config {
         max_copies_per_cycle: 1,
         max_message_bytes: 25000000,
         initial_import: Default::default(),
+        sync_existing_read: false,
     }
 }
 

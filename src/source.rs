@@ -363,11 +363,7 @@ async fn verified_seen<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     }
     if !mail.seen {
         // UID, content and receive time were checked on this connection; never reconnect here.
-        let _: Vec<_> = s
-            .uid_store(uid.to_string(), "+FLAGS.SILENT (\\Seen)")
-            .await
-            .map_err(imap_error)?
-            .try_collect()
+        s.run_command_and_check_ok(format!("UID STORE {uid} +FLAGS.SILENT (\\Seen)"))
             .await
             .map_err(imap_error)?;
     }
@@ -650,6 +646,23 @@ mod tests {
             )
             .await
             .unwrap();
+            drop(s);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn rejected_or_interrupted_seen_store_is_not_counted_as_success() {
+        let raw = include_bytes!("../tests/fixtures/korean-multipart.eml");
+        for (reply, expected) in [(Some("NO read only"), "imap-rejected"), (None, "network")] {
+            let mut script = vec![login(), selection("SELECT", 0)];
+            script.extend(fetches(raw, ""));
+            script.push(("UID STORE 7 +FLAGS.SILENT (\\Seen)".into(), vec![]));
+            let (mut s, task) = session_ending(script, reply).await;
+            assert_eq!(
+                verified_seen(&mut s, "INBOX", 0, 7, &hash(raw), INTERNAL_DATE, 25_000_000).await,
+                Err(Error(expected))
+            );
             drop(s);
             task.await.unwrap();
         }

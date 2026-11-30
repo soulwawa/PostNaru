@@ -257,6 +257,9 @@ pub async fn first_start<S: Source>(
     screen.status(&[], "네이버 메일함을 확인하고 있습니다…")?;
     let names = engine::selected_folders(source, config).await?;
     let mut selected = config.clone();
+    if let Some(state) = &history {
+        selected.sync_existing_read = state.sync_existing_read()?;
+    }
     selected.folders.clone_from(&names);
     // The operator chooses individual mailboxes, including when all current ones are chosen.
     selected.smart_folders = false;

@@ -290,6 +290,14 @@ pub(crate) async fn activate_with_preview<S: Source>(
             .map_err(|_| Error("initial-import-invalid"))?;
         state.set("onboarding_import", &mode)?;
         state.save_folder_selection(&config.folders)?;
+        state.set(
+            "sync_existing_read",
+            if config.can_sync_existing_read() && config.sync_existing_read {
+                "1"
+            } else {
+                "0"
+            },
+        )?;
     } else if config.smart_folders {
         state.set("smart_folders", "1")?;
     }
@@ -692,7 +700,9 @@ async fn copy<S: Source, D: Destination>(
         {
             return Err(Error("existing-original-mismatch"));
         }
-        state.reserve_link(job.id, &found.id, found.seen, name)?;
+        // For an opted-in unread source, a fresh seen observation after linking queues the normal verified read event.
+        let baseline_seen = found.seen && (mail.seen || !state.sync_existing_read()?);
+        state.reserve_link(job.id, &found.id, baseline_seen, name)?;
         Some((found.id, name.map(str::to_owned)))
     } else {
         None

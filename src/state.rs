@@ -544,18 +544,21 @@ impl State {
                 row.get(0)
             })?)
     }
+    pub(crate) fn sync_existing_read(&self) -> Result<bool> {
+        Ok(self.get("sync_existing_read")?.as_deref() == Some("1"))
+    }
     pub(crate) fn reserve_link(
         &self,
         id: i64,
         gmail_id: &str,
-        seen: bool,
+        baseline_seen: bool,
         label: Option<&str>,
     ) -> Result<()> {
         // Commit the stable destination and its read baseline before the first label write.
         let changed = self.db.execute(
             "UPDATE copies SET stage='linking',gmail_id=?2,last_seen=?3,gmail_label=?4,retry_at=0,error=NULL
              WHERE id=?1 AND gmail_id IS NULL AND NOT EXISTS (SELECT 1 FROM copies WHERE gmail_id=?2)",
-            params![id, gmail_id, seen, label],
+            params![id, gmail_id, baseline_seen, label],
         )?;
         if changed != 1 {
             return Err(Error("existing-already-linked"));

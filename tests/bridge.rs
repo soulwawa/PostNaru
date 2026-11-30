@@ -293,6 +293,7 @@ impl Rig {
             max_copies_per_cycle: 25,
             max_message_bytes: 25_000_000,
             initial_import: Default::default(),
+            sync_existing_read: false,
         };
         state::prepare_dir(&config.state_dir).unwrap();
         let state = State::create(&config.state_dir, &config).unwrap();
@@ -1113,6 +1114,135 @@ async fn resumes_historical_imap_backlog_and_links_existing_originals_without_ap
         (0, 0, 1, 0)
     );
     assert_eq!(r.source.writes, [("INBOX".to_owned(), 2)]);
+}
+
+#[tokio::test]
+async fn onboarding_can_apply_existing_gmail_reads_once_to_the_matching_unread_sources() {
+    let now = postnaru::now();
+    for enabled in [false, true] {
+        let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+        // Include a Naver message already read and one with no Gmail original.
+        r.config.initial_import = InitialImport::Count(21);
+        for uid in 1..=21 {
+            let mut item = mail(uid == 20, now - 100 + uid);
+            item.raw = std::str::from_utf8(MIME)
+                .unwrap()
+                .replace("repeated@", &format!("receipt-{uid}@"))
+                .into_bytes();
+            if uid <= 20 {
+                r.gmail
+                    .existing(&format!("prior{uid}"), &item.raw, uid <= 5 || uid == 20);
+            }
+            r.source.add("INBOX", item);
+        }
+        r.source.folders.get_mut("INBOX").unwrap().0 = 0;
+        let edit = if enabled { " " } else { "" };
+        let (result, screen) = r.first_start(&format!("\n\n\n{edit}→\n")).await;
+        result.unwrap();
+        assert!(screen.contains("Gmail에서 이미 읽은 메일도 네이버에서 읽음으로 표시"));
+        assert!(screen.contains("꺼짐 [Space]"));
+        assert_eq!(screen.contains("켜짐 [Space]"), enabled);
+        assert!(r.source.writes.is_empty());
+        r.reopen();
+        let report = r.cycle(now + 1).await.unwrap();
+        let expected_reads = if enabled { 5 } else { 0 };
+        assert_eq!(
+            (
+                report.linked,
+                report.copied,
+                report.read_events,
+                report.problems
+            ),
+            (20, 1, expected_reads, 0)
+        );
+        let expected: Vec<_> = (1..=expected_reads as u32)
+            .map(|uid| ("INBOX".to_owned(), uid))
+            .collect();
+        let mut writes = r.source.writes.clone();
+        writes.sort();
+        assert_eq!(writes, expected);
+        // A user's later unread choice on Naver must survive a restart.
+        r.source.mail.get_mut(&("INBOX".into(), 1)).unwrap().seen = false;
+        r.reopen();
+        assert_eq!(r.cycle(now + 60).await.unwrap().read_events, 0);
+        assert!(!r.source.mail[&("INBOX".into(), 1)].seen);
+        r.gmail.mail.get_mut("prior6").unwrap().seen = true;
+        assert_eq!(r.cycle(now + 120).await.unwrap().read_events, 1);
+        assert_eq!(r.source.writes.last(), Some(&("INBOX".into(), 6)));
+        assert_eq!(r.gmail.inserts, 1);
+    }
+}
+
+#[tokio::test]
+async fn initial_read_choice_requires_start_and_is_only_offered_for_historical_imap_mail() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    r.source.add("INBOX", mail(false, postnaru::now() - 5));
+    // A fresh wizard can be cancelled even with the checkbox enabled.
+    let (cancel, screen) = r.first_start("\n\n↑↑→q").await;
+    assert_eq!(cancel, Err(Error("onboarding-cancelled")));
+    assert!(screen.contains("켜짐 [Space]"));
+    assert!(r.state.get("sync_existing_read").unwrap().is_none());
+    // Space, Enter, and arrows on the checkbox edit the draft; Esc returns to the buttons.
+    r.first_start("\n\n↑↑→← \n→\x1b→\n").await.0.unwrap();
+    assert_eq!(
+        r.state.get("sync_existing_read").unwrap().as_deref(),
+        Some("1")
+    );
+    State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    let (cancel, reopened) = r.first_start("\n\n q").await;
+    assert!(reopened.contains("켜짐 [Space]"));
+    assert_eq!(cancel, Err(Error("onboarding-cancelled")));
+    assert_eq!(
+        r.state.get("sync_existing_read").unwrap().as_deref(),
+        Some("1")
+    );
+    let (result, new_only) = r.first_start("\n1\n →\n").await;
+    result.unwrap();
+    assert!(!new_only.contains("[Space]"));
+    assert_eq!(
+        r.state.get("sync_existing_read").unwrap().as_deref(),
+        Some("0")
+    );
+    let mut api = Rig::inactive();
+    api.config.initial_import = InitialImport::Unread;
+    let (result, screen) = api.first_start("\n\n →\n").await;
+    result.unwrap();
+    assert!(!screen.contains("[Space]"));
+    assert!(api.source.writes.is_empty());
+}
+
+#[tokio::test]
+async fn initial_read_waits_for_a_completed_link_and_a_current_gmail_read_after_restart() {
+    let now = postnaru::now();
+    for still_read in [false, true] {
+        let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+        r.config.initial_import = InitialImport::Unread;
+        r.source.add("INBOX", mail(false, now - 10));
+        r.gmail.existing("prior", MIME, true);
+        r.first_start("\n\n →\n").await.0.unwrap();
+        r.gmail.label_error = Some(Error("network"));
+        r.cycle(now + 1).await.unwrap();
+        assert_eq!(r.count("copies", "stage='linking' AND gmail_id='prior'"), 1);
+        assert_eq!(r.count("events", "1"), 0);
+        assert!(r.source.writes.is_empty());
+        r.reopen();
+        r.gmail.label_error = None;
+        r.gmail.mail.get_mut("prior").unwrap().seen = still_read;
+        r.source.lost_store = true;
+        let report = r.cycle(now + 4000).await.unwrap();
+        assert_eq!((report.linked, report.read_events), (1, 0));
+        assert_eq!(
+            r.count("events", "stage='uncertain'"),
+            i64::from(still_read)
+        );
+        assert_eq!(r.source.writes.len(), usize::from(still_read));
+        r.source.mail.get_mut(&("INBOX".into(), 1)).unwrap().seen = false;
+        r.reopen();
+        r.cycle(now + 8000).await.unwrap();
+        assert!(!r.source.mail[&("INBOX".into(), 1)].seen);
+        assert_eq!(r.source.writes.len(), usize::from(still_read));
+    }
 }
 
 #[tokio::test]

@@ -118,6 +118,8 @@ pub struct Config {
     pub max_message_bytes: usize,
     #[serde(skip)]
     pub initial_import: InitialImport,
+    #[serde(skip)]
+    pub sync_existing_read: bool,
 }
 
 pub const DEFAULT_GMAIL_LABEL: &str = "PostNaru";
@@ -199,6 +201,10 @@ impl Config {
             .as_deref()
             .unwrap_or(&self.gmail_label);
         (!label.is_empty()).then_some(label)
+    }
+    pub(crate) fn can_sync_existing_read(&self) -> bool {
+        self.gmail_transport == GmailTransport::Imap
+            && self.initial_import != InitialImport::NewOnly
     }
     pub fn display_folder<'a>(&'a self, wire: &'a str) -> &'a str {
         if wire.eq_ignore_ascii_case("INBOX") {
