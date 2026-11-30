@@ -49,6 +49,8 @@ COPY --chmod=0644 THIRD_PARTY_NOTICES.txt LICENSE /usr/share/doc/postnaru/
 RUN chmod 0755 /etc/postnaru /usr/share/doc/postnaru
 USER 10001:10001
 VOLUME ["/state"]
+# SQLite may spill a statement journal to disk when a large queue is rescheduled.
+ENV SQLITE_TMPDIR=/state
 ENTRYPOINT ["postnaru"]
 CMD ["run"]
 HEALTHCHECK --interval=60s --timeout=10s --start-period=120s --retries=3 CMD ["postnaru", "health"]

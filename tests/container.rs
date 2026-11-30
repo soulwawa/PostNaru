@@ -30,6 +30,25 @@ fn dir() -> PathBuf {
 }
 
 #[test]
+#[ignore = "run with a read-only container root and a writable state volume"]
+fn sqlite_can_spill_to_disk() {
+    let db = rusqlite::Connection::open_in_memory().unwrap();
+    // Force temporary pages past the cache even with a small synthetic mailbox.
+    db.execute_batch(
+        "PRAGMA temp_store=FILE;
+         CREATE TEMP TABLE batch(data BLOB NOT NULL);
+         PRAGMA temp.cache_size=8;
+         WITH RECURSIVE mail(n) AS (VALUES(1) UNION ALL SELECT n+1 FROM mail WHERE n<200)
+         INSERT INTO batch SELECT zeroblob(4096) FROM mail;",
+    )
+    .unwrap();
+    let count: u32 = db
+        .query_row("SELECT count(*) FROM batch", [], |row| row.get(0))
+        .unwrap();
+    assert_eq!(count, 200);
+}
+
+#[test]
 #[ignore = "run via compose.test.yaml on a new project-only volume"]
 fn seed() {
     let dir = dir();

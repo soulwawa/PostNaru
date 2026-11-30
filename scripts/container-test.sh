@@ -20,6 +20,7 @@ trap cleanup EXIT
     exit 1
   fi
   [[ "$result" == *'"onboarding-terminal-required"'* ]] || { echo "$result"; exit 1; }
+  "${compose[@]}" run --rm synthetic sqlite_can_spill_to_disk --exact --ignored
   "${compose[@]}" run --rm synthetic seed --exact --ignored
   COMPOSE_FILE="$PWD/compose.test.yaml" COMPOSE_PROJECT_NAME="$project" ./scripts/start.sh
   runtime_id=$("${compose[@]}" ps --quiet bridge)
