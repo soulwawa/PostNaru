@@ -38,7 +38,7 @@ impl std::fmt::Display for QueueProgress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "완료 {}통 · 재시도 {}통 · 보류 {}통 · 대기 {}통",
+            "완료 {}통 · 재확인 {}통 · 보류 {}통 · 처리 대기 {}통",
             self.completed, self.retrying, self.held, self.waiting
         )
     }

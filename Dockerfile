@@ -52,7 +52,7 @@ VOLUME ["/state"]
 # SQLite may spill a statement journal to disk when a large queue is rescheduled.
 ENV SQLITE_TMPDIR=/state
 ENTRYPOINT ["postnaru"]
-CMD ["run"]
+CMD ["run", "--human"]
 HEALTHCHECK --interval=60s --timeout=10s --start-period=120s --retries=3 CMD ["postnaru", "health"]
 
 FROM app AS integration

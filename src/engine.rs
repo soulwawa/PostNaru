@@ -20,9 +20,58 @@ pub struct Report {
     pub recovered: usize,
     pub read_events: usize,
     pub held: usize,
+    #[serde(skip)]
+    pub held_in_spam_or_trash: usize,
+    #[serde(skip)]
+    pub incomplete_checks: usize,
+    #[serde(skip)]
+    pub pending_checks: usize,
     pub problems: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_error: Option<&'static str>,
+}
+
+impl std::fmt::Display for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let actions: Vec<_> = [
+            ("Gmail에 새로 가져옴", self.copied),
+            ("기존 Gmail 메일과 연결", self.linked),
+            ("이전에 보낸 메일의 Gmail 도착 확인", self.recovered),
+            ("네이버에 읽음 반영", self.read_events),
+            ("새로 보류", self.held),
+        ]
+        .into_iter()
+        .filter(|(_, n)| *n > 0)
+        .map(|(action, n)| format!("{action} {n}통"))
+        .collect();
+        if actions.is_empty() {
+            write!(f, "이번 처리 · 새로 처리한 메일이 없습니다.")?;
+        } else {
+            write!(f, "이번 처리 · {}", actions.join(" · "))?;
+        }
+        if self.held_in_spam_or_trash > 0 {
+            write!(
+                f,
+                "\n  보류 사유 · {}통은 Gmail 스팸함 또는 휴지통에서 같은 메일 ID를 찾았습니다.",
+                self.held_in_spam_or_trash
+            )?;
+        }
+        if self.incomplete_checks > 0 {
+            write!(
+                f,
+                "\n  이번에 마치지 못한 확인 {}건",
+                self.incomplete_checks
+            )?;
+        }
+        if self.pending_checks > 0 {
+            write!(
+                f,
+                "\n동기화 기록에 남은 확인 항목 {}건 (이전 기록 포함)",
+                self.pending_checks
+            )?;
+        }
+        Ok(())
+    }
 }
 
 pub async fn check_identity<D: Destination>(dest: &mut D, config: &Config) -> Result<()> {
@@ -415,11 +464,11 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
                     Err(e) => state.set("last_error", e.0)?,
                 }
             }
-            report.problems += 1;
+            report.incomplete_checks += 1;
             continue;
         };
         if folder.blocked {
-            report.problems += 1;
+            report.incomplete_checks += 1;
             continue;
         }
         let result = async {
@@ -464,7 +513,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
                     .execute("UPDATE folders SET blocked=1 WHERE name=?", [name])?;
             }
             state.set("last_error", e.0)?;
-            report.problems += 1;
+            report.incomplete_checks += 1;
             progress(state, &names, Some(e))?;
         } else {
             checked_folders.insert(name.as_str());
@@ -528,6 +577,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
             if e.0 == "existing-mail-in-spam-or-trash" {
                 state.stage(job.id, "held", Some(e.0))?;
                 report.held += 1;
+                report.held_in_spam_or_trash += 1;
                 progress(state, &names, Some(e))?;
                 continue;
             }
@@ -568,7 +618,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
                 report.held += usize::from(next == "held");
             }
             state.retry(&job, e, current_time())?;
-            report.problems += 1;
+            report.incomplete_checks += 1;
             progress(state, &names, Some(e))?;
             if e.blocks_account() {
                 report.account_error = Some(e.0);
@@ -601,7 +651,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
             Err(e) => {
                 let e = e.timeout_at("gmail-read-timeout");
                 state.retry(&job, e, current_time())?;
-                report.problems += 1;
+                report.incomplete_checks += 1;
                 progress(state, &names, Some(e))?;
                 if e.blocks_account() {
                     report.account_error = Some(e.0);
@@ -669,7 +719,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
                     "UPDATE events SET stage=?,error=? WHERE id=?",
                     params![stage, e.0, event_id],
                 )?;
-                report.problems += 1;
+                report.incomplete_checks += 1;
                 progress(state, &names, Some(e))?;
                 if e.blocks_account() {
                     report.account_error = Some(e.0);
@@ -686,7 +736,8 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
               + (SELECT count(*) FROM events JOIN copies ON copies.id=events.copy_id
                  WHERE copies.folder IN (SELECT name FROM scope) AND events.stage IN ('uncertain','held'))",
         [scope], |r| r.get(0))?;
-    report.problems = report.problems.max(unresolved as usize);
+    report.pending_checks = unresolved as usize;
+    report.problems = report.incomplete_checks.max(report.pending_checks);
     if report.problems == 0 {
         state.set("last_success", &current_time().to_string())?;
         state.set("last_error", "")?;

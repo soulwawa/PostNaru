@@ -42,9 +42,18 @@ trap cleanup EXIT
     exit 1
   fi
   [[ "$result" == *'{"error":"instance-locked"}'* ]] || { echo "$result"; exit 1; }
+  for attempt in $(seq 1 15); do
+    runtime_log=$(docker logs "$runtime_id" 2>&1)
+    if [[ "$runtime_log" == *'초 뒤에 다시 시도합니다.'* ]]; then break; fi
+    sleep 1
+  done
   docker stop --timeout 10 "$runtime_id"
   test "$(docker inspect --format '{{.State.ExitCode}}' "$runtime_id")" = 0
-  docker logs "$runtime_id"
+  runtime_log=$(docker logs "$runtime_id" 2>&1)
+  echo "$runtime_log"
+  [[ "$runtime_log" == *'전체 2통 · 완료 1통 · 재확인 0통 · 보류 0통 · 처리 대기 1통'* ]]
+  [[ "$runtime_log" == *'메일 서버에 연결하지 못했습니다.'*'60초 뒤에 다시 시도합니다.'* ]]
+  [[ "$runtime_log" == *'동기화를 중지했습니다.'* && "$runtime_log" != *'{"'* ]]
   "${compose[@]}" run -T --rm --entrypoint postnaru synthetic --config /state/synthetic-config.toml label --off
   "${compose[@]}" run --rm synthetic verify_after_recreation --exact --ignored
 } > >(tee evidence/local-checks/container-checks.txt) 2>&1

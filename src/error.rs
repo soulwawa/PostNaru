@@ -1,4 +1,4 @@
-use std::fmt;
+use std::{borrow::Cow, fmt};
 
 pub type Result<T> = std::result::Result<T, Error>;
 
@@ -41,12 +41,24 @@ impl Error {
             self
         }
     }
-    pub fn progress_message(self) -> &'static str {
-        match self.0 {
-            "authentication" => "계정 인증 실패",
-            "permission" => "계정 접근 권한 부족",
-            "capacity" => "Gmail 저장 용량 부족",
-            "rate-limit" => "계정 요청 한도 도달",
+    pub fn progress_message(self) -> Cow<'static, str> {
+        let message = match self.0 {
+            "authentication" => {
+                "메일 계정에 로그인하지 못했습니다. 계정 주소와 인증 정보를 확인해 주세요."
+            }
+            "permission" => {
+                "메일 서버가 접근을 거부했습니다. 계정의 메일 접근 권한을 확인해 주세요."
+            }
+            "capacity" => "Gmail 저장 공간이 가득 찼습니다.",
+            "rate-limit" => "메일 서버의 요청 한도에 도달했습니다.",
+            "network" => "메일 서버에 연결하지 못했습니다.",
+            "network-timeout" => "메일 서버가 제한 시간 안에 응답하지 않았습니다.",
+            "provider-transient" => "메일 서버에서 일시적인 오류가 발생했습니다.",
+            "tls" => "메일 서버와 보안 연결을 맺지 못했습니다.",
+            "storage-full" => "동기화 기록을 저장할 디스크 공간이 부족합니다.",
+            "state-corrupt" => "저장된 동기화 기록이 손상되었습니다.",
+            "state-write-or-read-failed" => "동기화 기록을 읽거나 저장할 수 없습니다.",
+            "instance-locked" => "같은 동기화 기록을 사용하는 작업이 이미 실행 중입니다.",
             "gmail-original-search-timeout" => "Gmail 기존 메일 검색 시간 초과",
             "gmail-label-timeout" => "Gmail 라벨 확인 시간 초과",
             "gmail-recovery-timeout" => "이전 Gmail 전송 결과 조회 시간 초과",
@@ -57,9 +69,26 @@ impl Error {
             "naver-read-timeout" => "네이버 읽음 반영 응답 시간 초과",
             "gmail-account-check-timeout" => "Gmail 계정 연결 시간 초과",
             "naver-mailbox-timeout" => "네이버 메일함 조회 시간 초과",
-            "existing-mail-in-spam-or-trash" => "Gmail 스팸함·휴지통에서 발견해 이 메일만 보류",
-            code => code,
-        }
+            "existing-mail-in-spam-or-trash" => {
+                "Gmail 스팸함 또는 휴지통에서 같은 메일 ID를 찾아 이 메일만 보류합니다."
+            }
+            "existing-original-mismatch" => {
+                "같은 메일 ID로 찾은 Gmail 메일의 내용이 네이버 원문과 다릅니다."
+            }
+            "existing-multiple-matches" => {
+                "Gmail에 같은 메일 ID가 여러 개 있어 어느 메일과 연결할지 확인할 수 없습니다."
+            }
+            "copy-outcome-unknown" => {
+                "이전에 보낸 메일이 Gmail에 도착했는지 아직 확인할 수 없습니다."
+            }
+            "uidvalidity-changed" | "uidnext-regressed" => {
+                "네이버 메일함의 메일 번호가 바뀌어 기존 기록과 대조할 수 없습니다."
+            }
+            "source-missing" => "네이버 메일함에서 원본 메일을 찾을 수 없습니다.",
+            "source-content-changed" => "네이버 원본 메일이 이전에 확인한 기록과 다릅니다.",
+            code => return format!("메일 처리 중 오류가 발생했습니다 (오류 코드 {code}).").into(),
+        };
+        message.into()
     }
     pub fn blocks_account(self) -> bool {
         matches!(

@@ -1420,7 +1420,7 @@ async fn discarded_original_holds_only_its_receipt_even_after_an_explicit_retry(
     assert_eq!((report.copied, report.held, report.problems), (1, 1, 0));
     assert_eq!(
         progress.last().unwrap().0,
-        "완료 1통 · 재시도 0통 · 보류 1통 · 대기 0통"
+        "완료 1통 · 재확인 0통 · 보류 1통 · 처리 대기 0통"
     );
     assert!(
         progress
@@ -1435,6 +1435,52 @@ async fn discarded_original_holds_only_its_receipt_even_after_an_explicit_retry(
     assert!(r.gmail.linked_labels.is_empty());
     assert!(r.source.writes.is_empty());
     assert_eq!(r.gmail.inserts, 1);
+}
+
+#[tokio::test]
+async fn cycle_summary_distinguishes_new_holds_from_older_holds_and_outstanding_checks() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    for n in 1..=34 {
+        let mut message = mail(false, START - n);
+        message.raw = format!("Message-ID: <{n}@example.invalid>\r\n\r\nTest\r\n").into_bytes();
+        if n > 9 {
+            let id = format!("discarded-{n}");
+            r.gmail.existing(&id, &message.raw, false);
+            r.gmail.mail.get_mut(&id).unwrap().trash = true;
+        }
+        r.source.add("INBOX", message);
+    }
+    r.activate(START).await.unwrap();
+    r.state
+        .db
+        .execute(
+            "UPDATE copies SET stage='held',error='existing-mail-in-spam-or-trash' WHERE uid<=2",
+            [],
+        )
+        .unwrap();
+    r.state.db.execute(
+        "UPDATE copies SET error='network-timeout',attempts=1,retry_at=? WHERE uid BETWEEN 3 AND 9",
+        [START + 600],
+    ).unwrap();
+
+    let report = r.cycle(START + 1).await.unwrap();
+    assert_eq!(
+        report.to_string(),
+        "이번 처리 · 새로 보류 25통\n  보류 사유 · 25통은 Gmail 스팸함 또는 휴지통에서 같은 메일 ID를 찾았습니다.\n동기화 기록에 남은 확인 항목 7건 (이전 기록 포함)"
+    );
+    assert_eq!(
+        serde_json::to_value(&report).unwrap(),
+        serde_json::json!({"copied":0,"linked":0,"recovered":0,"read_events":0,"held":25,"problems":7})
+    );
+    let overall = r.state.queue_progress(&r.config.folders).unwrap();
+    assert_eq!((overall.held, overall.retrying), (27, 7));
+    assert_eq!(
+        r.cycle(START + 2).await.unwrap().to_string(),
+        "이번 처리 · 새로 처리한 메일이 없습니다.\n동기화 기록에 남은 확인 항목 7건 (이전 기록 포함)"
+    );
+    assert_eq!(r.gmail.inserts, 0);
+    assert!(r.source.writes.is_empty());
 }
 
 #[tokio::test]
@@ -1488,6 +1534,10 @@ async fn one_existing_gmail_message_cannot_be_bound_to_two_naver_receipts() {
     r.activate(START).await.unwrap();
     let report = r.cycle(START + 1).await.unwrap();
     assert_eq!((report.linked, report.problems, r.gmail.inserts), (1, 1, 0));
+    assert_eq!(
+        report.to_string(),
+        "이번 처리 · 기존 Gmail 메일과 연결 1통 · 새로 보류 1통\n  이번에 마치지 못한 확인 1건\n동기화 기록에 남은 확인 항목 1건 (이전 기록 포함)"
+    );
     assert_eq!(
         r.count("copies", "stage='held' AND error='existing-already-linked'"),
         1

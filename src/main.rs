@@ -52,7 +52,11 @@ enum Command {
         max_copies: Option<usize>,
     },
     /// Poll until SIGTERM/SIGINT (remote writes).
-    Run,
+    Run {
+        /// 터미널 없이 실행할 때도 동기화 로그를 한국어로 표시합니다.
+        #[arg(long)]
+        human: bool,
+    },
     /// Read local counts, errors, process lock and last success.
     Status,
     /// Check recent successful sync; --liveness checks only the process lock.
@@ -79,7 +83,10 @@ enum Command {
 
 #[tokio::main]
 async fn main() {
-    if let Err(error) = execute(Cli::parse()).await {
+    let cli = Cli::parse();
+    let human_logs =
+        matches!(cli.command, Command::Run { human } if human || std::io::stdout().is_terminal());
+    if let Err(error) = execute(cli, human_logs).await {
         if error.0 == "onboarding-cancelled" {
             eprintln!("시작을 취소했습니다.");
             std::process::exit(130);
@@ -87,12 +94,16 @@ async fn main() {
         if error.0 == "onboarding-terminal-required" {
             eprintln!("첫 연동은 터미널에서 ./scripts/start.sh 를 실행해 선택하고 시작하세요.");
         }
-        eprintln!("{{\"error\":\"{}\"}}", error.0);
+        if human_logs {
+            eprintln!("동기화가 중지되었습니다. {}", error.progress_message());
+        } else {
+            eprintln!("{{\"error\":\"{}\"}}", error.0);
+        }
         std::process::exit(1);
     }
 }
 
-async fn execute(cli: Cli) -> Result<()> {
+async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
     if let Command::Authorize {
         client_file,
         output,
@@ -307,7 +318,7 @@ async fn execute(cli: Cli) -> Result<()> {
             println!("{{\"backup\":\"saved\"}}");
             Ok(())
         }
-        Command::Once { .. } | Command::Run => {
+        Command::Once { .. } | Command::Run { .. } => {
             state::prepare_dir(&config.state_dir)?;
             let _lock = state::lock(&config.state_dir)?;
             let mut state = State::open(&config.state_dir, &config, false)?;
@@ -336,9 +347,20 @@ async fn execute(cli: Cli) -> Result<()> {
             tokio::pin!(shutdown);
             let mut failures = 0;
             let mut last_progress = None;
+            let mut last_issue = None;
             let mut show_progress = |state: &State, folders: &[String], issue: Option<Error>| {
                 let counts = state.queue_progress(folders)?;
-                if let Some(e) = issue {
+                if human_logs {
+                    if last_progress != Some(counts) {
+                        let total =
+                            counts.completed + counts.retrying + counts.held + counts.waiting;
+                        println!("전체 {total}통 · {counts}");
+                    }
+                    if let Some(e) = issue.filter(|e| Some(*e) != last_issue) {
+                        println!("  {}", e.progress_message());
+                    }
+                    last_issue = issue;
+                } else if let Some(e) = issue {
                     println!("{} · {}", counts, e.progress_message());
                 } else if last_progress != Some(counts) {
                     println!("{counts}");
@@ -361,10 +383,15 @@ async fn execute(cli: Cli) -> Result<()> {
                     _ = &mut shutdown => break,
                 };
                 let result = result.and_then(|report| {
-                    println!(
-                        "{}",
-                        serde_json::to_string(&report).map_err(|_| Error("report-serialize"))?
-                    );
+                    if human_logs {
+                        println!("{report}");
+                    } else {
+                        println!(
+                            "{}",
+                            serde_json::to_string(&report)
+                                .map_err(|_| Error("report-serialize"))?
+                        );
+                    }
                     match report.account_error {
                         Some(code) => Err(Error(code)),
                         None => Ok(()),
@@ -373,6 +400,9 @@ async fn execute(cli: Cli) -> Result<()> {
                 let delay = match result {
                     Ok(()) => {
                         failures = 0;
+                        if human_logs {
+                            println!("{}초 뒤에 다음 메일을 확인합니다.", config.poll_seconds);
+                        }
                         config.poll_seconds
                     }
                     Err(e) => {
@@ -380,15 +410,25 @@ async fn execute(cli: Cli) -> Result<()> {
                             return Err(e);
                         }
                         state.set("last_error", e.0)?;
-                        eprintln!("이번 동기화 주기를 중단했습니다 · {}", e.progress_message());
-                        eprintln!("{{\"cycle_error\":\"{}\"}}", e.0);
                         failures += 1;
-                        e.delay(failures).max(config.poll_seconds as i64) as u64
+                        let delay = e.delay(failures).max(config.poll_seconds as i64) as u64;
+                        if human_logs {
+                            eprintln!("이번 확인을 마치지 못했습니다. {}", e.progress_message());
+                            eprintln!("{delay}초 뒤에 다시 시도합니다.");
+                        } else {
+                            eprintln!("이번 동기화 주기를 중단했습니다 · {}", e.progress_message());
+                            eprintln!("{{\"cycle_error\":\"{}\"}}", e.0);
+                        }
+                        delay
                     }
                 };
                 tokio::select! {_=tokio::time::sleep(Duration::from_secs(delay))=>{}, _=&mut shutdown=>break}
             }
-            println!("{{\"process\":\"stopped\"}}");
+            if human_logs {
+                println!("동기화를 중지했습니다.");
+            } else {
+                println!("{{\"process\":\"stopped\"}}");
+            }
             Ok(())
         }
         Command::Authorize { .. } => unreachable!(),

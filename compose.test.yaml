@@ -22,7 +22,7 @@ services:
       service: synthetic
     profiles: [live]
     entrypoint: [postnaru, --config, /state/synthetic-config.toml]
-    command: [run]
+    command: [run, --human]
     restart: "${POSTNARU_RESTART:-no}"
 volumes:
   synthetic-state:
