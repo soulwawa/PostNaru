@@ -188,14 +188,28 @@ impl State {
         Ok((state.get("active")?.as_deref() == Some("setup")).then_some(state))
     }
 
-    /// The caller holds the instance lock. Keep all queue entries until the new plan is confirmed.
+    /// The caller holds the instance lock. Reset preferences without touching delivery receipts.
     pub fn reset_onboarding(dir: &Path, config: &Config) -> Result<()> {
-        if Self::already_active(dir, config)? {
-            Self::open(dir, config, false)?.set("active", "setup")
+        let mut state = if Self::already_active(dir, config)? {
+            Self::open(dir, config, false)?
+        } else if dir.join("postnaru.db").try_exists()? {
+            // An older reset may already be awaiting confirmation with its preferences intact.
+            let state = Self::open_checked(dir, config, OpenMode::RetryActivation)?;
+            if state.get("active")?.as_deref() != Some("setup") {
+                return Ok(());
+            }
+            state
         } else {
-            Self::setup_history(dir, config)?;
-            Ok(())
-        }
+            return Ok(());
+        };
+        let tx = state.db.transaction()?;
+        tx.execute(
+            "DELETE FROM meta WHERE key IN ('onboarding_folders','onboarding_import','smart_folders','gmail_label','sync_existing_read')",
+            [],
+        )?;
+        tx.execute("UPDATE meta SET value='setup' WHERE key='active'", [])?;
+        tx.commit()?;
+        Ok(())
     }
 
     /// Only a valid active volume may skip the explicit first-start activation.
@@ -310,14 +324,17 @@ impl State {
         Ok(())
     }
     pub fn copy_label(&self, config: &Config) -> Result<String> {
-        let label = match self.get("gmail_label")? {
-            Some(saved) => saved,
-            // New activations always save a choice. Only older volumes reach this fallback.
-            None => match std::env::var("GMAIL_LABEL") {
+        let label = if self.get("active")?.as_deref() == Some("setup") {
+            config.copy_label().unwrap_or("").into()
+        } else if let Some(saved) = self.get("gmail_label")? {
+            saved
+        } else {
+            // Older active installations may still need to migrate their original label.
+            match std::env::var("GMAIL_LABEL") {
                 Ok(legacy) => legacy,
                 Err(std::env::VarError::NotPresent) => config.copy_label().unwrap_or("").into(),
                 Err(std::env::VarError::NotUnicode(_)) => return Err(Error("gmail-label-invalid")),
-            },
+            }
         };
         config.validate_label(&label)?;
         Ok(label)

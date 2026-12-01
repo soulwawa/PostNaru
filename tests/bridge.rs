@@ -313,6 +313,9 @@ impl Rig {
         engine::activate(&self.state, &mut self.source, &self.config, time).await
     }
     async fn first_start(&mut self, answers: &str) -> (Result<()>, String) {
+        self.wizard(answers, false).await
+    }
+    async fn wizard(&mut self, answers: &str, edit_saved: bool) -> (Result<()>, String) {
         let mut screen = Vec::new();
         let mut keys = answers.chars().map(|c| match c {
             '\n' => console::Key::Enter,
@@ -325,13 +328,25 @@ impl Rig {
             '\x7f' => console::Key::Backspace,
             _ => console::Key::Char(c),
         });
-        let result = postnaru::onboarding::first_start(
-            &mut self.source,
-            &self.config,
-            &mut || keys.next().ok_or(std::io::ErrorKind::UnexpectedEof.into()),
-            &mut screen,
-        )
-        .await;
+        let mut read = || keys.next().ok_or(std::io::ErrorKind::UnexpectedEof.into());
+        let result = if edit_saved {
+            postnaru::onboarding::configure(
+                &mut self.source,
+                &self.config,
+                Some(&self.state),
+                &mut read,
+                &mut screen,
+            )
+            .await
+        } else {
+            postnaru::onboarding::first_start(
+                &mut self.source,
+                &self.config,
+                &mut read,
+                &mut screen,
+            )
+            .await
+        };
         // Compare the text on each row independently of terminal column padding.
         let text = String::from_utf8(screen).unwrap();
         let rows = text
@@ -1194,13 +1209,11 @@ async fn initial_read_choice_requires_start_and_is_only_offered_for_historical_i
         Some("1")
     );
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
-    let (cancel, reopened) = r.first_start("\n\n q").await;
-    assert!(reopened.contains("켜짐 [Space]"));
+    let (cancel, reopened) = r.first_start("\n\nq").await;
+    assert!(reopened.contains("꺼짐 [Space]"));
+    assert!(!reopened.contains("켜짐 [Space]"));
     assert_eq!(cancel, Err(Error("onboarding-cancelled")));
-    assert_eq!(
-        r.state.get("sync_existing_read").unwrap().as_deref(),
-        Some("1")
-    );
+    assert!(r.state.get("sync_existing_read").unwrap().is_none());
     let (result, new_only) = r.first_start("\n1\n →\n").await;
     result.unwrap();
     assert!(!new_only.contains("[Space]"));
@@ -1309,9 +1322,8 @@ async fn reconfiguration_counts_reserved_links_once_and_finishes_them_even_outsi
         r.state.db.execute("UPDATE copies SET stage='linking',digest=?,gmail_id=?,gmail_label='Custom' WHERE uid=?",
             rusqlite::params![hash(&item.raw), gmail_id, uid]).unwrap();
     }
-    State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
     r.config.initial_import = InitialImport::Count(1);
-    let (cancel, preview) = r.first_start("\n\nq").await;
+    let (cancel, preview) = r.wizard("\n\nq", true).await;
     assert_eq!(cancel, Err(Error("onboarding-cancelled")));
     for value in [
         "선택 1/2개",
@@ -1327,6 +1339,34 @@ async fn reconfiguration_counts_reserved_links_once_and_finishes_them_even_outsi
         assert!(preview.contains(value), "{value}");
     }
     assert_eq!(r.count("copies", "stage='pending'"), 1);
+    // Older versions already marked the volume for setup but retained every choice.
+    r.state.set("active", "setup").unwrap();
+    r.state.set("smart_folders", "1").unwrap();
+    for _ in 0..2 {
+        State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    }
+    for key in [
+        "onboarding_folders",
+        "onboarding_import",
+        "gmail_label",
+        "sync_existing_read",
+        "smart_folders",
+    ] {
+        assert!(r.state.get(key).unwrap().is_none(), "{key}");
+    }
+    let (cancel, defaults) = r.first_start("\n\n\nq").await;
+    assert_eq!(cancel, Err(Error("onboarding-cancelled")));
+    for value in [
+        "선택 2/2개",
+        "최근 1통",
+        "Gmail 라벨 PostNaru",
+        "꺼짐 [Space]",
+    ] {
+        assert!(defaults.contains(value), "{value}");
+    }
+    assert!(!defaults.contains("Gmail 라벨 Custom"));
+    assert_eq!(r.state.get("active").unwrap().as_deref(), Some("setup"));
+    assert_eq!(r.count("copies", "stage='pending'"), 1);
     let (result, preview) = r.first_start("\n1\n→\n").await;
     result.unwrap();
     assert!(preview.contains("이번에 처리할 메일 합계 2통"));
@@ -1335,6 +1375,12 @@ async fn reconfiguration_counts_reserved_links_once_and_finishes_them_even_outsi
     let report = r.cycle(now + 10).await.unwrap();
     assert_eq!((report.linked, report.problems, r.gmail.inserts), (2, 0, 0));
     assert_eq!(r.gmail.linked_labels.len(), 2);
+    assert!(
+        r.gmail
+            .linked_labels
+            .values()
+            .all(|label| label == "Custom")
+    );
     assert!(r.source.writes.is_empty());
 }
 

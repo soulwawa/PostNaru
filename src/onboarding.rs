@@ -297,7 +297,12 @@ pub async fn configure<S: Source>(
     let mut names = engine::selected_folders(source, config).await?;
     let mut selected = config.clone();
     selected.folders.clone_from(&names);
-    if let Some(state) = history {
+    // An explicit reset still uses receipts for the preview. Only an active edit loads old choices.
+    let saved_settings = match history {
+        Some(state) if state.get("active")?.as_deref() == Some("1") => Some(state),
+        _ => None,
+    };
+    if let Some(state) = saved_settings {
         selected.sync_existing_read = state.sync_existing_read()?;
         selected.gmail_label_override = Some(state.copy_label(config)?);
         if let Some(saved) = state.get("onboarding_import")? {
@@ -393,9 +398,7 @@ pub async fn configure<S: Source>(
                     &completed,
                     &format!("처리할 메일 {planned}통과 선택한 설정을 다시 확인하고 있습니다…"),
                 )?;
-                let state = if let Some(state) = history
-                    && state.get("active")?.as_deref() == Some("1")
-                {
+                let state = if saved_settings.is_some() {
                     State::open(&config.state_dir, config, false)?
                 } else {
                     State::for_activation(&config.state_dir, config)?

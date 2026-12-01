@@ -35,7 +35,7 @@ enum Command {
     },
     /// Explicitly establish a boundary for a newly allowlisted folder.
     AddFolder { name: String },
-    /// Reopen the first-start wizard on the next start. Preserves dispatched mail history.
+    /// Clear saved onboarding choices and reopen the wizard with the installation defaults. Keeps mail history.
     ResetOnboarding,
     /// Show or change the label used for future mail, without connecting to either account.
     Label {
@@ -241,7 +241,9 @@ async fn execute(cli: Cli) -> Result<()> {
             state::prepare_dir(&config.state_dir)?;
             let _lock = state::lock(&config.state_dir)?;
             State::reset_onboarding(&config.state_dir, &config)?;
-            println!("다음 시작 시 온보딩을 엽니다. 기존 전송 기록을 보존했습니다.");
+            println!(
+                "온보딩 설정을 초기화했습니다. 다음 시작 시 기본값으로 열립니다. 메일별 연동 이력은 보존했습니다."
+            );
             Ok(())
         }
         Command::Label { name, off, default } => {

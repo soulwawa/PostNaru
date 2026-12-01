@@ -36,6 +36,8 @@ GMAIL_APP_PASSWORD=''
 
 시작하면 터미널에 완료·재시도·보류·대기 통수가 표시됩니다. `Ctrl+C`로 진행 화면을 닫아도 동기화는 계속됩니다. 동기화를 멈추려면 `docker compose stop bridge`를 실행하세요. 멈춘 뒤 같은 터미널 명령 `./scripts/start.sh`를 실행하면 **이어서 시작**과 **설정 다시 선택**을 고를 수 있습니다. 다시 설정할 때는 이전 메일함·범위·라벨·읽음 설정이 먼저 표시됩니다. Docker가 자동으로 재시작하면 저장한 설정과 이력에서 이어갑니다.
 
+첫 설치 기본값으로 돌아가려면 서비스를 멈춘 뒤 `docker compose run --rm bridge reset-onboarding`을 실행하세요. 다음 `./scripts/start.sh`에서 메일함, 범위, 라벨, 읽음 옵션을 새로 고릅니다. 기본 라벨은 `PostNaru`이고 기존 Gmail 읽음 반영은 꺼짐입니다. 범위는 `.env`의 `INITIAL_IMPORT`가 비어 있으면 **새 메일부터**입니다. 메일별 전송 이력은 보존합니다.
+
 `.env`는 로컬에 평문으로 저장하며 Git과 이미지 빌드에서 제외됩니다. Docker 접근 권한이 있는 사용자는 실행 중인 컨테이너의 환경을 조회할 수 있으므로 실제 계정으로 실행한 `docker inspect`나 `docker compose config` 출력을 공유하지 마세요.
 
 실제 두 계정에서 앱 비밀번호로 로그인해 네이버 전용 폴더의 새 시험 메일 2건을 Gmail에 복사했습니다. 한글 본문과 첨부가 일치했고, Gmail에서 읽은 한 건만 네이버에서도 읽음으로 바뀌었습니다. [검증 범위](docs/verification.md) · [제한된 실제 메일 시험](docs/gmail-imap-test.md) · [이전 Google Cloud 프로젝트 정리](docs/operations.md#이전-google-cloud-프로젝트-정리)

@@ -16,14 +16,18 @@ fn an_active_pre_wizard_label_is_migrated_once_before_connecting() {
     state.set("active", "1").unwrap();
     let path = dir.path().join("config.toml");
     std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
-    for old_value in ["OldLabel", "ignored"] {
-        let result = Command::new(env!("CARGO_BIN_EXE_postnaru"))
-            .arg("--config")
+    let cli = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_postnaru"));
+        cmd.arg("--config")
             .arg(&path)
-            .arg("once")
             .env_clear()
             .env("NAVER_EMAIL", &config.naver_account)
-            .env("GMAIL_EMAIL", &config.gmail_account)
+            .env("GMAIL_EMAIL", &config.gmail_account);
+        cmd
+    };
+    for old_value in ["OldLabel", "ignored"] {
+        let result = cli()
+            .arg("once")
             .env("GMAIL_LABEL", old_value)
             .output()
             .unwrap();
@@ -35,6 +39,18 @@ fn an_active_pre_wizard_label_is_migrated_once_before_connecting() {
             Some("OldLabel")
         );
     }
+    assert!(cli().arg("reset-onboarding").status().unwrap().success());
+    assert!(state.get("gmail_label").unwrap().is_none());
+    let reset_label = cli()
+        .arg("label")
+        .env("GMAIL_LABEL", "OldLabel")
+        .output()
+        .unwrap();
+    assert!(reset_label.status.success());
+    assert_eq!(
+        String::from_utf8(reset_label.stdout).unwrap().trim(),
+        "Gmail 라벨  PostNaru"
+    );
 }
 
 #[test]
