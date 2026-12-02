@@ -27,10 +27,16 @@ trap cleanup EXIT
   test "$(docker inspect --format '{{.HostConfig.RestartPolicy.Name}} {{.HostConfig.NetworkMode}}' "$runtime_id")" = 'unless-stopped none'
   ready=false
   for attempt in $(seq 1 15); do
-    if docker exec "$runtime_id" postnaru --config /state/synthetic-config.toml health --liveness; then ready=true; break; fi
+    if docker exec "$runtime_id" postnaru --config /state/synthetic-config.toml health --liveness &&
+       docker exec "$runtime_id" test -S /state/progress.sock; then ready=true; break; fi
     sleep 1
   done
   test "$ready" = true
+  if result=$(docker exec "$runtime_id" postnaru --config /state/synthetic-config.toml monitor 2>&1); then
+    echo 'ERROR: the interactive monitor must require a terminal'
+    exit 1
+  fi
+  [[ "$result" == *'진행 화면은 터미널에서 열어 주세요.'* ]] || { echo "$result"; exit 1; }
   if result=$(docker exec "$runtime_id" postnaru --config /state/synthetic-config.toml health 2>&1); then
     echo 'ERROR: network-isolated synthetic run must not report synchronization success'
     exit 1
@@ -51,7 +57,7 @@ trap cleanup EXIT
   test "$(docker inspect --format '{{.State.ExitCode}}' "$runtime_id")" = 0
   runtime_log=$(docker logs "$runtime_id" 2>&1)
   echo "$runtime_log"
-  [[ "$runtime_log" == *'전체 2통 · 완료 1통 · 재확인 0통 · 보류 0통 · 처리 대기 1통'* ]]
+  [[ "$runtime_log" == *'전체 2통 · 완료 1통 · 재확인 필요 0통 · 보류 0통 · 처리 대기 1통'* ]]
   [[ "$runtime_log" == *'메일 서버에 연결하지 못했습니다.'*'60초 뒤에 다시 시도합니다.'* ]]
   [[ "$runtime_log" == *'동기화를 중지했습니다.'* && "$runtime_log" != *'{"'* ]]
   "${compose[@]}" run -T --rm --entrypoint postnaru synthetic --config /state/synthetic-config.toml label --off

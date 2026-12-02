@@ -8,6 +8,7 @@ pub mod gmail_imap;
 mod menu;
 pub mod oauth;
 pub mod onboarding;
+pub mod progress;
 pub mod source;
 pub mod state;
 

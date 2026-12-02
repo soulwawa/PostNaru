@@ -1420,7 +1420,7 @@ async fn discarded_original_holds_only_its_receipt_even_after_an_explicit_retry(
     assert_eq!((report.copied, report.held, report.problems), (1, 1, 0));
     assert_eq!(
         progress.last().unwrap().0,
-        "완료 1통 · 재확인 0통 · 보류 1통 · 처리 대기 0통"
+        "완료 1통 · 재확인 필요 0통 · 보류 1통 · 처리 대기 0통"
     );
     assert!(
         progress

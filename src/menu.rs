@@ -181,13 +181,13 @@ pub(crate) enum Page<'a> {
     },
 }
 
-struct Layout {
-    width: usize,
-    height: usize,
+pub(crate) struct Layout {
+    pub(crate) width: usize,
+    pub(crate) height: usize,
 }
 
 impl Layout {
-    fn terminal() -> Self {
+    pub(crate) fn terminal() -> Self {
         let (rows, cols) = Term::stdout().size_checked().unwrap_or((24, 80));
         Self {
             width: usize::from(cols).saturating_sub(3).min(76),
@@ -195,11 +195,11 @@ impl Layout {
         }
     }
 
-    fn clip(&self, text: &str) -> String {
+    pub(crate) fn clip(&self, text: &str) -> String {
         truncate_str(text, self.width, "…").into_owned()
     }
 
-    fn columns(&self, label: &str, value: &str) -> String {
+    pub(crate) fn columns(&self, label: &str, value: &str) -> String {
         let value = truncate_str(value, self.width, "");
         let remaining = self.width.saturating_sub(measure_text_width(&value));
         if remaining < 3 {
@@ -210,7 +210,7 @@ impl Layout {
         format!("{label}{}{value}", " ".repeat(gap))
     }
 
-    fn rule(&self, active: bool) -> String {
+    pub(crate) fn rule(&self, active: bool) -> String {
         if active {
             style("━".repeat(self.width)).cyan().to_string()
         } else {
@@ -218,7 +218,7 @@ impl Layout {
         }
     }
 
-    fn brand(&self) -> Vec<String> {
+    pub(crate) fn brand(&self) -> Vec<String> {
         let mut lines = Vec::new();
         if self.height >= 16 {
             let brand = " PostNaru ";
@@ -276,7 +276,11 @@ impl Layout {
         lines
     }
 
-    fn wrap(&self, groups: impl IntoIterator<Item = impl AsRef<str>>, gap: &str) -> Vec<String> {
+    pub(crate) fn wrap(
+        &self,
+        groups: impl IntoIterator<Item = impl AsRef<str>>,
+        gap: &str,
+    ) -> Vec<String> {
         let mut lines = Vec::new();
         let mut line = String::new();
         for group in groups {

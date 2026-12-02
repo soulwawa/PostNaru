@@ -4,7 +4,7 @@ use postnaru::{
     engine,
     error::{Error, Result},
     gmail::Backend,
-    now, oauth, onboarding,
+    now, oauth, onboarding, progress,
     source::Naver,
     state::{self, State},
 };
@@ -57,6 +57,8 @@ enum Command {
         #[arg(long)]
         human: bool,
     },
+    /// 실행 중인 동기화의 진행 화면을 엽니다.
+    Monitor,
     /// Read local counts, errors, process lock and last success.
     Status,
     /// Check recent successful sync; --liveness checks only the process lock.
@@ -86,7 +88,12 @@ async fn main() {
     let cli = Cli::parse();
     let human_logs =
         matches!(cli.command, Command::Run { human } if human || std::io::stdout().is_terminal());
+    let monitor = matches!(cli.command, Command::Monitor);
     if let Err(error) = execute(cli, human_logs).await {
+        if monitor {
+            eprintln!("{}", error.progress_message());
+            std::process::exit(3);
+        }
         if error.0 == "onboarding-cancelled" {
             eprintln!("시작을 취소했습니다.");
             std::process::exit(130);
@@ -114,6 +121,7 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
     }
     let mut config = Config::load(&cli.config)?;
     match cli.command {
+        Command::Monitor => progress::monitor(&config.state_dir).await,
         Command::CheckConfig => {
             if config.uses_env_credentials() {
                 Naver::new(&config)?;
@@ -348,27 +356,33 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
             let mut failures = 0;
             let mut last_progress = None;
             let mut last_issue = None;
-            let mut show_progress = |state: &State, folders: &[String], issue: Option<Error>| {
-                let counts = state.queue_progress(folders)?;
-                if human_logs {
-                    if last_progress != Some(counts) {
-                        let total =
-                            counts.completed + counts.retrying + counts.held + counts.waiting;
-                        println!("전체 {total}통 · {counts}");
-                    }
-                    if let Some(e) = issue.filter(|e| Some(*e) != last_issue) {
-                        println!("  {}", e.progress_message());
-                    }
-                    last_issue = issue;
-                } else if let Some(e) = issue {
-                    println!("{} · {}", counts, e.progress_message());
-                } else if last_progress != Some(counts) {
-                    println!("{counts}");
-                }
-                last_progress = Some(counts);
-                Ok(())
-            };
+            let feed = progress::Feed::open(&config.state_dir).ok();
             loop {
+                let mut frame = progress::Frame::default();
+                let show_progress = |state: &State, folders: &[String], issue: Option<Error>| {
+                    let counts = state.queue_progress(folders)?;
+                    if let Some(feed) = &feed {
+                        frame.observe(counts, issue);
+                        feed.publish(&frame);
+                    }
+                    if human_logs {
+                        if last_progress != Some(counts) {
+                            let total =
+                                counts.completed + counts.retrying + counts.held + counts.waiting;
+                            println!("전체 {total}통 · {counts}");
+                        }
+                        if let Some(e) = issue.filter(|e| Some(*e) != last_issue) {
+                            println!("  {}", e.progress_message());
+                        }
+                        last_issue = issue;
+                    } else if let Some(e) = issue {
+                        println!("{} · {}", counts, e.progress_message());
+                    } else if last_progress != Some(counts) {
+                        println!("{counts}");
+                    }
+                    last_progress = Some(counts);
+                    Ok(())
+                };
                 let cycle = engine::cycle_with_progress(
                     &mut state,
                     &mut source,
@@ -376,13 +390,14 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                     &config,
                     now(),
                     config.max_copies_per_cycle,
-                    &mut show_progress,
+                    show_progress,
                 );
                 let result = tokio::select! {
                     result = cycle => result,
                     _ = &mut shutdown => break,
                 };
                 let result = result.and_then(|report| {
+                    frame.finish(&report);
                     if human_logs {
                         println!("{report}");
                     } else {
@@ -397,15 +412,16 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                         None => Ok(()),
                     }
                 });
-                let delay = match result {
-                    Ok(()) => {
+                let issue = result.err();
+                let delay = match issue {
+                    None => {
                         failures = 0;
                         if human_logs {
                             println!("{}초 뒤에 다음 메일을 확인합니다.", config.poll_seconds);
                         }
                         config.poll_seconds
                     }
-                    Err(e) => {
+                    Some(e) => {
                         if e.fatal() {
                             return Err(e);
                         }
@@ -422,6 +438,10 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                         delay
                     }
                 };
+                if let Some(feed) = &feed {
+                    frame.wait_until(now().saturating_add(delay as i64), issue);
+                    feed.publish(&frame);
+                }
                 tokio::select! {_=tokio::time::sleep(Duration::from_secs(delay))=>{}, _=&mut shutdown=>break}
             }
             if human_logs {

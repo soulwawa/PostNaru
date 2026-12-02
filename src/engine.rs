@@ -31,19 +31,27 @@ pub struct Report {
     pub account_error: Option<&'static str>,
 }
 
-impl std::fmt::Display for Report {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        let actions: Vec<_> = [
+impl Report {
+    pub(crate) fn mail_actions(&self) -> Vec<String> {
+        [
             ("Gmail에 새로 가져옴", self.copied),
             ("기존 Gmail 메일과 연결", self.linked),
             ("이전에 보낸 메일의 Gmail 도착 확인", self.recovered),
             ("네이버에 읽음 반영", self.read_events),
-            ("새로 보류", self.held),
         ]
         .into_iter()
         .filter(|(_, n)| *n > 0)
         .map(|(action, n)| format!("{action} {n}통"))
-        .collect();
+        .collect()
+    }
+}
+
+impl std::fmt::Display for Report {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut actions = self.mail_actions();
+        if self.held > 0 {
+            actions.push(format!("새로 보류 {}통", self.held));
+        }
         if actions.is_empty() {
             write!(f, "이번 처리 · 새로 처리한 메일이 없습니다.")?;
         } else {
@@ -747,6 +755,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
             report.account_error.unwrap_or("cycle-has-pending-problems"),
         )?;
     }
+    progress(state, &names, None)?;
     Ok(report)
 }
 

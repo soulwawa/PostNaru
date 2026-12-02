@@ -25,6 +25,15 @@ if [ -z "$running" ]; then
   running=$(running_bridge)
 fi
 if [ -t 0 ] && [ -t 1 ] && [ -n "$running" ]; then
+  if [ "${TERM:-}" != dumb ] && docker exec "$running" postnaru monitor --help >/dev/null 2>&1; then
+    set -- -it -e "TERM=${TERM:-xterm}"
+    if [ -n "${NO_COLOR:-}" ]; then set -- "$@" -e NO_COLOR=1; fi
+    if docker exec "$@" "$running" postnaru monitor; then exit 0; else code=$?; fi
+    case "$code" in
+      3) ;; # The display is unavailable. Follow the same daemon's logs.
+      *) exit "$code" ;;
+    esac
+  fi
   since=$(docker inspect --format '{{.State.StartedAt}}' "$running")
   echo '동기화 진행 상황 · Ctrl+C로 이 화면을 닫아도 동기화는 계속됩니다.'
   exec docker logs --tail 25 --since "$since" --follow "$running"
