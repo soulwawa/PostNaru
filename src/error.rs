@@ -84,6 +84,9 @@ impl Error {
             "copy-outcome-unknown" => {
                 "이전에 보낸 메일이 Gmail에 도착했는지 아직 확인할 수 없습니다."
             }
+            "copy-label-unverified" => {
+                "Gmail에서 찾은 메일 1통의 라벨을 확인하지 못했습니다. 재전송 없이 이 메일만 다시 확인합니다."
+            }
             "uidvalidity-changed" | "uidnext-regressed" => {
                 "네이버 메일함의 메일 번호가 바뀌어 기존 기록과 대조할 수 없습니다."
             }

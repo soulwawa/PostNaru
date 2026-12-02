@@ -52,7 +52,7 @@ impl Frame {
             };
             *self.reasons.entry(reason).or_default() += added;
         } else if let Some(e) = issue {
-            self.issue = e.progress_message().into_owned();
+            self.issue = format!("최근 알림 · {}", e.progress_message());
         }
     }
 
@@ -459,6 +459,37 @@ mod tests {
         next.observe(view.counts.unwrap(), None);
         assert_eq!(next.previous_held, 27);
         assert!(next.reasons.is_empty());
+    }
+
+    #[test]
+    fn label_alert_stays_scoped_to_one_message_as_other_mail_completes() {
+        let counts = QueueProgress {
+            completed: 14,
+            retrying: 8,
+            held: 28,
+            waiting: 154,
+        };
+        let mut frame = Frame::default();
+        frame.observe(counts, None);
+        frame.observe(counts, Some(Error("copy-label-unverified")));
+        frame.observe(
+            QueueProgress {
+                completed: 15,
+                waiting: 153,
+                ..counts
+            },
+            None,
+        );
+        for width in [35, 76] {
+            let (rows, _) = frame.lines(&Layout { width, height: 24 }, None, 0);
+            let text = rows.join(" ");
+            assert!(text.contains("최근 알림 · Gmail에서 찾은 메일 1통의 라벨"));
+            assert!(text.contains("재전송 없이 이 메일만 다시 확인합니다."));
+            assert!(text.contains("204통") && text.contains("15통"));
+            assert!(!text.contains("copy-label-unverified"));
+            assert!(rows.iter().all(|line| measure_text_width(line) <= width));
+        }
+        assert!(frame.reasons.is_empty());
     }
 
     #[tokio::test]

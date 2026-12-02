@@ -118,6 +118,7 @@ docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/
 | `incomplete-source-body` | RFC822.SIZE와 받은 바이트 불일치. 원문 복사 없이 대기열에서 재시도 |
 | `imap-missing-uid-metadata` | UIDVALIDITY/UIDNEXT 누락 또는 UIDNEXT 0. 명시적인 UIDVALIDITY 0은 호환 처리하지만, 누락을 0으로 대신하지 않음 |
 | `copy-content-unverified` | Gmail에서 해당 전송의 표식과 원문을 함께 확인하지 못했습니다. IMAP 과거 메일은 다음 조회에서 정확히 일치하는 기존 원본이 발견되면 연결합니다. |
+| `copy-label-unverified` | Gmail에서 메일을 찾았고 지정한 라벨 확인이 남아 있습니다. 해당 메일은 **재확인 필요**에 집계되며 다른 메일은 계속 처리합니다. 전체보관함의 메일에 라벨만 빠졌다면, 그 메일에 당시 지정한 라벨이 붙은 뒤 다음 조회에서 연결을 마칠 수 있습니다. |
 | `state-missing-restore-required`, `state-corrupt`, `activation-incomplete` | 해당 디렉터리를 보존하고 백업/활성화 경계를 조사. 조용한 재초기화 없음 |
 | `instance-locked` | 다른 작업이 실행 중. 잠금 파일 삭제로 우회하지 않음 |
 
