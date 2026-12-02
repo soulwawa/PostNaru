@@ -156,7 +156,7 @@ impl FakeGmail {
     fn existing(&mut self, id: &str, source: &[u8], seen: bool) {
         self.originals.insert(source.to_vec(), id.to_owned());
         self.mail.insert(id.into(), Message {
-            id: id.into(), seen, trash: false,
+            id: id.into(), seen, trash: false, missing_label: false,
             raw: Some([b"Delivered-To: older@example.invalid\r\nX-Forwarded-Encrypted: trace\r\nReceived: trace\r\n".as_slice(), source].concat()),
         });
     }
@@ -192,6 +192,7 @@ impl Destination for FakeGmail {
                 id: id.clone(),
                 seen,
                 trash: false,
+                missing_label: false,
                 raw: Some(raw.to_vec()),
             },
         );
@@ -235,6 +236,24 @@ impl Destination for FakeGmail {
             .get(source)
             .and_then(|id| self.mail.get(id))
             .cloned())
+    }
+    async fn complete_copy_label(&mut self, job: &Job, label: &str) -> Result<()> {
+        let id = job.gmail_id.as_deref().unwrap();
+        let mail = self
+            .mail
+            .get_mut(id)
+            .ok_or(Error("copy-label-outside-inbox"))?;
+        assert!(owned(
+            mail.raw.as_ref().unwrap(),
+            &job.operation,
+            &job.digest
+        ));
+        if let Some(e) = self.label_error {
+            return Err(e);
+        }
+        mail.missing_label = false;
+        self.linked_labels.insert(id.into(), label.into());
+        Ok(())
     }
     async fn label_original(&mut self, id: &str, _: &[u8], label: Option<&str>) -> Result<()> {
         if !self.mail.contains_key(id) {
@@ -667,6 +686,7 @@ async fn explicit_retry_requires_a_complete_empty_lookup_and_is_consumed_before_
                 id: id.into(),
                 seen: false,
                 trash: false,
+                missing_label: false,
                 raw: Some(marked(MIME, &job.operation).unwrap()),
             },
         );
@@ -1804,6 +1824,69 @@ async fn moved_old_mail_and_boundary_second_are_held() {
 }
 
 #[tokio::test]
+async fn interrupted_copy_finishes_only_its_saved_label_after_restart() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.gmail_label_override = Some("Naver".into());
+    r.activate(START).await.unwrap();
+    r.source.add("INBOX", mail(false, START + 1));
+    r.gmail.lose_response = true;
+    r.cycle(START + 2).await.unwrap();
+    r.gmail.mail.get_mut("new1").unwrap().missing_label = true;
+    let t = START + 4000;
+    let scanned = r.cycle(t).await.unwrap();
+    assert_eq!(scanned.recovered, 0);
+    assert_eq!(
+        r.count("copies", "stage='label_pending' AND gmail_id='new1'"),
+        1
+    );
+    r.reopen();
+    r.gmail.label_error = Some(Error("network-timeout"));
+    r.cycle(t + 1).await.unwrap();
+    assert_eq!(
+        r.count(
+            "copies",
+            "stage='label_pending' AND error='gmail-label-timeout'"
+        ),
+        1
+    );
+    r.gmail.label_error = None;
+    r.config.gmail_label_override = Some("Changed".into());
+    assert_eq!(r.cycle(t + 4000).await.unwrap().recovered, 1);
+    assert_eq!(r.gmail.linked_labels["new1"], "Naver");
+    assert_eq!(r.count("copies", "stage='done' AND gmail_id='new1'"), 1);
+    assert_eq!(r.gmail.inserts, 1);
+    assert!(r.source.writes.is_empty());
+}
+
+#[tokio::test]
+async fn marker_only_receipt_never_reserves_a_label_write() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.gmail_label_override = Some("Naver".into());
+    r.activate(START).await.unwrap();
+    r.source.add("INBOX", mail(false, START + 1));
+    r.gmail.lose_response = true;
+    r.cycle(START + 2).await.unwrap();
+    r.gmail.mail.get_mut("new1").unwrap().missing_label = true;
+    r.state
+        .db
+        .execute(
+            "UPDATE copies SET stage='marker_only' WHERE stage='in_flight'",
+            [],
+        )
+        .unwrap();
+    r.cycle(START + 4000).await.unwrap();
+    assert_eq!(
+        r.count(
+            "copies",
+            "stage='marker_only' AND error='copy-label-unverified' AND gmail_id IS NULL"
+        ),
+        1
+    );
+    assert_eq!(r.gmail.inserts, 1);
+    assert!(r.gmail.linked_labels.is_empty());
+}
+
+#[tokio::test]
 async fn lost_insert_response_recovers_without_reinsertion() {
     for (before, after) in [("Original", ""), ("", "NewLabel")] {
         let mut r = Rig::new().await;
@@ -1916,6 +1999,7 @@ async fn zero_or_multiple_recovery_matches_never_resend_or_adopt() {
                 id: id.into(),
                 seen: false,
                 trash: false,
+                missing_label: false,
                 raw: Some(raw.clone()),
             },
         );

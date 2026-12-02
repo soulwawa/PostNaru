@@ -542,9 +542,13 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
         }
         let result = async {
             if unconfirmed || job.stage == "retry_requested" {
-                if recover(state, dest, &job).await? {
-                    report.recovered += 1;
-                    return Ok(());
+                match recover(state, dest, &job).await? {
+                    Recovery::Complete => {
+                        report.recovered += 1;
+                        return Ok(());
+                    }
+                    Recovery::LabelPending => return Ok(()),
+                    Recovery::NotFound => (),
                 }
                 if job.stage == "marker_only"
                     || (unconfirmed && !checked_folders.contains(job.folder.as_str()))
@@ -560,6 +564,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
             }
             match copy(state, source, dest, config, &job, copy_label).await? {
                 CopyOutcome::Inserted => report.copied += 1,
+                CopyOutcome::Recovered => report.recovered += 1,
                 CopyOutcome::Linked => {
                     report.linked += 1;
                     dispatched += usize::from(job.stage == "in_flight");
@@ -739,7 +744,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
     let unresolved: i64 = state.db.query_row(
         "WITH scope(name) AS (SELECT value FROM json_each(?1))
          SELECT (SELECT count(*) FROM copies WHERE folder IN (SELECT name FROM scope)
-                 AND (stage IN ('held','in_flight','marker_only','retry_requested','linking') OR error IS NOT NULL)
+                 AND (stage IN ('held','in_flight','marker_only','retry_requested','linking','label_pending') OR error IS NOT NULL)
                  AND NOT (stage='held' AND error IS 'existing-mail-in-spam-or-trash'))
               + (SELECT count(*) FROM events JOIN copies ON copies.id=events.copy_id
                  WHERE copies.folder IN (SELECT name FROM scope) AND events.stage IN ('uncertain','held'))",
@@ -762,6 +767,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
 enum CopyOutcome {
     Inserted,
     Linked,
+    Recovered,
 }
 
 async fn copy<S: Source, D: Destination>(
@@ -775,6 +781,15 @@ async fn copy<S: Source, D: Destination>(
     let folder = state.folder(&job.folder)?.ok_or(Error("state-corrupt"))?;
     if folder.blocked {
         return Err(Error("uidvalidity-changed"));
+    }
+    if job.stage == "label_pending" {
+        let label = state.job_label(job.id)?.ok_or(Error("state-corrupt"))?;
+        let id = job.gmail_id.as_deref().ok_or(Error("state-corrupt"))?;
+        dest.complete_copy_label(job, &label)
+            .await
+            .map_err(|e| e.timeout_at("gmail-label-timeout"))?;
+        state.finish_copy(job, id)?;
+        return Ok(CopyOutcome::Recovered);
     }
     // Ordinary arrivals after activation keep their own identity, even if an older delivery repeats.
     let historical = config.gmail_transport == GmailTransport::Imap
@@ -850,7 +865,7 @@ async fn copy<S: Source, D: Destination>(
         }
         // For an opted-in unread source, a fresh seen observation after linking queues the normal verified read event.
         let baseline_seen = found.seen && (mail.seen || !state.sync_existing_read()?);
-        state.reserve_link(job.id, &found.id, baseline_seen, name)?;
+        state.reserve_destination(job.id, &found.id, baseline_seen, name, "linking")?;
         Some((found.id, name.map(str::to_owned)))
     } else {
         None
@@ -899,14 +914,20 @@ async fn copy<S: Source, D: Destination>(
     Ok(CopyOutcome::Inserted)
 }
 
-async fn recover<D: Destination>(state: &State, dest: &mut D, job: &Job) -> Result<bool> {
+enum Recovery {
+    NotFound,
+    Complete,
+    LabelPending,
+}
+
+async fn recover<D: Destination>(state: &State, dest: &mut D, job: &Job) -> Result<Recovery> {
     let label = state.job_label(job.id)?;
     let messages = dest
         .reconcile(job, label.as_deref())
         .await
         .map_err(|e| e.timeout_at("gmail-recovery-timeout"))?;
     if messages.is_empty() {
-        return Ok(false);
+        return Ok(Recovery::NotFound);
     }
     if messages.len() != 1 {
         return Err(Error("copy-multiple-matches"));
@@ -919,6 +940,22 @@ async fn recover<D: Destination>(state: &State, dest: &mut D, job: &Job) -> Resu
     {
         return Err(Error("copy-content-unverified"));
     }
+    if message.missing_label {
+        if job.stage == "marker_only" || message.trash {
+            return Err(Error("copy-label-unverified"));
+        }
+        let name = label.as_deref().ok_or(Error("state-corrupt"))?;
+        // Persist the verified Gmail ID before a write. A timeout or restart can
+        // only retry its label, including when this used to be a one-time resend.
+        state.reserve_destination(
+            job.id,
+            &message.id,
+            job.initial_seen,
+            Some(name),
+            "label_pending",
+        )?;
+        return Ok(Recovery::LabelPending);
+    }
     state.finish_copy(job, &message.id)?;
-    Ok(true)
+    Ok(Recovery::Complete)
 }

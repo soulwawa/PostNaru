@@ -121,7 +121,17 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
     }
     let mut config = Config::load(&cli.config)?;
     match cli.command {
-        Command::Monitor => progress::monitor(&config.state_dir).await,
+        Command::Monitor => {
+            let can_stop =
+                std::env::var("POSTNARU_MONITOR_CONTROL").as_deref() == Ok("docker-stop");
+            if let progress::MonitorExit::StopRequested =
+                progress::monitor(&config.state_dir, can_stop).await?
+            {
+                // The launcher owns the Docker connection and the ID of the displayed container.
+                std::process::exit(20);
+            }
+            Ok(())
+        }
         Command::CheckConfig => {
             if config.uses_env_credentials() {
                 Naver::new(&config)?;

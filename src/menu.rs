@@ -11,24 +11,28 @@ pub(crate) enum Choice {
     Back,
 }
 
-fn next_key(read: &mut impl FnMut() -> io::Result<Key>) -> Result<Key> {
-    let mut read_or_cancel = || match read() {
-        Ok(Key::CtrlC | Key::Char('\x04')) => Err(Error("onboarding-cancelled")),
-        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(Error("onboarding-cancelled")),
-        result => Ok(result?),
-    };
-    let key = read_or_cancel()?;
+pub(crate) fn terminal_key(read: &mut impl FnMut() -> io::Result<Key>) -> io::Result<Key> {
+    let key = read()?;
     // In application cursor mode, console returns the SS3 prefix and its final byte separately.
     if matches!(&key, Key::UnknownEscSeq(seq) if seq == &['O']) {
-        return Ok(match read_or_cancel()? {
+        return Ok(match read()? {
             Key::Char('A') => Key::ArrowUp,
             Key::Char('B') => Key::ArrowDown,
             Key::Char('C') => Key::ArrowRight,
             Key::Char('D') => Key::ArrowLeft,
+            key @ (Key::CtrlC | Key::Char('\x04')) => key,
             _ => Key::Unknown,
         });
     }
     Ok(key)
+}
+
+fn next_key(read: &mut impl FnMut() -> io::Result<Key>) -> Result<Key> {
+    match terminal_key(read) {
+        Ok(Key::CtrlC | Key::Char('\x04')) => Err(Error("onboarding-cancelled")),
+        Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => Err(Error("onboarding-cancelled")),
+        result => Ok(result?),
+    }
 }
 
 const STEPS: [&str; 3] = ["메일함 선택", "가져올 범위", "시작 확인"];

@@ -53,13 +53,18 @@ trap cleanup EXIT
     if [[ "$runtime_log" == *'초 뒤에 다시 시도합니다.'* ]]; then break; fi
     sleep 1
   done
-  docker stop --timeout 10 "$runtime_id"
+  COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_FILE="$PWD/compose.test.yaml" COMPOSE_PROJECT_NAME="$project" python3 tests/monitor_pty.py
+  test "$(docker inspect --format '{{.State.Status}} {{.RestartCount}}' "$runtime_id")" = 'exited 0'
   test "$(docker inspect --format '{{.State.ExitCode}}' "$runtime_id")" = 0
   runtime_log=$(docker logs "$runtime_id" 2>&1)
   echo "$runtime_log"
   [[ "$runtime_log" == *'전체 2통 · 완료 1통 · 재확인 필요 0통 · 보류 0통 · 처리 대기 1통'* ]]
   [[ "$runtime_log" == *'메일 서버에 연결하지 못했습니다.'*'60초 뒤에 다시 시도합니다.'* ]]
   [[ "$runtime_log" == *'동기화를 중지했습니다.'* && "$runtime_log" != *'{"'* ]]
+  COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_FILE="$PWD/compose.test.yaml" COMPOSE_PROJECT_NAME="$project" ./scripts/start.sh </dev/null
+  runtime_id=$("${compose[@]}" ps --quiet bridge)
+  docker exec "$runtime_id" postnaru --config /state/synthetic-config.toml health --liveness
+  docker stop --timeout 10 "$runtime_id"
   "${compose[@]}" run -T --rm --entrypoint postnaru synthetic --config /state/synthetic-config.toml label --off
   "${compose[@]}" run --rm synthetic verify_after_recreation --exact --ignored
 } > >(tee evidence/local-checks/container-checks.txt) 2>&1

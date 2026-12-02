@@ -374,7 +374,7 @@ impl State {
                 .map(|(stage, same_source)| (stage.as_str(), *same_source))
             {
                 None | Some(("pending" | "prepared", _)) => InitialCopy::New,
-                Some(("linking", _)) => InitialCopy::Linking,
+                Some(("linking" | "label_pending", _)) => InitialCopy::Linking,
                 Some(("done" | "gone", _)) => InitialCopy::Completed,
                 Some(("held", _)) => InitialCopy::Held,
                 Some(("discarded", _)) => InitialCopy::Discarded,
@@ -391,7 +391,7 @@ impl State {
     pub(crate) fn linking_count(&self, folder: &str) -> Result<usize> {
         Ok(self
             .db
-            .prepare_cached("SELECT count(*) FROM copies WHERE folder=? AND stage='linking'")?
+            .prepare_cached("SELECT count(*) FROM copies WHERE folder=? AND stage IN ('linking','label_pending')")?
             .query_row([folder], |r| r.get::<_, i64>(0))? as usize)
     }
 
@@ -408,7 +408,9 @@ impl State {
             match row.get::<_, String>(0)?.as_str() {
                 "done" | "gone" => counts.completed += n,
                 "held" => counts.held += n,
-                "in_flight" | "marker_only" | "retry_requested" => counts.retrying += n,
+                "in_flight" | "marker_only" | "retry_requested" | "label_pending" => {
+                    counts.retrying += n
+                }
                 "pending" | "prepared" | "linking" if row.get(1)? => counts.retrying += n,
                 "pending" | "prepared" | "linking" => counts.waiting += n,
                 _ => return Err(Error("state-corrupt")),
@@ -555,13 +557,14 @@ impl State {
         let mut jobs = self.jobs("stage IN ('in_flight','marker_only')", now)?;
         for folder in folders {
             jobs.extend(self.query_jobs(
-                "WHERE folder=? AND retry_at<=? AND stage IN ('pending','prepared','retry_requested','linking')
-                 ORDER BY (attempts>0), (stage IN ('pending','retry_requested') AND internal_date IS NOT NULL),id LIMIT ?",
+                "WHERE folder=? AND retry_at<=? AND stage IN ('pending','prepared','retry_requested','linking','label_pending')
+                 ORDER BY (stage<>'label_pending'), (attempts>0), (stage IN ('pending','retry_requested') AND internal_date IS NOT NULL),id LIMIT ?",
                 params![folder, now, i64::try_from(limit).unwrap_or(i64::MAX)],
             )?);
         }
         jobs.sort_by_key(|j| {
             (
+                j.stage != "label_pending",
                 j.attempts > 0,
                 matches!(j.stage.as_str(), "pending" | "retry_requested")
                     && j.internal_date.is_some(),
@@ -621,18 +624,19 @@ impl State {
     pub(crate) fn sync_existing_read(&self) -> Result<bool> {
         Ok(self.get("sync_existing_read")?.as_deref() == Some("1"))
     }
-    pub(crate) fn reserve_link(
+    pub(crate) fn reserve_destination(
         &self,
         id: i64,
         gmail_id: &str,
         baseline_seen: bool,
         label: Option<&str>,
+        stage: &'static str,
     ) -> Result<()> {
         // Commit the stable destination and its read baseline before the first label write.
         let changed = self.db.execute(
-            "UPDATE copies SET stage='linking',gmail_id=?2,last_seen=?3,gmail_label=?4,retry_at=0,error=NULL
+            "UPDATE copies SET stage=?5,gmail_id=?2,last_seen=?3,gmail_label=?4,retry_at=0,error=NULL
              WHERE id=?1 AND gmail_id IS NULL AND NOT EXISTS (SELECT 1 FROM copies WHERE gmail_id=?2)",
-            params![id, gmail_id, baseline_seen, label],
+            params![id, gmail_id, baseline_seen, label, stage],
         )?;
         if changed != 1 {
             return Err(Error("existing-already-linked"));

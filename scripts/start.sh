@@ -26,15 +26,23 @@ if [ -z "$running" ]; then
 fi
 if [ -t 0 ] && [ -t 1 ] && [ -n "$running" ]; then
   if [ "${TERM:-}" != dumb ] && docker exec "$running" postnaru monitor --help >/dev/null 2>&1; then
-    set -- -it -e "TERM=${TERM:-xterm}"
+    set -- -it -e "TERM=${TERM:-xterm}" -e POSTNARU_MONITOR_CONTROL=docker-stop
     if [ -n "${NO_COLOR:-}" ]; then set -- "$@" -e NO_COLOR=1; fi
     if docker exec "$@" "$running" postnaru monitor; then exit 0; else code=$?; fi
     case "$code" in
+      20) # The operator confirmed Stop in this container's monitor.
+        echo '연동을 종료하고 있습니다…'
+        if ! docker stop "$running" >/dev/null; then
+          echo '연동 종료를 확인할 수 없습니다. docker compose ps 로 상태를 확인하세요.' >&2
+          exit 1
+        fi
+        echo '연동을 종료했습니다. ./scripts/start.sh 로 이어서 시작할 수 있습니다.'
+        exit 0 ;;
       3) ;; # The display is unavailable. Follow the same daemon's logs.
       *) exit "$code" ;;
     esac
   fi
   since=$(docker inspect --format '{{.State.StartedAt}}' "$running")
-  echo '동기화 진행 상황 · Ctrl+C로 이 화면을 닫아도 동기화는 계속됩니다.'
+  echo '동기화 진행 상황 · Ctrl+C 화면 닫기 · 연동 종료는 docker compose stop bridge'
   exec docker logs --tail 25 --since "$since" --follow "$running"
 fi

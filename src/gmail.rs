@@ -33,6 +33,8 @@ pub struct Message {
     pub id: String,
     pub seen: bool,
     pub trash: bool,
+    /// Set by IMAP reconciliation when the saved delivery label is still missing.
+    pub missing_label: bool,
     pub raw: Option<Vec<u8>>,
 }
 
@@ -42,6 +44,9 @@ pub trait Destination {
     async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String>;
     async fn get(&mut self, id: &str, raw: bool) -> Result<Option<Message>>;
     async fn reconcile(&mut self, job: &Job, label: Option<&str>) -> Result<Vec<Message>>;
+    async fn complete_copy_label(&mut self, _job: &Job, _label: &str) -> Result<()> {
+        Err(Error("copy-label-unverified"))
+    }
     /// Read-only lookup of an existing, unmarked historical message.
     async fn find_original(&mut self, _source: &[u8]) -> Result<Option<Message>> {
         Ok(None)
@@ -106,6 +111,12 @@ impl Destination for Backend {
         match self {
             Self::Api(g) => g.find_original(source).await,
             Self::Imap(g) => g.find_original(source).await,
+        }
+    }
+    async fn complete_copy_label(&mut self, job: &Job, label: &str) -> Result<()> {
+        match self {
+            Self::Api(g) => g.complete_copy_label(job, label).await,
+            Self::Imap(g) => g.complete_copy_label(job, label).await,
         }
     }
     async fn label_original(&mut self, id: &str, source: &[u8], label: Option<&str>) -> Result<()> {
@@ -392,6 +403,7 @@ impl Gmail {
                 .into(),
             seen: !labels.iter().any(|x| x == "UNREAD"),
             trash: labels.iter().any(|x| x == "TRASH"),
+            missing_label: false,
             raw: value["raw"]
                 .as_str()
                 .map(|s| {

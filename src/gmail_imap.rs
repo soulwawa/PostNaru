@@ -104,11 +104,20 @@ async fn ensure_label<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
     label: &str,
 ) -> Result<String> {
+    if !user_label_exists(s, label).await? {
+        s.create(label).await.map_err(imap_error)?;
+    }
+    Ok(label.into())
+}
+
+async fn user_label_exists<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    label: &str,
+) -> Result<bool> {
     if !valid_imap_label(label) {
         return Err(Error("gmail-imap-label-invalid"));
     }
-    let names = names(s).await?;
-    if let Some(name) = names.iter().find(|n| n.name() == label) {
+    if let Some(name) = names(s).await?.iter().find(|n| n.name() == label) {
         if name.attributes().iter().any(|a| {
             matches!(
                 a,
@@ -123,10 +132,9 @@ async fn ensure_label<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         }) {
             return Err(Error("label-not-user-label"));
         }
-    } else {
-        s.create(label).await.map_err(imap_error)?;
+        return Ok(true);
     }
-    Ok(label.into())
+    Ok(false)
 }
 
 fn operation(value: &str) -> Result<()> {
@@ -214,6 +222,7 @@ async fn fetch_fields<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
             Fetched {
                 message: Message {
                     id: format!("{number:x}"),
+                    missing_label: false,
                     seen: flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")),
                     trash: in_trash
                         || flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted"))
@@ -287,6 +296,7 @@ async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     seen: bool,
     label: Option<&str>,
     max: usize,
+    phase: &mut &'static str,
 ) -> Result<String> {
     if label.is_some_and(|name| !valid_imap_label(name)) {
         return Err(Error("gmail-imap-label-invalid"));
@@ -312,6 +322,7 @@ async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         return Err(Error("imap-missing-uid-metadata"));
     }
     // No retry after this point: the engine persisted the write intent before calling us.
+    *phase = "gmail-append-response-timeout";
     s.append(
         "INBOX",
         Some(if seen { "(\\Seen)" } else { "()" }),
@@ -320,6 +331,7 @@ async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     )
     .await
     .map_err(imap_error)?;
+    *phase = "gmail-appended-lookup-timeout";
     let after = s.select("INBOX").await.map_err(imap_error)?;
     if after.uid_validity != Some(epoch) {
         return Err(Error("uidvalidity-changed"));
@@ -355,6 +367,7 @@ async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         }
     }
     let (uid, fetched) = matched.ok_or(Error("copy-content-unverified"))?;
+    *phase = "gmail-appended-label-timeout";
     add_verified_label(s, uid, fetched, label, max).await
 }
 
@@ -516,7 +529,7 @@ async fn recover<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         candidates += uids.len();
         for batch in uids.chunks(100) {
             for uid in marked_uids(s, batch, &job.operation).await? {
-                let fetched = fetch_uid(s, uid, true, max, kind == NameAttribute::Trash)
+                let mut fetched = fetch_uid(s, uid, true, max, kind == NameAttribute::Trash)
                     .await?
                     .ok_or(Error("reconciliation-incomplete"))?;
                 if !fetched
@@ -527,12 +540,9 @@ async fn recover<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
                 {
                     return Err(Error("copy-content-unverified"));
                 }
-                // A failed second write is held. Recovery never re-labels mail the user may have moved.
-                if !fetched.message.trash
-                    && label.is_some_and(|name| !fetched.labels.iter().any(|l| l == name))
-                {
-                    return Err(Error("copy-label-unverified"));
-                }
+                // Finish the read-only scan before reserving any target for a label write.
+                fetched.message.missing_label = !fetched.message.trash
+                    && label.is_some_and(|name| !fetched.labels.iter().any(|l| l == name));
                 if ids.insert(fetched.message.id.clone()) {
                     found.push(fetched.message);
                     if found.len() > 1 {
@@ -543,6 +553,52 @@ async fn recover<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         }
     }
     Ok(found)
+}
+
+async fn complete_copy_label<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    job: &Job,
+    label: &str,
+    max: usize,
+) -> Result<()> {
+    let id = job.gmail_id.as_deref().ok_or(Error("state-corrupt"))?;
+    let number = id_number(id)?;
+    if !user_label_exists(s, label).await? {
+        return Err(Error("copy-label-removed"));
+    }
+    // New copies are delivered to INBOX. Never move archived, deleted or spam mail back.
+    let mailbox = s.select("INBOX").await.map_err(imap_error)?;
+    if mailbox.uid_validity.is_none() {
+        return Err(Error("imap-missing-uid-metadata"));
+    }
+    let uids = search_uids(s, &format!("X-GM-MSGID {number}"), 2).await?;
+    let uid = match uids.as_slice() {
+        [] => return Err(Error("copy-label-outside-inbox")),
+        [uid] => *uid,
+        _ => return Err(Error("copy-multiple-matches")),
+    };
+    let found = fetch_uid(s, uid, true, max, false)
+        .await?
+        .ok_or(Error("copy-verification-missing"))?;
+    if found.message.id != id
+        || !found
+            .message
+            .raw
+            .as_deref()
+            .is_some_and(|raw| owned(raw, &job.operation, &job.digest))
+    {
+        return Err(Error("copy-content-unverified"));
+    }
+    if found.message.trash
+        || found
+            .labels
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case("\\Spam") || l.eq_ignore_ascii_case("\\Junk"))
+    {
+        return Err(Error("copy-label-outside-inbox"));
+    }
+    add_verified_label(s, uid, found, Some(label), max).await?;
+    Ok(())
 }
 
 fn verify_original(fetched: &Fetched, source: &[u8]) -> Result<()> {
@@ -671,8 +727,20 @@ impl Destination for GmailImap {
         if label != self.label.as_deref() {
             return Err(Error("gmail-imap-label-mismatch"));
         }
-        timed(async { append(&mut self.connect().await?, raw, seen, label, self.max_bytes).await })
+        let mut phase = "gmail-before-append-timeout";
+        let result = timed(async {
+            append(
+                &mut self.connect().await?,
+                raw,
+                seen,
+                label,
+                self.max_bytes,
+                &mut phase,
+            )
             .await
+        })
+        .await;
+        result.map_err(|e| e.timeout_at(phase))
     }
     async fn get(&mut self, id: &str, raw: bool) -> Result<Option<Message>> {
         id_number(id)?;
@@ -680,6 +748,12 @@ impl Destination for GmailImap {
     }
     async fn reconcile(&mut self, job: &Job, label: Option<&str>) -> Result<Vec<Message>> {
         timed(async { recover(&mut self.connect().await?, job, label, self.max_bytes).await }).await
+    }
+    async fn complete_copy_label(&mut self, job: &Job, label: &str) -> Result<()> {
+        timed(async {
+            complete_copy_label(&mut self.connect().await?, job, label, self.max_bytes).await
+        })
+        .await
     }
     async fn find_original(&mut self, source: &[u8]) -> Result<Option<Message>> {
         let Some(id) = original_message_id(source) else {
@@ -1019,12 +1093,15 @@ mod tests {
                 script.push(step("UID STORE 7 +X-GM-LABELS (\"PostNaru-Test\")", []));
                 script.extend(fetches(&raw, "\\Inbox PostNaru-Test", flags, false));
             }
+            let mut phase = "gmail-before-append-timeout";
             let (mut s, task) = session(script).await;
             if let Some(name) = label {
                 assert_eq!(ensure_label(&mut s, name).await.unwrap(), name);
             }
             assert_eq!(
-                append(&mut s, &raw, seen, label, 25000128).await.unwrap(),
+                append(&mut s, &raw, seen, label, 25000128, &mut phase)
+                    .await
+                    .unwrap(),
                 ID
             );
             drop(s);
@@ -1035,6 +1112,7 @@ mod tests {
     #[tokio::test]
     async fn lost_append_and_ambiguous_search_never_retry_or_change_labels() {
         let raw = marked(MIME, "trial-1").unwrap();
+        let mut phase = "gmail-before-append-timeout";
         let (mut s, task) = session(vec![
             step(
                 "SELECT \"INBOX\"",
@@ -1044,13 +1122,14 @@ mod tests {
         ])
         .await;
         assert!(
-            append(&mut s, &raw, false, Some(LABEL), 25000128)
+            append(&mut s, &raw, false, Some(LABEL), 25000128, &mut phase)
                 .await
                 .is_err()
         );
         drop(s);
         task.await.unwrap();
         for response in [b"* SEARCH\r\n".as_slice(), b"* SEARCH 7 8\r\n"] {
+            let mut phase = "gmail-before-append-timeout";
             let (mut s, task) = session(vec![
                 step(
                     "SELECT \"INBOX\"",
@@ -1062,7 +1141,7 @@ mod tests {
             ])
             .await;
             assert_eq!(
-                append(&mut s, &raw, false, Some(LABEL), 25000128).await,
+                append(&mut s, &raw, false, Some(LABEL), 25000128, &mut phase).await,
                 Err(Error("copy-outcome-unknown"))
             );
             drop(s);
@@ -1083,9 +1162,10 @@ mod tests {
             step("UID SEARCH UID 7:7", b"* SEARCH 7\r\n"),
         ];
         script.extend(fetches(MIME, "\\Inbox", "", true));
+        let mut phase = "gmail-before-append-timeout";
         let (mut s, task) = session(script).await;
         assert_eq!(
-            append(&mut s, &raw, false, Some(LABEL), 25000128).await,
+            append(&mut s, &raw, false, Some(LABEL), 25000128, &mut phase).await,
             Err(Error("copy-content-unverified"))
         );
         drop(s);
@@ -1131,8 +1211,9 @@ mod tests {
                 script.push(step("UID STORE 8 +X-GM-LABELS (\"PostNaru-Test\")", []));
                 script.extend(at_eight(fetches(&raw, "\\Inbox PostNaru-Test", "", false)));
             }
+            let mut phase = "gmail-before-append-timeout";
             let (mut s, task) = session(script).await;
-            let result = append(&mut s, &raw, false, Some(LABEL), 25000128).await;
+            let result = append(&mut s, &raw, false, Some(LABEL), 25000128, &mut phase).await;
             if duplicate {
                 assert_eq!(result, Err(Error("copy-outcome-unknown")));
             } else {
@@ -1178,7 +1259,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn recovery_verifies_owned_raw_and_holds_incomplete_label_write() {
+    async fn recovery_scans_all_folders_before_reporting_an_incomplete_label() {
         let raw = marked(MIME, "trial-1").unwrap();
         for (requested, actual, label_ok) in [
             (Some(LABEL), "", false),
@@ -1193,29 +1274,80 @@ mod tests {
                 marker_header(7, "X-PostNaru-Operation: trial-1\r\n\r\n"),
             ];
             script.extend(fetches(&raw, actual, "", true));
-            if label_ok {
-                for name in ["Spam", "Trash"] {
-                    script.push(step(format!("EXAMINE \"[Gmail]/{name}\""), SELECT));
-                    script.push(step("UID SEARCH SINCE 14-Jan-2027", b"* SEARCH\r\n"));
-                }
+            for name in ["Spam", "Trash"] {
+                script.push(step(format!("EXAMINE \"[Gmail]/{name}\""), SELECT));
+                script.push(step("UID SEARCH SINCE 14-Jan-2027", b"* SEARCH\r\n"));
             }
             let (mut s, task) = session(script).await;
-            let result = recover(&mut s, &job(), requested, 25000128).await;
-            if label_ok {
-                let matches = result.unwrap();
-                assert_eq!(matches.len(), 1);
-                assert_eq!(matches[0].id, ID);
-                assert!(owned(
-                    matches[0].raw.as_ref().unwrap(),
-                    "trial-1",
-                    &hash(MIME)
-                ));
-            } else {
-                assert_eq!(result.err(), Some(Error("copy-label-unverified")));
-            }
+            let matches = recover(&mut s, &job(), requested, 25000128).await.unwrap();
+            assert_eq!(matches.len(), 1);
+            assert_eq!(matches[0].id, ID);
+            assert_eq!(matches[0].missing_label, !label_ok);
+            assert!(owned(
+                matches[0].raw.as_ref().unwrap(),
+                "trial-1",
+                &hash(MIME)
+            ));
             drop(s);
             task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn pending_label_only_touches_the_verified_inbox_copy() {
+        let raw = marked(MIME, "trial-1").unwrap();
+        let mut receipt = job();
+        receipt.gmail_id = Some(ID.to_owned());
+        let search = format!("UID SEARCH X-GM-MSGID {}", id_number(ID).unwrap());
+        let list = [LIST, b"* LIST () \"/\" \"PostNaru-Test\"\r\n"].concat();
+        for (body, labels, in_inbox, error) in [
+            (raw.as_slice(), "\\Inbox", true, None),
+            (raw.as_slice(), LABEL, true, None),
+            (MIME, "\\Inbox", true, Some("copy-content-unverified")),
+            (
+                raw.as_slice(),
+                "\\Spam",
+                true,
+                Some("copy-label-outside-inbox"),
+            ),
+            (raw.as_slice(), "", false, Some("copy-label-outside-inbox")),
+        ] {
+            let mut script = vec![
+                step("LIST \"\" *", &list),
+                step("SELECT \"INBOX\"", SELECT),
+                step(
+                    &search,
+                    if in_inbox {
+                        "* SEARCH 7\r\n"
+                    } else {
+                        "* SEARCH\r\n"
+                    },
+                ),
+            ];
+            if in_inbox {
+                script.extend(fetches(body, labels, "\\Seen", true));
+            }
+            if error.is_none() && labels != LABEL {
+                script.push(step("UID STORE 7 +X-GM-LABELS (\"PostNaru-Test\")", []));
+                script.extend(fetches(body, LABEL, "\\Seen", false));
+            }
+            let (mut s, task) = session(script).await;
+            assert_eq!(
+                complete_copy_label(&mut s, &receipt, LABEL, 25000128)
+                    .await
+                    .err(),
+                error.map(Error)
+            );
+            drop(s);
+            task.await.unwrap();
+        }
+        let (mut s, task) = session(vec![step("LIST \"\" *", LIST)]).await;
+        assert_eq!(
+            complete_copy_label(&mut s, &receipt, LABEL, 25000128).await,
+            Err(Error("copy-label-removed"))
+        );
+        drop(s);
+        task.await.unwrap();
     }
 
     #[tokio::test]

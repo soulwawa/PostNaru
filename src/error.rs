@@ -66,6 +66,18 @@ impl Error {
             "gmail-label-timeout" => "Gmail 라벨 확인 시간 초과",
             "gmail-recovery-timeout" => "이전 Gmail 전송 결과 조회 시간 초과",
             "gmail-insert-timeout" => "Gmail 전송 응답 시간 초과",
+            "gmail-before-append-timeout" => {
+                "Gmail에 메일을 보내기 전 연결 또는 받은편지함 확인 시간이 초과됐습니다."
+            }
+            "gmail-append-response-timeout" => {
+                "Gmail에 메일 추가를 요청한 뒤 응답 시간이 초과됐습니다. 도착 여부를 다시 확인합니다."
+            }
+            "gmail-appended-lookup-timeout" => {
+                "Gmail이 메일 추가를 확인했습니다. 전송한 원문을 대조하던 중 시간이 초과됐습니다."
+            }
+            "gmail-appended-label-timeout" => {
+                "Gmail에서 원문을 확인했습니다. 라벨을 적용하고 결과를 확인하던 중 시간이 초과됐습니다."
+            }
             "gmail-verification-timeout" => "Gmail 전송 결과 확인 시간 초과",
             "gmail-read-timeout" => "Gmail 읽음 상태 조회 시간 초과",
             "naver-fetch-timeout" => "네이버 원문 조회 시간 초과",
@@ -86,6 +98,12 @@ impl Error {
             }
             "copy-label-unverified" => {
                 "Gmail에서 찾은 메일 1통의 라벨을 확인하지 못했습니다. 재전송 없이 이 메일만 다시 확인합니다."
+            }
+            "copy-label-removed" => {
+                "이전에 선택한 Gmail 라벨을 찾을 수 없어 이 메일의 라벨 적용을 기다립니다."
+            }
+            "copy-label-outside-inbox" => {
+                "Gmail 받은편지함에서 해당 메일을 찾지 못해 라벨 적용을 기다립니다."
             }
             "uidvalidity-changed" | "uidnext-regressed" => {
                 "네이버 메일함의 메일 번호가 바뀌어 기존 기록과 대조할 수 없습니다."

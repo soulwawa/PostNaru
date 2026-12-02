@@ -60,7 +60,7 @@ docker compose stop bridge
 
 잠금은 같은 상태 디렉터리를 공유하는 실행을 막습니다. 계정 쌍마다 하나의 운영 상태를 사용하며, DB 복제본을 다른 경로에 두고 동시에 실행하지 않습니다. 전용 시험 상태는 운영 전 별도로 종료합니다.
 
-`./scripts/start.sh`로 시작한 컨테이너는 Docker가 재시작될 때도 자동으로 실행됩니다(`unless-stopped`). 직접 `stop`한 뒤에는 같은 시작 명령으로 재개하세요. 호스트 재부팅 후 동기화를 계속하려면 Docker 자체도 실행 중이어야 합니다.
+`./scripts/start.sh` 진행 화면에서 `S`를 누르면 종료 확인이 열립니다. 기본 선택은 **계속 연동**입니다. `→`로 **연동 종료**를 선택하고 `Enter`를 누르면 화면에 연결된 컨테이너를 중지합니다. `Esc`는 진행 화면으로 돌아가고 `Ctrl+C`는 화면만 닫습니다. 서비스는 `unless-stopped`로 운영되며, 직접 종료한 뒤에는 `./scripts/start.sh`에서 **이어서 시작**으로 재개할 수 있습니다. 호스트 재부팅 후 동기화를 계속하려면 Docker 자체도 실행 중이어야 합니다.
 
 SIGTERM/SIGINT는 현재 대기를 취소하고 종료합니다. 진행 중 원격 쓰기는 다음 실행에서 불확실 상태로 복구합니다. `stop_grace_period`는 20초입니다. 인증/권한/용량 오류는 최대 1시간 간격, 기타 재시도는 30초부터 지수 백오프하며 상태를 DB에 남깁니다. 글로벌 연결 실패도 백오프합니다. 성공 주기 간 대기는 설정된 폴링 주기입니다. 읽음 지연은 대기 시간에 처리·통신 시간과 재시도를 더한 값이며 실시간을 보장하지 않습니다.
 
@@ -118,7 +118,8 @@ docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/
 | `incomplete-source-body` | RFC822.SIZE와 받은 바이트 불일치. 원문 복사 없이 대기열에서 재시도 |
 | `imap-missing-uid-metadata` | UIDVALIDITY/UIDNEXT 누락 또는 UIDNEXT 0. 명시적인 UIDVALIDITY 0은 호환 처리하지만, 누락을 0으로 대신하지 않음 |
 | `copy-content-unverified` | Gmail에서 해당 전송의 표식과 원문을 함께 확인하지 못했습니다. IMAP 과거 메일은 다음 조회에서 정확히 일치하는 기존 원본이 발견되면 연결합니다. |
-| `copy-label-unverified` | Gmail에서 메일을 찾았고 지정한 라벨 확인이 남아 있습니다. 해당 메일은 **재확인 필요**에 집계되며 다른 메일은 계속 처리합니다. 전체보관함의 메일에 라벨만 빠졌다면, 그 메일에 당시 지정한 라벨이 붙은 뒤 다음 조회에서 연결을 마칠 수 있습니다. |
+| `copy-label-unverified` | Gmail에서 메일을 찾았고 지정한 라벨 확인이 남아 있습니다. 해당 메일은 **재확인 필요**에 집계되며 다른 메일은 계속 처리합니다. 선택 범위 안에서 전송 표식과 원문이 일치하는 유일한 메시지를 찾으면 Gmail ID를 저장하고 라벨 적용을 이어갑니다. |
+| `label_pending` | Gmail에 메일이 도착했고 라벨 확인이 남았습니다. 다음 시도에는 받은편지함의 같은 메일에 당시 지정한 라벨만 적용합니다. 중간에 서비스를 종료해도 이 단계에서 이어집니다. |
 | `state-missing-restore-required`, `state-corrupt`, `activation-incomplete` | 해당 디렉터리를 보존하고 백업/활성화 경계를 조사. 조용한 재초기화 없음 |
 | `instance-locked` | 다른 작업이 실행 중. 잠금 파일 삭제로 우회하지 않음 |
 

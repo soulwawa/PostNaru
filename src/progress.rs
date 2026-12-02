@@ -1,16 +1,17 @@
 use crate::{
     engine::Report,
     error::{Error, Result},
-    menu::Layout,
+    menu::{Layout, terminal_key},
     now,
     state::QueueProgress,
 };
-use console::{Alignment, measure_text_width, pad_str, style};
+use console::{Alignment, Key, Term, measure_text_width, pad_str, style};
+use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
 use serde::{Deserialize, Serialize};
 use std::{
     collections::BTreeMap,
     fs, io,
-    io::{BufRead, IsTerminal, Write},
+    io::{IsTerminal, Write},
     os::unix::fs::FileTypeExt,
     path::{Path, PathBuf},
     time::Duration,
@@ -18,7 +19,7 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::{UnixListener, UnixStream},
-    sync::{mpsc, watch},
+    sync::watch,
     task::JoinHandle,
 };
 
@@ -78,7 +79,13 @@ impl Frame {
         }
     }
 
-    fn lines(&self, layout: &Layout, page: Option<usize>, time: i64) -> (Vec<String>, usize) {
+    fn lines(
+        &self,
+        layout: &Layout,
+        page: Option<usize>,
+        time: i64,
+        can_stop: bool,
+    ) -> (Vec<String>, usize) {
         let mut lines = layout.brand();
         if layout.height >= 14 {
             lines.push(layout.rule(true));
@@ -159,36 +166,41 @@ impl Frame {
             lines.push(layout.rule(false));
         }
 
-        let close = "Ctrl+C 화면 닫기";
         let mut pages = 0;
-        let mut footer = vec![close.to_owned()];
-        if !self.reasons.is_empty() {
-            let hint = if page.is_some() {
-                "Enter 접기"
-            } else {
-                "Enter 보류 사유 펼치기"
-            };
-            footer = layout.wrap([hint, close], "  ·  ");
-            if let Some(page) = page {
-                let mut details = Vec::new();
-                for (reason, count) in &self.reasons {
-                    details.extend(
-                        layout.wrap(format!("{count}통 · {reason}").split_whitespace(), " "),
-                    );
-                }
-                if lines.len() + footer.len() + 2 > layout.height {
-                    lines = vec!["이번 보류 사유".to_owned()];
-                }
-                let space = layout
-                    .height
-                    .saturating_sub(lines.len() + footer.len() + 1)
-                    .max(1);
-                pages = details.len().div_ceil(space);
-                let page = page.min(pages.saturating_sub(1));
-                lines.extend(details.into_iter().skip(page * space).take(space));
-                if page + 1 < pages {
-                    footer = layout.wrap(["Enter 다음 사유", close], "  ·  ");
-                }
+        let footer_with = |detail: Option<&str>| {
+            layout.wrap(
+                detail
+                    .into_iter()
+                    .chain(can_stop.then_some("S 연동 종료"))
+                    .chain(["Ctrl+C 화면 닫기"]),
+                "  ·  ",
+            )
+        };
+        let mut footer = footer_with((!self.reasons.is_empty()).then_some(if page.is_some() {
+            "Enter 접기"
+        } else {
+            "Enter 보류 사유 펼치기"
+        }));
+        if !self.reasons.is_empty()
+            && let Some(page) = page
+        {
+            let mut details = Vec::new();
+            for (reason, count) in &self.reasons {
+                details
+                    .extend(layout.wrap(format!("{count}통 · {reason}").split_whitespace(), " "));
+            }
+            if lines.len() + footer.len() + 2 > layout.height {
+                lines = vec!["이번 보류 사유".to_owned()];
+            }
+            let space = layout
+                .height
+                .saturating_sub(lines.len() + footer.len() + 1)
+                .max(1);
+            pages = details.len().div_ceil(space);
+            let page = page.min(pages.saturating_sub(1));
+            lines.extend(details.into_iter().skip(page * space).take(space));
+            if page + 1 < pages {
+                footer = footer_with(Some("Enter 다음 사유"));
             }
         }
         lines.truncate(layout.height.saturating_sub(footer.len()));
@@ -285,15 +297,72 @@ async fn read_frame(path: &Path) -> io::Result<Frame> {
     Ok(serde_json::from_slice(&data)?)
 }
 
-struct Terminal;
+pub enum MonitorExit {
+    Closed,
+    StopRequested,
+}
+
+fn stop_confirmation(layout: &Layout, stop: bool) -> Vec<String> {
+    let mut lines = layout.brand();
+    lines.push(layout.rule(true));
+    lines.push(style("연동을 종료할까요?").bold().to_string());
+    lines.extend(layout.wrap(
+        "메일 가져오기와 읽음 반영을 멈춥니다.".split_whitespace(),
+        " ",
+    ));
+    lines.extend(layout.wrap(
+        "다음 시작 때 저장된 이력에서 이어갈 수 있습니다.".split_whitespace(),
+        " ",
+    ));
+    lines.push(String::new());
+    let buttons = ["계속 연동", "연동 종료"]
+        .into_iter()
+        .enumerate()
+        .map(|(i, label)| {
+            if i == usize::from(stop) {
+                style(format!("[ › {label} ]")).reverse().bold().to_string()
+            } else {
+                format!("[   {label} ]")
+            }
+        });
+    lines.extend(layout.wrap(buttons, "  "));
+    lines.extend(layout.wrap(["← → 선택", "Enter 결정", "Esc 돌아가기"], "  ·  "));
+    lines
+}
+
+struct Terminal(Termios);
+
+impl Terminal {
+    fn open() -> io::Result<Self> {
+        let saved = tcgetattr(io::stdin())?;
+        let mut mode = saved.clone();
+        mode.local_modes
+            .remove(LocalModes::ICANON | LocalModes::ECHO | LocalModes::ECHONL | LocalModes::ISIG);
+        tcsetattr(io::stdin(), OptionalActions::Now, &mode)?;
+        let screen = Self(saved);
+        io::stdout().write_all(b"\x1b[?1049h\x1b[?25l")?;
+        Ok(screen)
+    }
+
+    async fn key(&self) -> io::Result<Key> {
+        // Only enter the blocking console key decoder with input ready. No reader
+        // outlives the screen or keeps its terminal mode after a disconnect.
+        while rustix::io::ioctl_fionread(io::stdin())? == 0 {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        terminal_key(&mut || Term::stdout().read_key_raw())
+    }
+}
+
 impl Drop for Terminal {
     fn drop(&mut self) {
+        let _ = tcsetattr(io::stdin(), OptionalActions::Now, &self.0);
         let _ = io::stdout().lock().write_all(b"\x1b[?25h\x1b[?1049l");
         let _ = io::stdout().flush();
     }
 }
 
-pub async fn monitor(dir: &Path) -> Result<()> {
+pub async fn monitor(dir: &Path, can_stop: bool) -> Result<MonitorExit> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(Error("monitor-terminal-required"));
     }
@@ -311,27 +380,20 @@ pub async fn monitor(dir: &Path) -> Result<()> {
     if std::env::var_os("NO_COLOR").is_some_and(|s| !s.is_empty()) {
         console::set_colors_enabled(false);
     }
-    // Enter works in the terminal's ordinary line mode. Closing the viewer never
-    // forwards a signal to the synchronization process or leaves the TTY in raw mode.
-    let (input, mut keys) = mpsc::unbounded_channel();
-    std::thread::spawn(move || {
-        for line in io::stdin().lock().lines() {
-            if line.is_err() || input.send(()).is_err() {
-                break;
-            }
-        }
-    });
     let mut interrupt = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::interrupt())?;
     let mut terminate = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())?;
-    let _screen = Terminal;
-    io::stdout().write_all(b"\x1b[?1049h\x1b[?25l")?;
+    let screen = Terminal::open()?;
     let mut page = None;
+    let mut confirm = None;
     let mut previous = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         let layout = Layout::terminal();
-        let (lines, pages) = frame.lines(&layout, page, now());
+        let (lines, pages) = match confirm {
+            Some(stop) => (stop_confirmation(&layout, stop), 0),
+            None => frame.lines(&layout, page, now(), can_stop),
+        };
         if lines != previous {
             let mut output = String::from("\x1b[H");
             for (i, line) in lines.iter().enumerate() {
@@ -351,14 +413,27 @@ pub async fn monitor(dir: &Path) -> Result<()> {
         tokio::select! {
             _ = interrupt.recv() => break,
             _ = terminate.recv() => break,
-            key = keys.recv() => {
-                if key.is_none() { break; }
-                page = match page {
-                    None if !frame.reasons.is_empty() => Some(0),
-                    Some(p) if p + 1 < pages => Some(p + 1),
-                    _ => None,
+            key = screen.key() => {
+                let key = match key {
+                    Ok(Key::CtrlC | Key::Char('\x03' | '\x04')) => break,
+                    Err(e) if e.kind() == io::ErrorKind::UnexpectedEof => break,
+                    other => other?,
                 };
-                previous.clear();
+                match (confirm, key) {
+                    (None, Key::Char('s' | 'S')) if can_stop => confirm = Some(false),
+                    (Some(_), Key::ArrowRight | Key::ArrowDown) => confirm = Some(true),
+                    (Some(_), Key::ArrowLeft | Key::ArrowUp) => confirm = Some(false),
+                    (Some(true), Key::Enter) => return Ok(MonitorExit::StopRequested),
+                    (Some(_), Key::Escape | Key::Enter) => confirm = None,
+                    (None, Key::Enter) => {
+                        page = match page {
+                            None if !frame.reasons.is_empty() => Some(0),
+                            Some(p) if p + 1 < pages => Some(p + 1),
+                            _ => None,
+                        };
+                    }
+                    _ => (),
+                }
             }
             _ = tick.tick() => {
                 frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&path)).await
@@ -367,7 +442,7 @@ pub async fn monitor(dir: &Path) -> Result<()> {
             }
         }
     }
-    Ok(())
+    Ok(MonitorExit::Closed)
 }
 
 #[cfg(test)]
@@ -429,7 +504,7 @@ mod tests {
                 height: 15,
             },
         ] {
-            let (rows, _) = view.lines(&layout, None, 100);
+            let (rows, _) = view.lines(&layout, None, 100, true);
             let text = rows.join("\n");
             assert!(
                 text.contains("203통")
@@ -446,7 +521,7 @@ mod tests {
                         .iter()
                         .all(|row| measure_text_width(row) <= layout.width)
             );
-            let (open, _) = view.lines(&layout, Some(0), 101);
+            let (open, _) = view.lines(&layout, Some(0), 101, true);
             assert!(open.join(" ").contains("25통 · Gmail 스팸함"));
             assert!(
                 open.len() <= layout.height
@@ -481,7 +556,7 @@ mod tests {
             None,
         );
         for width in [35, 76] {
-            let (rows, _) = frame.lines(&Layout { width, height: 24 }, None, 0);
+            let (rows, _) = frame.lines(&Layout { width, height: 24 }, None, 0, false);
             let text = rows.join(" ");
             assert!(text.contains("최근 알림 · Gmail에서 찾은 메일 1통의 라벨"));
             assert!(text.contains("재전송 없이 이 메일만 다시 확인합니다."));
