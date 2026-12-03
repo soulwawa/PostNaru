@@ -33,10 +33,96 @@ pub struct Frame {
     reasons: BTreeMap<String, usize>,
     activity: String,
     issue: String,
+    #[serde(default)]
+    notice: Option<Notice>,
     next_check: Option<i64>,
 }
 
+#[derive(Clone, Serialize, Deserialize)]
+struct Notice {
+    code: String,
+    follow_up: FollowUp,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+enum FollowUp {
+    RetryMail,
+    RetryCycle,
+    Check,
+    Info,
+}
+
+impl Notice {
+    fn new(error: Error, waiting: bool) -> Self {
+        let follow_up = match error.0 {
+            "authentication" | "permission" | "capacity" | "naver-read-timeout" => FollowUp::Check,
+            _ if waiting || error.blocks_account() => FollowUp::RetryCycle,
+            "gmail-imap-capability-unconfirmed"
+            | "gmail-imap-extension-missing"
+            | "gmail-original-search-timeout"
+            | "gmail-label-timeout"
+            | "gmail-recovery-timeout"
+            | "gmail-insert-timeout"
+            | "gmail-before-append-timeout"
+            | "gmail-append-response-timeout"
+            | "gmail-appended-lookup-timeout"
+            | "gmail-appended-label-timeout"
+            | "gmail-verification-timeout"
+            | "gmail-read-timeout"
+            | "naver-fetch-timeout"
+            | "copy-outcome-unknown"
+            | "copy-label-unverified" => FollowUp::RetryMail,
+            _ => FollowUp::Info,
+        };
+        Self {
+            code: error.0.into(),
+            follow_up,
+        }
+    }
+
+    fn lines(&self, layout: &Layout, cause: &str) -> Vec<String> {
+        let (badge, next) = match self.follow_up {
+            FollowUp::RetryMail => (
+                style("[자동 재확인]").blue(),
+                if matches!(
+                    self.code.as_str(),
+                    "copy-label-unverified" | "gmail-append-response-timeout"
+                ) {
+                    "다른 메일은 계속 처리합니다."
+                } else {
+                    "이 메일은 다시 확인합니다. 다른 메일은 계속 처리합니다."
+                },
+            ),
+            FollowUp::RetryCycle => (
+                style("[재시도 대기]").yellow(),
+                "다음 확인 때 동기화를 다시 시도합니다.",
+            ),
+            FollowUp::Check => (style("[확인 필요]").yellow(), ""),
+            FollowUp::Info => (style("[처리 안내]").cyan(), ""),
+        };
+        let mut lines =
+            vec![layout.clip(&format!("{}  {}", badge.bold(), style("최근 알림").dim()))];
+        lines.extend(layout.wrap(cause.split_whitespace(), " "));
+        if !next.is_empty() {
+            lines.extend(layout.wrap(next.split_whitespace(), " "));
+        }
+        lines
+    }
+}
+
 impl Frame {
+    fn set_notice(&mut self, error: Error, waiting: bool) {
+        self.issue = error
+            .description()
+            .unwrap_or("이번 작업을 마치지 못했습니다.")
+            .to_owned();
+        self.notice = Some(Notice::new(error, waiting));
+    }
+
+    fn has_details(&self) -> bool {
+        self.notice.is_some() || !self.reasons.is_empty()
+    }
+
     pub fn observe(&mut self, counts: QueueProgress, issue: Option<Error>) {
         let previous = self.counts.replace(counts);
         if previous.is_none() {
@@ -53,7 +139,7 @@ impl Frame {
             };
             *self.reasons.entry(reason).or_default() += added;
         } else if let Some(e) = issue {
-            self.issue = format!("최근 알림 · {}", e.progress_message());
+            self.set_notice(e, false);
         }
     }
 
@@ -75,7 +161,7 @@ impl Frame {
     pub fn wait_until(&mut self, at: i64, error: Option<Error>) {
         self.next_check = Some(at);
         if let Some(e) = error {
-            self.issue = e.progress_message().into_owned();
+            self.set_notice(e, true);
         }
     }
 
@@ -90,6 +176,7 @@ impl Frame {
         if layout.height >= 14 {
             lines.push(layout.rule(true));
         }
+        let header_len = lines.len();
         let phase = match self.next_check {
             Some(at) if at > time => format!("다음 확인까지 {}초", at - time),
             _ => "확인 중…".into(),
@@ -156,16 +243,6 @@ impl Frame {
         } else {
             lines.push(layout.clip(&format!("동기화 현황 · {phase}")));
         }
-        for text in [&self.activity, &self.issue]
-            .into_iter()
-            .filter(|s| !s.is_empty())
-        {
-            lines.extend(layout.wrap(text.split_whitespace(), " "));
-        }
-        if layout.height >= 14 {
-            lines.push(layout.rule(false));
-        }
-
         let mut pages = 0;
         let footer_with = |detail: Option<&str>| {
             layout.wrap(
@@ -176,31 +253,80 @@ impl Frame {
                 "  ·  ",
             )
         };
-        let mut footer = footer_with((!self.reasons.is_empty()).then_some(if page.is_some() {
-            "Enter 접기"
-        } else {
-            "Enter 보류 사유 펼치기"
-        }));
-        if !self.reasons.is_empty()
+        let mut footer = footer_with(self.has_details().then_some(
+            match (page, &self.notice, self.reasons.is_empty()) {
+                (Some(_), _, _) => "Enter 접기",
+                (None, Some(_), true) => "Enter 알림 상세",
+                (None, Some(_), false) => "Enter 알림·보류 상세",
+                _ => "Enter 보류 사유 펼치기",
+            },
+        ));
+        let notice_lines = match &self.notice {
+            Some(notice) => notice.lines(layout, &self.issue),
+            None if !self.issue.is_empty() => layout.wrap(self.issue.split_whitespace(), " "),
+            None => Vec::new(),
+        };
+        let room = layout.height.saturating_sub(footer.len());
+        let summary_room = room.saturating_sub(notice_lines.len());
+        if !notice_lines.is_empty() && lines.len() > summary_room {
+            let remove = (lines.len() - summary_room).min(header_len);
+            lines.drain(..remove);
+            lines.retain(|line| !line.is_empty());
+            lines.truncate(summary_room);
+        }
+        if !self.activity.is_empty() {
+            let activity = layout.wrap(self.activity.split_whitespace(), " ");
+            if notice_lines.is_empty() || lines.len() + activity.len() <= summary_room {
+                lines.extend(activity);
+            }
+        }
+        lines.extend(notice_lines);
+        if layout.height >= 14 && lines.len() < room {
+            lines.push(layout.rule(false));
+        }
+
+        if self.has_details()
             && let Some(page) = page
         {
+            let next_footer = footer_with(Some("Enter 다음 쪽"));
+            let footer_height = footer.len().max(next_footer.len());
+            let compact = lines.len() + footer_height + 2 > layout.height;
+            if compact {
+                lines = vec![layout.clip(if self.notice.is_some() {
+                    "알림 상세"
+                } else {
+                    "이번 보류 사유"
+                })];
+            }
             let mut details = Vec::new();
+            if let Some(notice) = &self.notice {
+                let code_line = format!("진단 코드 · {}", notice.code);
+                if measure_text_width(&code_line) <= layout.width {
+                    details.push(code_line);
+                } else {
+                    details.push(layout.clip("진단 코드"));
+                    details.extend(layout.wrap(notice.code.chars().map(|c| c.to_string()), ""));
+                }
+                if compact {
+                    details.extend(notice.lines(layout, &self.issue));
+                }
+                if !self.reasons.is_empty() {
+                    details.push("이번 보류 사유".to_owned());
+                }
+            }
             for (reason, count) in &self.reasons {
                 details
                     .extend(layout.wrap(format!("{count}통 · {reason}").split_whitespace(), " "));
             }
-            if lines.len() + footer.len() + 2 > layout.height {
-                lines = vec!["이번 보류 사유".to_owned()];
-            }
             let space = layout
                 .height
-                .saturating_sub(lines.len() + footer.len() + 1)
+                .saturating_sub(lines.len() + footer_height + 1)
                 .max(1);
             pages = details.len().div_ceil(space);
             let page = page.min(pages.saturating_sub(1));
             lines.extend(details.into_iter().skip(page * space).take(space));
             if page + 1 < pages {
-                footer = footer_with(Some("Enter 다음 사유"));
+                footer = next_footer;
             }
         }
         lines.truncate(layout.height.saturating_sub(footer.len()));
@@ -427,7 +553,7 @@ pub async fn monitor(dir: &Path, can_stop: bool) -> Result<MonitorExit> {
                     (Some(_), Key::Escape | Key::Enter) => confirm = None,
                     (None, Key::Enter) => {
                         page = match page {
-                            None if !frame.reasons.is_empty() => Some(0),
+                            None if frame.has_details() => Some(0),
                             Some(p) if p + 1 < pages => Some(p + 1),
                             _ => None,
                         };
@@ -438,7 +564,7 @@ pub async fn monitor(dir: &Path, can_stop: bool) -> Result<MonitorExit> {
             _ = tick.tick() => {
                 frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&path)).await
                     .ok().and_then(|result| result.ok()).ok_or(Error("monitor-disconnected"))?;
-                if frame.reasons.is_empty() { page = None; }
+                if !frame.has_details() { page = None; }
             }
         }
     }
@@ -558,13 +684,126 @@ mod tests {
         for width in [35, 76] {
             let (rows, _) = frame.lines(&Layout { width, height: 24 }, None, 0, false);
             let text = rows.join(" ");
-            assert!(text.contains("최근 알림 · Gmail에서 찾은 메일 1통의 라벨"));
+            assert!(
+                text.contains("[자동 재확인]") && text.contains("Gmail에서 찾은 메일 1통의 라벨")
+            );
             assert!(text.contains("재전송 없이 이 메일만 다시 확인합니다."));
             assert!(text.contains("204통") && text.contains("15통"));
             assert!(!text.contains("copy-label-unverified"));
             assert!(rows.iter().all(|line| measure_text_width(line) <= width));
         }
         assert!(frame.reasons.is_empty());
+    }
+
+    #[test]
+    fn gmail_alert_shows_scope_and_next_step_with_the_diagnostic_code_in_details() {
+        let counts = QueueProgress {
+            completed: 12,
+            retrying: 2,
+            held: 0,
+            waiting: 190,
+        };
+        let error = Error("gmail-imap-extension-missing");
+        let mut frame = Frame::default();
+        frame.observe(counts, None);
+        frame.observe(counts, Some(error));
+        for (width, height) in [(76, 24), (35, 15), (28, 14)] {
+            let layout = Layout { width, height };
+            let render = |page| {
+                let (rows, pages) = frame.lines(&layout, page, 0, true);
+                assert!(rows.len() <= height);
+                assert!(rows.iter().all(|row| measure_text_width(row) <= width));
+                (strip_ansi_codes(&rows.join(" ")).into_owned(), pages)
+            };
+            let (main, _) = render(None);
+            assert!(
+                main.contains("204통") && main.contains("[자동 재확인]"),
+                "{main}"
+            );
+            assert!(main.contains("이번 Gmail 연결에서는 메일과 라벨을 확인할 수 없었습니다."));
+            assert!(main.contains("이 메일은 다시 확인합니다. 다른 메일은 계속 처리합니다."));
+            assert!(main.contains("Enter 알림 상세") && main.contains("S 연동 종료"));
+            assert!(!main.contains(error.0) && !main.contains("오류 코드"));
+            let (_, pages) = render(Some(0));
+            let detail = (0..pages)
+                .map(|p| render(Some(p)).0)
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                detail.contains("진단 코드") && detail.contains(error.0),
+                "{detail}"
+            );
+        }
+
+        frame.wait_until(65, Some(error));
+        let text = frame
+            .lines(
+                &Layout {
+                    width: 76,
+                    height: 24,
+                },
+                None,
+                5,
+                true,
+            )
+            .0
+            .join(" ");
+        assert!(text.contains("[재시도 대기]") && text.contains("60초"));
+        assert!(!text.contains("다른 메일은 계속 처리합니다."));
+    }
+
+    #[test]
+    fn manual_checks_and_unknown_errors_never_promise_an_automatic_retry() {
+        let mut frame = Frame::default();
+        let layout = Layout {
+            width: 76,
+            height: 24,
+        };
+        for (error, expected) in [
+            (Error("naver-read-timeout"), "읽음 상태를 확인해 주세요."),
+            (Error("permission"), "메일 접근 권한을 확인해 주세요."),
+            (Error("future-mail-error"), "이번 작업을 마치지 못했습니다."),
+        ] {
+            frame.observe(QueueProgress::default(), Some(error));
+            let main = frame.lines(&layout, None, 0, false).0.join(" ");
+            assert!(main.contains(expected) && !main.contains("[자동 재확인]"));
+            assert!(!main.contains(error.0));
+            let detail = frame.lines(&layout, Some(0), 0, false).0.join(" ");
+            assert!(detail.contains(error.0));
+        }
+    }
+
+    #[test]
+    fn narrow_detail_pages_keep_both_the_alert_code_and_the_hold_reason() {
+        let mut frame = Frame::default();
+        frame.observe(
+            QueueProgress::default(),
+            Some(Error("gmail-imap-capability-unconfirmed")),
+        );
+        frame.observe(
+            QueueProgress {
+                held: 1,
+                ..Default::default()
+            },
+            Some(Error("existing-mail-in-spam-or-trash")),
+        );
+        let layout = Layout {
+            width: 27,
+            height: 10,
+        };
+        let (_, pages) = frame.lines(&layout, Some(0), 0, true);
+        assert!(pages > 1);
+        let mut all = String::new();
+        for page in 0..pages {
+            let (rows, _) = frame.lines(&layout, Some(page), 0, true);
+            assert!(
+                rows.len() <= layout.height
+                    && rows.iter().all(|r| measure_text_width(r) <= layout.width)
+            );
+            all.push_str(&rows.join(""));
+        }
+        assert!(all.contains("gmail-imap-capability-unconfirmed"));
+        assert!(all.contains("1통 · Gmail 스팸함"));
     }
 
     #[tokio::test]

@@ -56,6 +56,10 @@ def session(steps, columns):
 if __name__ == "__main__":
     assert os.environ["COMPOSE_PROJECT_NAME"].startswith("postnaru-test-")
     session([
+        ("Enter 알림 상세", b"\r"),
+        ("진단 코드", None),
+        ("network", None),
+        ("Enter 접기", b"\r"),
         ("S 연동 종료", b"s"),
         ("[ › 계속 연동 ]", b"\r"),
         ("S 연동 종료", b"S"),

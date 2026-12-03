@@ -42,7 +42,13 @@ impl Error {
         }
     }
     pub fn progress_message(self) -> Cow<'static, str> {
-        let message = match self.0 {
+        match self.description() {
+            Some(text) => text.into(),
+            None => format!("이번 작업을 마치지 못했습니다. 진단 코드 {}", self.0).into(),
+        }
+    }
+    pub(crate) fn description(self) -> Option<&'static str> {
+        Some(match self.0 {
             "monitor-terminal-required" => "진행 화면은 터미널에서 열어 주세요.",
             "monitor-unavailable" => "실행 중인 동기화의 진행 화면에 연결할 수 없습니다.",
             "monitor-disconnected" => "동기화 프로세스와의 연결이 종료되었습니다.",
@@ -52,7 +58,7 @@ impl Error {
             "permission" => {
                 "메일 서버가 접근을 거부했습니다. 계정의 메일 접근 권한을 확인해 주세요."
             }
-            "capacity" => "Gmail 저장 공간이 가득 찼습니다.",
+            "capacity" => "Gmail 저장 공간이 가득 찼습니다. 여유 공간을 확보해 주세요.",
             "rate-limit" => "메일 서버의 요청 한도에 도달했습니다.",
             "network" => "메일 서버에 연결하지 못했습니다.",
             "network-timeout" => "메일 서버가 제한 시간 안에 응답하지 않았습니다.",
@@ -63,15 +69,19 @@ impl Error {
             "state-write-or-read-failed" => "동기화 기록을 읽거나 저장할 수 없습니다.",
             "instance-locked" => "같은 동기화 기록을 사용하는 작업이 이미 실행 중입니다.",
             "gmail-imap-capability-unconfirmed" => {
-                "Gmail 응답에서 메일 ID와 라벨 기능을 확인하지 못했습니다. 다음 연결에서 다시 확인합니다."
+                "Gmail에서 메일과 라벨을 확인하는 데 필요한 응답을 받지 못했습니다."
             }
             "gmail-imap-extension-missing" => {
-                "Gmail이 보낸 기능 목록에 메일 ID와 라벨 기능이 없습니다. 다음 연결에서 다시 확인합니다."
+                "이번 Gmail 연결에서는 메일과 라벨을 확인할 수 없었습니다."
             }
-            "gmail-original-search-timeout" => "Gmail 기존 메일 검색 시간 초과",
-            "gmail-label-timeout" => "Gmail 라벨 확인 시간 초과",
-            "gmail-recovery-timeout" => "이전 Gmail 전송 결과 조회 시간 초과",
-            "gmail-insert-timeout" => "Gmail 전송 응답 시간 초과",
+            "gmail-original-search-timeout" => {
+                "Gmail 응답이 늦어 기존 메일 검색을 마치지 못했습니다."
+            }
+            "gmail-label-timeout" => "Gmail 응답이 늦어 라벨을 확인하지 못했습니다.",
+            "gmail-recovery-timeout" | "gmail-verification-timeout" => {
+                "Gmail 응답이 늦어 이전에 보낸 메일의 도착 여부를 확인하지 못했습니다."
+            }
+            "gmail-insert-timeout" => "Gmail에서 메일 전송 결과를 제시간에 받지 못했습니다.",
             "gmail-before-append-timeout" => {
                 "Gmail에 메일을 보내기 전 연결 또는 받은편지함 확인 시간이 초과됐습니다."
             }
@@ -84,12 +94,13 @@ impl Error {
             "gmail-appended-label-timeout" => {
                 "Gmail에서 원문을 확인했습니다. 라벨을 적용하고 결과를 확인하던 중 시간이 초과됐습니다."
             }
-            "gmail-verification-timeout" => "Gmail 전송 결과 확인 시간 초과",
-            "gmail-read-timeout" => "Gmail 읽음 상태 조회 시간 초과",
-            "naver-fetch-timeout" => "네이버 원문 조회 시간 초과",
-            "naver-read-timeout" => "네이버 읽음 반영 응답 시간 초과",
-            "gmail-account-check-timeout" => "Gmail 계정 연결 시간 초과",
-            "naver-mailbox-timeout" => "네이버 메일함 조회 시간 초과",
+            "gmail-read-timeout" => "Gmail 응답이 늦어 메일을 읽었는지 확인하지 못했습니다.",
+            "naver-fetch-timeout" => "네이버 응답이 늦어 메일 원문을 가져오지 못했습니다.",
+            "naver-read-timeout" => {
+                "네이버가 읽음 처리 요청에 제시간에 응답하지 않았습니다. 해당 메일의 읽음 상태를 확인해 주세요."
+            }
+            "gmail-account-check-timeout" => "Gmail 응답이 늦어 계정 연결을 확인하지 못했습니다.",
+            "naver-mailbox-timeout" => "네이버 응답이 늦어 메일함을 확인하지 못했습니다.",
             "existing-mail-in-spam-or-trash" => {
                 "Gmail 스팸함 또는 휴지통에서 같은 메일 ID를 찾아 이 메일만 보류합니다."
             }
@@ -116,9 +127,8 @@ impl Error {
             }
             "source-missing" => "네이버 메일함에서 원본 메일을 찾을 수 없습니다.",
             "source-content-changed" => "네이버 원본 메일이 이전에 확인한 기록과 다릅니다.",
-            code => return format!("메일 처리 중 오류가 발생했습니다 (오류 코드 {code}).").into(),
-        };
-        message.into()
+            _ => return None,
+        })
     }
     pub fn blocks_account(self) -> bool {
         matches!(
