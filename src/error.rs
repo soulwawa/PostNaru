@@ -62,6 +62,12 @@ impl Error {
             "state-corrupt" => "저장된 동기화 기록이 손상되었습니다.",
             "state-write-or-read-failed" => "동기화 기록을 읽거나 저장할 수 없습니다.",
             "instance-locked" => "같은 동기화 기록을 사용하는 작업이 이미 실행 중입니다.",
+            "gmail-imap-capability-unconfirmed" => {
+                "Gmail 응답에서 메일 ID와 라벨 기능을 확인하지 못했습니다. 다음 연결에서 다시 확인합니다."
+            }
+            "gmail-imap-extension-missing" => {
+                "Gmail이 보낸 기능 목록에 메일 ID와 라벨 기능이 없습니다. 다음 연결에서 다시 확인합니다."
+            }
             "gmail-original-search-timeout" => "Gmail 기존 메일 검색 시간 초과",
             "gmail-label-timeout" => "Gmail 라벨 확인 시간 초과",
             "gmail-recovery-timeout" => "이전 Gmail 전송 결과 조회 시간 초과",

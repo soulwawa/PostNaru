@@ -893,10 +893,25 @@ async fn copy<S: Source, D: Destination>(
         "UPDATE copies SET stage='in_flight',error='copy-outcome-unknown',gmail_label=?,initial_seen=? WHERE id=?",
         params![name, mail.seen, job.id],
     )?;
-    let id = dest
-        .insert(&raw, mail.seen, label.as_deref())
-        .await
-        .map_err(|e| e.timeout_at("gmail-insert-timeout"))?;
+    let id = match dest.insert(&raw, mail.seen, label.as_deref()).await {
+        Err(
+            e @ Error(
+                "gmail-imap-capability-unconfirmed"
+                | "gmail-imap-extension-missing"
+                | "gmail-before-append-timeout",
+            ),
+        ) => {
+            // These insert errors occur before APPEND. Later verification errors keep the write intent.
+            let stage = if job.stage == "retry_requested" {
+                "retry_requested"
+            } else {
+                "prepared"
+            };
+            state.stage(job.id, stage, Some(e.0))?;
+            return Err(e);
+        }
+        result => result.map_err(|e| e.timeout_at("gmail-insert-timeout"))?,
+    };
     let message = dest
         .get(&id, true)
         .await

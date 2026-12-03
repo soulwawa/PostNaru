@@ -142,7 +142,7 @@ struct FakeGmail {
     insert_labels: Vec<Option<String>>,
     recovery_labels: Vec<Option<String>>,
     lose_response: bool,
-    reject_before_insert: bool,
+    reject_before_insert: Option<Error>,
     error: Option<Error>,
     fail_commit: Option<PathBuf>,
     identity: String,
@@ -180,8 +180,8 @@ impl Destination for FakeGmail {
         if self.hang_insert {
             std::future::pending::<()>().await;
         }
-        if self.reject_before_insert {
-            return Err(Error("network"));
+        if let Some(error) = self.reject_before_insert {
+            return Err(error);
         }
         self.inserts += 1;
         self.insert_labels.push(label.map(str::to_owned));
@@ -625,10 +625,10 @@ async fn unread_onboarding_delivers_new_and_previously_missing_mail_once_across_
     }
     r.activate(now).await.unwrap();
     r.config.max_copies_per_cycle = 5;
-    r.gmail.reject_before_insert = true;
+    r.gmail.reject_before_insert = Some(Error("network"));
     r.cycle(now + 1).await.unwrap();
     assert_eq!(r.count("copies", "folder='INBOX' AND stage='in_flight'"), 5);
-    r.gmail.reject_before_insert = false;
+    r.gmail.reject_before_insert = None;
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
     let (cancelled, screen) = r.first_start("\n\nq").await;
     assert_eq!(cancelled, Err(Error("onboarding-cancelled")));
@@ -664,7 +664,7 @@ async fn explicit_retry_requires_a_complete_empty_lookup_and_is_consumed_before_
     r.config.initial_import = InitialImport::Unread;
     r.source.add("INBOX", mail(false, now - 30));
     r.activate(now).await.unwrap();
-    r.gmail.reject_before_insert = true;
+    r.gmail.reject_before_insert = Some(Error("network"));
     r.cycle(now + 1).await.unwrap();
     let job = r
         .state
@@ -674,7 +674,7 @@ async fn explicit_retry_requires_a_complete_empty_lookup_and_is_consumed_before_
         .unwrap();
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
     r.first_start("\n\n→\n").await.0.unwrap();
-    r.gmail.reject_before_insert = false;
+    r.gmail.reject_before_insert = None;
     r.gmail.error = Some(Error("network"));
     r.cycle(now + 10).await.unwrap();
     assert_eq!(r.count("copies", "stage='retry_requested'"), 1);
@@ -699,6 +699,17 @@ async fn explicit_retry_requires_a_complete_empty_lookup_and_is_consumed_before_
     assert_eq!(r.gmail.inserts, 0);
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
     r.first_start("\n\n→\n").await.0.unwrap();
+    r.gmail.reject_before_insert = Some(Error("gmail-imap-capability-unconfirmed"));
+    r.cycle(now + 7000).await.unwrap();
+    assert_eq!(
+        r.count(
+            "copies",
+            "stage='retry_requested' AND error='gmail-imap-capability-unconfirmed'"
+        ),
+        1
+    );
+    assert_eq!(r.gmail.inserts, 0);
+    r.gmail.reject_before_insert = None;
     r.gmail.lose_response = true;
     r.cycle(now + 8000).await.unwrap();
     assert_eq!(r.gmail.inserts, 1);
@@ -723,7 +734,7 @@ async fn reselecting_unread_limits_retries_to_the_approved_mailboxes_and_current
     r.source.add("INBOX", mail(false, now - 99));
     r.source.add("SNS", mail(false, now - 98));
     r.activate(now).await.unwrap();
-    r.gmail.reject_before_insert = true;
+    r.gmail.reject_before_insert = Some(Error("network"));
     r.cycle(now + 1).await.unwrap();
     r.source
         .mail
@@ -745,7 +756,7 @@ async fn reselecting_unread_limits_retries_to_the_approved_mailboxes_and_current
     result.unwrap();
     assert!(screen.contains("범위 대상 3통 · 이력 제외 3통"));
     assert_eq!(r.count("copies", "stage='in_flight'"), 3);
-    r.gmail.reject_before_insert = false;
+    r.gmail.reject_before_insert = None;
     r.cycle(now + 1000).await.unwrap();
     assert_eq!(r.gmail.inserts, 0);
 }
@@ -759,7 +770,7 @@ async fn unchanged_retry_count_still_requires_the_same_uids_and_original_content
     r.source.add("INBOX", mail(false, now - 99));
     r.source.folders.get_mut("INBOX").unwrap().0 = 0;
     r.activate(now).await.unwrap();
-    r.gmail.reject_before_insert = true;
+    r.gmail.reject_before_insert = Some(Error("network"));
     r.cycle(now + 1).await.unwrap();
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
     r.source.mail.get_mut(&("INBOX".into(), 2)).unwrap().seen = true;
@@ -778,7 +789,7 @@ async fn unchanged_retry_count_still_requires_the_same_uids_and_original_content
         .unwrap()
         .raw
         .push(b'!');
-    r.gmail.reject_before_insert = false;
+    r.gmail.reject_before_insert = None;
     r.cycle(now + 100).await.unwrap();
     assert_eq!(r.gmail.inserts, 0);
     assert_eq!(
@@ -1624,11 +1635,11 @@ async fn narrowing_onboarding_does_not_adopt_an_unconfirmed_arrival_outside_the_
     let now = postnaru::now();
     r.activate(now - 100).await.unwrap();
     r.source.add("INBOX", mail(false, now - 80));
-    r.gmail.reject_before_insert = true;
+    r.gmail.reject_before_insert = Some(Error("network"));
     r.cycle(now - 70).await.unwrap();
     assert_eq!(r.count("copies", "stage='in_flight'"), 1);
     r.gmail.existing("prior", MIME, true);
-    r.gmail.reject_before_insert = false;
+    r.gmail.reject_before_insert = None;
 
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
     r.first_start("\n1\n→\n").await.0.unwrap();
@@ -1975,12 +1986,50 @@ async fn v1_upgrade_keeps_completed_mail_and_the_original_label_of_uncertain_ins
 }
 
 #[tokio::test]
+async fn capability_failure_allows_a_fresh_send_only_before_append() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    let now = postnaru::now();
+    r.activate(now).await.unwrap();
+    r.source.add("INBOX", mail(false, now + 1));
+
+    let error = Error("gmail-imap-extension-missing");
+    r.gmail.reject_before_insert = Some(error);
+    r.cycle(now + 2).await.unwrap();
+    assert_eq!(r.gmail.inserts, 0);
+    assert_eq!(
+        r.count(
+            "copies",
+            "stage='prepared' AND error='gmail-imap-extension-missing'"
+        ),
+        1
+    );
+
+    r.reopen();
+    r.gmail.reject_before_insert = None;
+    r.gmail.error = Some(error); // The same failure, this time in get() after a successful APPEND.
+    r.cycle(now + 4000).await.unwrap();
+    assert_eq!(r.gmail.inserts, 1);
+    assert_eq!(
+        r.count(
+            "copies",
+            "stage='in_flight' AND error='gmail-imap-extension-missing'"
+        ),
+        1
+    );
+
+    r.reopen();
+    r.gmail.error = None;
+    assert_eq!(r.cycle(now + 8000).await.unwrap().recovered, 1);
+    assert_eq!(r.gmail.inserts, 1);
+}
+
+#[tokio::test]
 async fn zero_or_multiple_recovery_matches_never_resend_or_adopt() {
     let mut r = Rig::new().await;
     r.source.add("INBOX", mail(false, START + 1));
-    r.gmail.reject_before_insert = true;
+    r.gmail.reject_before_insert = Some(Error("network"));
     r.cycle(START + 2).await.unwrap();
-    r.gmail.reject_before_insert = false;
+    r.gmail.reject_before_insert = None;
     r.reopen();
     r.cycle(START + 100).await.unwrap();
     assert_eq!(r.gmail.inserts, 0);

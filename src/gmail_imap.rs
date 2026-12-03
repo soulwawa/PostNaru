@@ -11,7 +11,9 @@ use crate::{
 };
 use async_imap::{
     Session,
-    imap_proto::{AttributeValue, MailboxDatum, MessageSection, Response, SectionPath, Status},
+    imap_proto::{
+        AttributeValue, Capability, MailboxDatum, MessageSection, Response, SectionPath, Status,
+    },
     types::{Name, NameAttribute},
 };
 use futures_util::TryStreamExt;
@@ -46,24 +48,51 @@ impl GmailImap {
     }
 
     async fn connect(&self) -> Result<Session<tokio_native_tls::TlsStream<tokio::net::TcpStream>>> {
-        let mut s = connect("imap.gmail.com", &self.account, &self.password).await?;
-        require_gmail(&mut s).await?;
-        Ok(s)
+        gmail_session(|| connect("imap.gmail.com", &self.account, &self.password)).await
     }
+}
+
+async fn gmail_session<S, F>(mut login: impl FnMut() -> F) -> Result<Session<S>>
+where
+    S: AsyncRead + AsyncWrite + Unpin + Debug + Send,
+    F: Future<Output = Result<Session<S>>>,
+{
+    let mut session = login().await?;
+    if require_gmail(&mut session).await.is_err() {
+        // Only the read-only handshake is repeated. No mailbox command has run.
+        drop(session);
+        session = login().await?;
+        require_gmail(&mut session).await?;
+    }
+    Ok(session)
 }
 
 async fn require_gmail<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
 ) -> Result<()> {
-    if !s
-        .capabilities()
-        .await
-        .map_err(imap_error)?
-        .has_str("X-GM-EXT-1")
-    {
-        return Err(Error("gmail-imap-extension-missing"));
+    let unconfirmed = Error("gmail-imap-capability-unconfirmed");
+    let mut advertised = None;
+    checked_command(s, "CAPABILITY", |row| {
+        if let Response::Capabilities(list) = row {
+            let supports_gmail = list.iter().any(|cap| {
+                matches!(cap, Capability::Atom(name) if name.eq_ignore_ascii_case("X-GM-EXT-1"))
+            });
+            if advertised
+                .replace(supports_gmail)
+                .is_some_and(|prior| prior != supports_gmail)
+            {
+                return Err(unconfirmed);
+            }
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| unconfirmed)?;
+    match advertised {
+        Some(true) => Ok(()),
+        Some(false) => Err(Error("gmail-imap-extension-missing")),
+        None => Err(unconfirmed),
     }
-    Ok(())
 }
 
 async fn names<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -176,7 +205,7 @@ async fn fetch_fields<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     };
     let command = format!("UID FETCH {uid} (UID X-GM-MSGID FLAGS X-GM-LABELS {field})");
     let mut result = None;
-    recovery_command(s, &command, |row| {
+    checked_command(s, &command, |row| {
         let Response::Fetch(_, attrs) = row else {
             return Ok(());
         };
@@ -387,7 +416,7 @@ async fn add_verified_label<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     if fetched.labels.iter().any(|l| l == label) {
         return Ok(fetched.message.id);
     }
-    recovery_command(
+    checked_command(
         s,
         &format!("UID STORE {uid} +X-GM-LABELS (\"{label}\")"),
         |_| Ok(()),
@@ -412,7 +441,7 @@ async fn search_uids<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
 ) -> Result<Vec<u32>> {
     let mut uids = Vec::new();
     let mut searched = false;
-    recovery_command(s, &format!("UID SEARCH {criteria}"), |row| {
+    checked_command(s, &format!("UID SEARCH {criteria}"), |row| {
         if let Response::MailboxData(MailboxDatum::Search(batch)) = row {
             searched = true;
             if uids.len() + batch.len() > limit || batch.contains(&0) {
@@ -429,8 +458,8 @@ async fn search_uids<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     Ok(uids)
 }
 
-// A missing copy can authorize one resend. EOF, a partial FETCH, or a tagged NO is not a negative result.
-async fn recovery_command<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+// A partial reply cannot authorize a write. Wait for this command's tagged OK.
+async fn checked_command<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
     command: &str,
     mut collect: impl FnMut(&Response<'_>) -> Result<()>,
@@ -473,7 +502,7 @@ async fn marked_uids<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         .join(",");
     let mut remaining: HashSet<_> = batch.iter().copied().collect();
     let mut marked = Vec::new();
-    recovery_command(
+    checked_command(
         s,
         &format!("UID FETCH {set} (UID BODY.PEEK[HEADER.FIELDS (X-PostNaru-Operation)])"),
         |row| {
@@ -839,8 +868,8 @@ mod tests {
                     assert_eq!(&bytes[..expected.len()], expected);
                     assert_eq!(&bytes[expected.len()..], b"\r\n");
                 }
-                let Some(status) = next.status else { return };
                 stream.get_mut().write_all(&next.reply).await.unwrap();
+                let Some(status) = next.status else { return };
                 stream
                     .get_mut()
                     .write_all(format!("{tag} {status} synthetic reply\r\n").as_bytes())
@@ -1060,6 +1089,54 @@ mod tests {
         assert!(folders(&mut s).await.is_err());
         drop(s);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn incomplete_or_rejected_capability_reply_cannot_authorize_gmail_commands() {
+        let listed = "* CAPABILITY IMAP4rev1 X-GM-EXT-1\r\n";
+        for (reply, status) in [
+            ("", None),
+            ("", Some("OK")),
+            (listed, None),
+            (listed, Some("NO")),
+            ("* BYE logging out\r\n", None),
+            (
+                "* CAPABILITY X-GM-EXT-1\r\n* CAPABILITY IMAP4rev1\r\n",
+                Some("OK"),
+            ),
+        ] {
+            let mut capability = step("CAPABILITY", reply);
+            capability.status = status;
+            let (mut s, task) = session(vec![capability]).await;
+            assert_eq!(
+                require_gmail(&mut s).await,
+                Err(Error("gmail-imap-capability-unconfirmed"))
+            );
+            drop(s);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn capability_failure_reconnects_once_before_any_mailbox_operation() {
+        for (second, expected) in [
+            ("* CAPABILITY IMAP4rev1 x-gm-ext-1\r\n", Ok(())),
+            (
+                "* CAPABILITY IMAP4rev1\r\n",
+                Err(Error("gmail-imap-extension-missing")),
+            ),
+        ] {
+            let mut interrupted = step("CAPABILITY", []);
+            interrupted.status = None;
+            let (first, first_task) = session(vec![interrupted]).await;
+            let (second, second_task) = session(vec![step("CAPABILITY", second)]).await;
+            let mut sessions = [first, second].into_iter();
+            let result = gmail_session(|| std::future::ready(Ok(sessions.next().unwrap()))).await;
+            assert_eq!(result.map(drop), expected);
+            assert!(sessions.next().is_none());
+            first_task.await.unwrap();
+            second_task.await.unwrap();
+        }
     }
 
     #[tokio::test]

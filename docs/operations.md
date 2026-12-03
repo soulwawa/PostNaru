@@ -105,6 +105,7 @@ docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/
 | `gmail-label-invalid` | 기본 IMAP 방식은 영문·숫자·하이픈·밑줄로 된 사용자 라벨을 사용. 온보딩에서 **라벨 끄기**를 선택하거나 중지 후 `label --off`를 실행 |
 | `account-or-transport-changed`, `account-or-label-changed` | 상태 볼륨을 만들 때 사용한 계정 쌍과 전송 방식을 확인. 예전 형식의 볼륨은 당시 라벨 이름도 확인 |
 | `rate-limit`, `provider-transient`, `network` | 백오프 상태 확인. 폴링 간격/메일량을 점검. 제공자 오류 본문은 로그에 저장하지 않음 |
+| `gmail-imap-capability-unconfirmed`, `gmail-imap-extension-missing` | Gmail 로그인 후 메일 ID·라벨 기능을 조회하며, 실패하면 새 연결에서 한 번 더 조회합니다. 앞의 코드는 응답을 확인할 수 없을 때, 뒤의 코드는 정상적으로 받은 기능 목록에 `X-GM-EXT-1`이 없을 때 표시합니다. |
 | `capacity`, `storage-full` | Gmail 용량과 호스트/Docker 디스크를 각각 확인. 프로그램 밖 데이터를 자동 삭제하지 않음 |
 | `held / ambiguous-arrival` | 과거 이동·경계 초·동일 원문+수신 시각 충돌 가능성. 자동 해제/복사하지 않음 |
 | `in_flight` | Gmail 도착 결과 미확정. 일반 실행에서는 이전 전송 표식을 확인하고, IMAP으로 가져올 과거 메일은 Gmail 기존 원본까지 대조합니다. |
