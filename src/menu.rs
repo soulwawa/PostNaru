@@ -233,7 +233,7 @@ impl Layout {
             if gap > 0 {
                 lines.push(format!(
                     "{}{}{}",
-                    style(brand).black().on_cyan().bold(),
+                    style(brand).black().on_cyan(),
                     " ".repeat(gap),
                     style(route).bold()
                 ));
@@ -304,7 +304,7 @@ impl Layout {
         lines
     }
 
-    fn hints(&self, groups: &[&str]) -> Vec<String> {
+    pub(crate) fn hints(&self, groups: &[&str]) -> Vec<String> {
         self.wrap(
             groups.iter().map(|group| {
                 let (key, action) = group.split_once(' ').unwrap_or((group, ""));

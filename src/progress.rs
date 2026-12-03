@@ -5,7 +5,7 @@ use crate::{
     now,
     state::QueueProgress,
 };
-use console::{Alignment, Key, Term, measure_text_width, pad_str, style};
+use console::{Alignment, Key, Style, Term, measure_text_width, pad_str, style, truncate_str};
 use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -80,10 +80,10 @@ impl Notice {
         }
     }
 
-    fn lines(&self, layout: &Layout, cause: &str) -> Vec<String> {
-        let (badge, next) = match self.follow_up {
+    fn presentation(&self) -> (&'static str, &'static str, Style) {
+        match self.follow_up {
             FollowUp::RetryMail => (
-                style("[자동 재확인]").blue(),
+                "자동 재확인",
                 if matches!(
                     self.code.as_str(),
                     "copy-label-unverified" | "gmail-append-response-timeout"
@@ -92,22 +92,95 @@ impl Notice {
                 } else {
                     "이 메일은 다시 확인합니다. 다른 메일은 계속 처리합니다."
                 },
+                Style::new().blue().bright(),
             ),
             FollowUp::RetryCycle => (
-                style("[재시도 대기]").yellow(),
+                "재시도 대기",
                 "다음 확인 때 동기화를 다시 시도합니다.",
+                Style::new().yellow(),
             ),
-            FollowUp::Check => (style("[확인 필요]").yellow(), ""),
-            FollowUp::Info => (style("[처리 안내]").cyan(), ""),
-        };
-        let mut lines =
-            vec![layout.clip(&format!("{}  {}", badge.bold(), style("최근 알림").dim()))];
-        lines.extend(layout.wrap(cause.split_whitespace(), " "));
-        if !next.is_empty() {
-            lines.extend(layout.wrap(next.split_whitespace(), " "));
+            FollowUp::Check => ("확인 필요", "", Style::new().yellow()),
+            FollowUp::Info => ("처리 안내", "", Style::new().cyan()),
         }
-        lines
     }
+}
+
+fn notice_panel(layout: &Layout, cause: &str, notice: Option<&Notice>) -> Vec<String> {
+    let (kind, next, accent) = notice.map_or_else(
+        || ("처리 안내", "", Style::new().cyan()),
+        Notice::presentation,
+    );
+    let width = layout.width;
+    if width < 6 {
+        return vec![layout.clip(kind)];
+    }
+    let badge = format!(" {kind} ");
+    let badge = truncate_str(&badge, width - 3, "…");
+    let rail = width - 3 - measure_text_width(&badge);
+    let title = "─ 최근 알림 ";
+    let title = if measure_text_width(title) <= rail {
+        title
+    } else {
+        ""
+    };
+    let mut lines = vec![format!(
+        "{}{}{}",
+        accent.apply_to(format!(
+            "╭{title}{}",
+            "─".repeat(rail - measure_text_width(title))
+        )),
+        accent.clone().reverse().bold().apply_to(badge),
+        accent.apply_to("─╮"),
+    )];
+    let padding = if width >= 44 { "  " } else { " " };
+    let body = Layout {
+        width: width - 2 * (1 + padding.len()),
+        height: layout.height,
+    };
+    let side = accent.apply_to("│");
+    let row = |s: &str| {
+        format!(
+            "{side}{padding}{}{padding}{side}",
+            pad_str(s, body.width, Alignment::Left, None)
+        )
+    };
+    let spacious = width >= 44 && layout.height >= 22;
+    if spacious {
+        lines.push(row(""));
+    }
+    for line in body.wrap(cause.split_whitespace(), " ") {
+        lines.push(row(&style(line).bold().to_string()));
+    }
+    if !next.is_empty() {
+        let indent = if width >= 44 { 2 } else { 0 };
+        let note = Layout {
+            width: body.width - indent,
+            height: layout.height,
+        };
+        for (i, line) in note
+            .wrap(next.split_whitespace(), " ")
+            .into_iter()
+            .enumerate()
+        {
+            let prefix = if indent == 0 {
+                ""
+            } else if i == 0 {
+                "↳ "
+            } else {
+                "  "
+            };
+            lines.push(row(&format!("{}{line}", accent.apply_to(prefix))));
+        }
+    }
+    if spacious {
+        lines.push(row(""));
+    }
+    lines.push(
+        accent
+            .apply_to(format!("╰{}╯", "─".repeat(width - 2)))
+            .to_string(),
+    );
+    lines
 }
 
 impl Frame {
@@ -172,6 +245,32 @@ impl Frame {
         time: i64,
         can_stop: bool,
     ) -> (Vec<String>, usize) {
+        if let Some(page) = page.filter(|_| self.has_details()) {
+            return self.detail_page(layout, page, can_stop);
+        }
+        let detail_key = match (self.notice.is_some(), self.reasons.is_empty()) {
+            (true, true) => Some("Enter 알림 상세"),
+            (true, false) => Some("Enter 알림·보류 상세"),
+            (false, false) => Some("Enter 보류 사유 펼치기"),
+            (false, true) => None,
+        };
+        let footer = monitor_keys(layout, detail_key, can_stop);
+        let room = layout.height.saturating_sub(footer.len());
+        let mut panel = if self.notice.is_some() || !self.issue.is_empty() {
+            notice_panel(layout, &self.issue, self.notice.as_ref())
+        } else {
+            Vec::new()
+        };
+        // On a very short screen keep the notice heading and its closing edge.
+        let panel_room = room.saturating_sub(1);
+        if panel.len() > panel_room {
+            let bottom = panel.pop();
+            panel.truncate(panel_room - usize::from(panel_room > 1));
+            if panel_room > 1 {
+                panel.extend(bottom);
+            }
+        }
+        let summary_room = room.saturating_sub(panel.len());
         let mut lines = layout.brand();
         if layout.height >= 14 {
             lines.push(layout.rule(true));
@@ -189,150 +288,185 @@ impl Frame {
                 counts.waiting,
             ];
             let total: usize = values.iter().sum();
-            let heading = format!("전체 {total}통");
+            let total_label = format!("전체 {total}통");
+            let heading = if layout.width >= 44 {
+                format!(
+                    "{}   {}",
+                    style("연동 현황").bold(),
+                    style(&total_label).cyan()
+                )
+            } else {
+                total_label
+            };
             if measure_text_width(&heading) + measure_text_width(&phase) + 2 <= layout.width {
                 lines.push(layout.columns(&heading, &phase));
             } else {
                 lines.push(layout.clip(&heading));
                 lines.push(layout.clip(&phase));
             }
+            let graph_index = lines.len();
             lines.push(bar(&values, layout.width));
             if layout.height >= 18 {
                 lines.push(String::new());
             }
             let labels = ["연동 완료", "재확인 필요", "보류", "처리 대기"];
-            let label_width = labels
-                .iter()
-                .map(|s| measure_text_width(s))
-                .max()
-                .unwrap_or(0);
-            let amount_width =
-                measure_text_width(&format!("{}통", values.iter().max().unwrap_or(&0)));
-            for (i, (label, value)) in labels.into_iter().zip(values).enumerate() {
-                let mark = segment(i, 1);
-                let amount = format!("{value}통");
-                let row = format!(
-                    "{mark} {}  {}",
-                    pad_str(label, label_width, Alignment::Left, None),
-                    pad_str(&amount, amount_width, Alignment::Right, None)
-                );
-                let row = if measure_text_width(&row) <= layout.width {
-                    row
-                } else {
-                    layout.columns(&format!("{mark} {label}"), &amount)
-                };
-                if i == 2 && value > 0 {
-                    let new = value.saturating_sub(self.previous_held);
-                    let parts = format!("기존 {}통 + 이번 {new}통", value - new);
-                    let with_parts = format!("{row}  {}", style(format!("({parts})")).dim());
-                    if measure_text_width(&with_parts) <= layout.width {
-                        lines.push(with_parts);
+            if !panel.is_empty()
+                && lines[header_len..].iter().filter(|r| !r.is_empty()).count() + labels.len()
+                    > summary_room
+            {
+                let labels = ["완료", "재확인 필요", "보류", "대기"];
+                let groups = labels
+                    .into_iter()
+                    .zip(values)
+                    .map(|(label, n)| format!("{label} {n}통"))
+                    .collect::<Vec<_>>();
+                let compact: Vec<_> = groups
+                    .chunks(2)
+                    .flat_map(|pair| layout.wrap(pair, "  "))
+                    .collect();
+                if graph_index - header_len + 1 + compact.len() > summary_room {
+                    lines.truncate(graph_index);
+                }
+                lines.extend(compact);
+            } else {
+                let label_width = labels
+                    .iter()
+                    .map(|s| measure_text_width(s))
+                    .max()
+                    .unwrap_or(0);
+                let amount_width =
+                    measure_text_width(&format!("{}통", values.iter().max().unwrap_or(&0)));
+                for (i, (label, value)) in labels.into_iter().zip(values).enumerate() {
+                    let mark = segment(i, 1);
+                    let amount = format!("{value}통");
+                    let row = format!(
+                        "{mark} {}  {}",
+                        pad_str(label, label_width, Alignment::Left, None),
+                        pad_str(&amount, amount_width, Alignment::Right, None)
+                    );
+                    let row = if measure_text_width(&row) <= layout.width {
+                        row
+                    } else {
+                        layout.columns(&format!("{mark} {label}"), &amount)
+                    };
+                    if i == 2 && value > 0 {
+                        let new = value.saturating_sub(self.previous_held);
+                        let parts = format!("기존 {}통 + 이번 {new}통", value - new);
+                        let with_parts = format!("{row}  {}", style(format!("({parts})")).dim());
+                        if measure_text_width(&with_parts) <= layout.width {
+                            lines.push(with_parts);
+                        } else {
+                            lines.push(row);
+                            lines.extend(
+                                layout
+                                    .wrap(parts.split_whitespace(), " ")
+                                    .into_iter()
+                                    .map(|s| style(s).dim().to_string()),
+                            );
+                        }
                     } else {
                         lines.push(row);
-                        lines.extend(
-                            layout
-                                .wrap(parts.split_whitespace(), " ")
-                                .into_iter()
-                                .map(|s| style(s).dim().to_string()),
-                        );
                     }
-                } else {
-                    lines.push(row);
                 }
             }
         } else {
             lines.push(layout.clip(&format!("동기화 현황 · {phase}")));
         }
-        let mut pages = 0;
-        let footer_with = |detail: Option<&str>| {
-            layout.wrap(
-                detail
-                    .into_iter()
-                    .chain(can_stop.then_some("S 연동 종료"))
-                    .chain(["Ctrl+C 화면 닫기"]),
-                "  ·  ",
-            )
-        };
-        let mut footer = footer_with(self.has_details().then_some(
-            match (page, &self.notice, self.reasons.is_empty()) {
-                (Some(_), _, _) => "Enter 접기",
-                (None, Some(_), true) => "Enter 알림 상세",
-                (None, Some(_), false) => "Enter 알림·보류 상세",
-                _ => "Enter 보류 사유 펼치기",
-            },
-        ));
-        let notice_lines = match &self.notice {
-            Some(notice) => notice.lines(layout, &self.issue),
-            None if !self.issue.is_empty() => layout.wrap(self.issue.split_whitespace(), " "),
-            None => Vec::new(),
-        };
-        let room = layout.height.saturating_sub(footer.len());
-        let summary_room = room.saturating_sub(notice_lines.len());
-        if !notice_lines.is_empty() && lines.len() > summary_room {
-            let remove = (lines.len() - summary_room).min(header_len);
-            lines.drain(..remove);
+        if lines.len() > summary_room {
+            lines.drain(..header_len);
             lines.retain(|line| !line.is_empty());
             lines.truncate(summary_room);
         }
         if !self.activity.is_empty() {
             let activity = layout.wrap(self.activity.split_whitespace(), " ");
-            if notice_lines.is_empty() || lines.len() + activity.len() <= summary_room {
+            if lines.len() + activity.len() <= summary_room {
                 lines.extend(activity);
             }
         }
-        lines.extend(notice_lines);
-        if layout.height >= 14 && lines.len() < room {
-            lines.push(layout.rule(false));
+        if !panel.is_empty() && lines.len() < summary_room {
+            lines.push(String::new());
         }
-
-        if self.has_details()
-            && let Some(page) = page
-        {
-            let next_footer = footer_with(Some("Enter 다음 쪽"));
-            let footer_height = footer.len().max(next_footer.len());
-            let compact = lines.len() + footer_height + 2 > layout.height;
-            if compact {
-                lines = vec![layout.clip(if self.notice.is_some() {
-                    "알림 상세"
-                } else {
-                    "이번 보류 사유"
-                })];
-            }
-            let mut details = Vec::new();
-            if let Some(notice) = &self.notice {
-                let code_line = format!("진단 코드 · {}", notice.code);
-                if measure_text_width(&code_line) <= layout.width {
-                    details.push(code_line);
-                } else {
-                    details.push(layout.clip("진단 코드"));
-                    details.extend(layout.wrap(notice.code.chars().map(|c| c.to_string()), ""));
-                }
-                if compact {
-                    details.extend(notice.lines(layout, &self.issue));
-                }
-                if !self.reasons.is_empty() {
-                    details.push("이번 보류 사유".to_owned());
-                }
-            }
-            for (reason, count) in &self.reasons {
-                details
-                    .extend(layout.wrap(format!("{count}통 · {reason}").split_whitespace(), " "));
-            }
-            let space = layout
-                .height
-                .saturating_sub(lines.len() + footer_height + 1)
-                .max(1);
-            pages = details.len().div_ceil(space);
-            let page = page.min(pages.saturating_sub(1));
-            lines.extend(details.into_iter().skip(page * space).take(space));
-            if page + 1 < pages {
-                footer = next_footer;
-            }
-        }
-        lines.truncate(layout.height.saturating_sub(footer.len()));
-        lines.extend(footer);
-        (lines, pages)
+        lines.extend(panel);
+        (with_toolbar(layout, lines, footer), 0)
     }
+
+    fn detail_page(&self, layout: &Layout, page: usize, can_stop: bool) -> (Vec<String>, usize) {
+        let close = monitor_keys(layout, Some("Enter 접기"), can_stop);
+        let next = monitor_keys(layout, Some("Enter 다음 쪽"), can_stop);
+        let footer_height = close.len().max(next.len());
+        let mut lines = layout.brand();
+        if layout.height >= 14 {
+            lines.push(layout.rule(true));
+        }
+        let title = if self.notice.is_some() {
+            "알림 상세"
+        } else {
+            "이번 보류 사유"
+        };
+        lines.push(style(layout.clip(title)).bold().to_string());
+        if layout.height >= 18 {
+            lines.push(String::new());
+        }
+        let mut details = Vec::new();
+        if let Some(notice) = &self.notice {
+            let panel = notice_panel(layout, &self.issue, Some(notice));
+            let fits_panel = lines.len() + panel.len() + footer_height + 4 <= layout.height;
+            if fits_panel {
+                lines.extend(panel);
+                lines.push(String::new());
+            }
+            let code_line = format!("진단 코드 · {}", notice.code);
+            if measure_text_width(&code_line) <= layout.width {
+                details.push(code_line);
+            } else {
+                details.push(layout.clip("진단 코드"));
+                details.extend(layout.wrap(notice.code.chars().map(|c| c.to_string()), ""));
+            }
+            if !fits_panel {
+                let (kind, follow_up, accent) = notice.presentation();
+                details.push(accent.bold().apply_to(layout.clip(kind)).to_string());
+                details.extend(layout.wrap(self.issue.split_whitespace(), " "));
+                if !follow_up.is_empty() {
+                    details.extend(layout.wrap(follow_up.split_whitespace(), " "));
+                }
+            }
+            if !self.reasons.is_empty() {
+                details.push(style(layout.clip("이번 보류 사유")).bold().to_string());
+            }
+        }
+        for (reason, count) in &self.reasons {
+            details.extend(layout.wrap(format!("{count}통 · {reason}").split_whitespace(), " "));
+        }
+        let space = layout
+            .height
+            .saturating_sub(lines.len() + footer_height + 1)
+            .max(1);
+        let pages = details.len().div_ceil(space);
+        let page = page.min(pages.saturating_sub(1));
+        lines.extend(details.into_iter().skip(page * space).take(space));
+        let footer = if page + 1 < pages { next } else { close };
+        (with_toolbar(layout, lines, footer), pages)
+    }
+}
+
+fn monitor_keys(layout: &Layout, detail: Option<&str>, can_stop: bool) -> Vec<String> {
+    let keys = detail
+        .into_iter()
+        .chain(can_stop.then_some("S 연동 종료"))
+        .chain(["Ctrl+C 화면 닫기"])
+        .collect::<Vec<_>>();
+    layout.hints(&keys)
+}
+
+fn with_toolbar(layout: &Layout, mut lines: Vec<String>, footer: Vec<String>) -> Vec<String> {
+    let room = layout.height.saturating_sub(footer.len());
+    lines.truncate(room);
+    if lines.len() < room {
+        lines.resize(room - 1, String::new());
+        lines.push(layout.rule(false));
+    }
+    lines.extend(footer.into_iter().take(layout.height));
+    lines
 }
 
 fn segment(index: usize, width: usize) -> String {
@@ -576,6 +710,21 @@ mod tests {
     use super::*;
     use console::strip_ansi_codes;
 
+    fn screen_text(rows: &[String]) -> String {
+        rows.iter()
+            .map(|row| strip_ansi_codes(row))
+            .map(|row| {
+                row.trim()
+                    .trim_matches('│')
+                    .trim()
+                    .trim_start_matches("↳ ")
+                    .to_owned()
+            })
+            .filter(|line| !line.is_empty())
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+
     #[test]
     fn bar_uses_the_terminal_width_and_preserves_small_nonempty_groups() {
         let bar_text = bar(&[12, 7, 27, 157], 76);
@@ -683,9 +832,9 @@ mod tests {
         );
         for width in [35, 76] {
             let (rows, _) = frame.lines(&Layout { width, height: 24 }, None, 0, false);
-            let text = rows.join(" ");
+            let text = screen_text(&rows);
             assert!(
-                text.contains("[자동 재확인]") && text.contains("Gmail에서 찾은 메일 1통의 라벨")
+                text.contains("자동 재확인") && text.contains("Gmail에서 찾은 메일 1통의 라벨")
             );
             assert!(text.contains("재전송 없이 이 메일만 다시 확인합니다."));
             assert!(text.contains("204통") && text.contains("15통"));
@@ -711,13 +860,35 @@ mod tests {
             let layout = Layout { width, height };
             let render = |page| {
                 let (rows, pages) = frame.lines(&layout, page, 0, true);
-                assert!(rows.len() <= height);
+                assert_eq!(rows.len(), height);
                 assert!(rows.iter().all(|row| measure_text_width(row) <= width));
-                (strip_ansi_codes(&rows.join(" ")).into_owned(), pages)
+                if page.is_none() {
+                    let visible: Vec<_> = rows.iter().map(|r| strip_ansi_codes(r)).collect();
+                    let top = visible.iter().position(|r| r.starts_with('╭')).unwrap();
+                    let bottom = visible.iter().position(|r| r.starts_with('╰')).unwrap();
+                    let keys = visible
+                        .iter()
+                        .position(|r| r.contains("Enter 알림 상세"))
+                        .unwrap();
+                    assert!(top > 0 && bottom > top + 1 && keys > bottom);
+                    for row in &visible[top..=bottom] {
+                        assert_eq!(measure_text_width(row), width);
+                    }
+                    for row in &visible[top + 1..bottom] {
+                        assert!(row.starts_with('│') && row.ends_with('│'));
+                    }
+                    assert!(visible.last().unwrap().contains("Ctrl+C 화면 닫기"));
+                    if width == 76 {
+                        assert!(visible[top - 1].is_empty() && visible[keys - 1].starts_with('─'));
+                    }
+                }
+                (screen_text(&rows), pages)
             };
             let (main, _) = render(None);
             assert!(
-                main.contains("204통") && main.contains("[자동 재확인]"),
+                ["204통", "12통", "2통", "190통", "자동 재확인"]
+                    .iter()
+                    .all(|s| main.contains(s)),
                 "{main}"
             );
             assert!(main.contains("이번 Gmail 연결에서는 메일과 라벨을 확인할 수 없었습니다."));
@@ -748,7 +919,7 @@ mod tests {
             )
             .0
             .join(" ");
-        assert!(text.contains("[재시도 대기]") && text.contains("60초"));
+        assert!(text.contains("재시도 대기") && text.contains("60초"));
         assert!(!text.contains("다른 메일은 계속 처리합니다."));
     }
 
@@ -765,8 +936,8 @@ mod tests {
             (Error("future-mail-error"), "이번 작업을 마치지 못했습니다."),
         ] {
             frame.observe(QueueProgress::default(), Some(error));
-            let main = frame.lines(&layout, None, 0, false).0.join(" ");
-            assert!(main.contains(expected) && !main.contains("[자동 재확인]"));
+            let main = screen_text(&frame.lines(&layout, None, 0, false).0);
+            assert!(main.contains(expected) && !main.contains("자동 재확인"));
             assert!(!main.contains(error.0));
             let detail = frame.lines(&layout, Some(0), 0, false).0.join(" ");
             assert!(detail.contains(error.0));
