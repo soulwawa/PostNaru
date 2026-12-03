@@ -431,7 +431,7 @@ impl Layout {
             breakdown.extend([
                 format!("대상 {in_range}통"),
                 format!("완료 {completed}통"),
-                format!("보류 {held}통"),
+                format!("제외 {held}통"),
             ]);
         } else {
             breakdown.push(format!("범위 대상 {in_range}통"));
@@ -441,10 +441,10 @@ impl Layout {
         } else if !compact {
             breakdown.push(format!("이미 완료 {completed}통"));
             if discarded > 0 {
-                breakdown.push(format!("스팸·휴지통 보류 {discarded}통"));
+                breakdown.push(format!("스팸·휴지통 자동 제외 {discarded}통"));
             }
             if held > discarded || discarded == 0 {
-                breakdown.push(format!("보류 {}통", held - discarded));
+                breakdown.push(format!("자동 제외 {}통", held - discarded));
             }
         }
         if completed + held > 0 && excluded > completed + held {
@@ -516,8 +516,10 @@ impl Layout {
         };
         let note = if retries > 0 {
             "Gmail 검색에 누락된 메일은 중복될 수 있습니다."
+        } else if held > 0 {
+            "자동 제외된 메일은 다시 가져오지 않고 네이버 읽음도 반영하지 않습니다."
         } else if excluded > 0 {
-            "이력 제외에는 전송 완료·삭제·보류 기록이 포함됩니다."
+            "이미 처리한 메일은 다시 가져오지 않습니다."
         } else {
             "시작 후에는 새 메일도 계속 받습니다."
         };
@@ -1166,7 +1168,7 @@ mod tests {
         assert!(
             lines
                 .iter()
-                .any(|line| line.contains("완료 12통") && line.contains("보류 2통"))
+                .any(|line| line.contains("완료 12통") && line.contains("제외 2통"))
         );
         assert!(lines.iter().any(|line| line.contains("› 취소")));
     }

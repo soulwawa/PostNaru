@@ -50,7 +50,7 @@ impl std::fmt::Display for Report {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         let mut actions = self.mail_actions();
         if self.held > 0 {
-            actions.push(format!("새로 보류 {}통", self.held));
+            actions.push(format!("자동 처리에서 {}통 제외", self.held));
         }
         if actions.is_empty() {
             write!(f, "이번 처리 · 새로 처리한 메일이 없습니다.")?;
@@ -60,7 +60,7 @@ impl std::fmt::Display for Report {
         if self.held_in_spam_or_trash > 0 {
             write!(
                 f,
-                "\n  보류 사유 · {}통은 Gmail 스팸함 또는 휴지통에서 같은 메일 ID를 찾았습니다.",
+                "\n  제외 사유 · Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견 {}통 · 자동 재시도 없음",
                 self.held_in_spam_or_trash
             )?;
         }

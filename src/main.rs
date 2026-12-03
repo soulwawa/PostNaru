@@ -367,11 +367,9 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
             let mut last_progress = None;
             let mut last_issue = None;
             let feed = progress::Feed::open(&config.state_dir).ok();
+            let mut frame = progress::Frame::default();
             loop {
-                let mut frame = progress::Frame::default();
-                if let Some(counts) = last_progress {
-                    frame.observe(counts, None);
-                }
+                frame.begin_cycle();
                 let show_progress = |state: &State, update: engine::CycleUpdate<'_>| {
                     let (folders, issue) = match update {
                         engine::CycleUpdate::Working(step) => {
@@ -383,16 +381,20 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                         }
                         engine::CycleUpdate::Queue(folders, issue) => (folders, issue),
                     };
-                    let counts = state.queue_progress(folders)?;
-                    if let Some(feed) = &feed {
-                        frame.observe(counts, issue);
-                        feed.publish(&frame);
-                    }
+                    let (counts, reasons) = state.queue_progress_with_reasons(folders)?;
                     if human_logs {
                         if last_progress != Some(counts) {
                             let total =
                                 counts.completed + counts.retrying + counts.held + counts.waiting;
                             println!("전체 {total}통 · {counts}");
+                        }
+                        if last_progress.is_none() && counts.held > 0 {
+                            for (reason, n) in &reasons {
+                                println!("  제외 사유 · {n}통 · {reason}");
+                            }
+                            println!(
+                                "  제외된 메일은 자동 재시도와 네이버 읽음 반영 대상에서 빠집니다."
+                            );
                         }
                         if let Some(e) = issue.filter(|e| Some(*e) != last_issue) {
                             println!("  {}", e.progress_message());
@@ -402,6 +404,10 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                         println!("{} · {}", counts, e.progress_message());
                     } else if last_progress != Some(counts) {
                         println!("{counts}");
+                    }
+                    if let Some(feed) = &feed {
+                        frame.observe(counts, reasons, issue);
+                        feed.publish(&frame);
                     }
                     last_progress = Some(counts);
                     Ok(())

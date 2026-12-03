@@ -1,6 +1,6 @@
 use crate::{
     engine::{Report, Work},
-    error::{Error, Result},
+    error::{Error, Result, UNKNOWN_EXCLUSION},
     menu::{Layout, terminal_key},
     now,
     state::QueueProgress,
@@ -25,6 +25,7 @@ use tokio::{
 
 const SOCKET: &str = "progress.sock";
 const QUIET_SECONDS: i64 = 60;
+const EXCLUSION_POLICY: &str = "자동 재시도 없음 · 네이버 읽음 반영 없음";
 
 // Only counts and fixed application messages cross this local, read-only connection.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -195,6 +196,15 @@ fn notice_panel(layout: &Layout, cause: &str, notice: Option<&Notice>) -> Vec<St
 }
 
 impl Frame {
+    pub fn begin_cycle(&mut self) {
+        *self = Self {
+            counts: self.counts,
+            previous_held: self.counts.map_or(0, |counts| counts.held),
+            reasons: std::mem::take(&mut self.reasons),
+            ..Default::default()
+        };
+    }
+
     pub fn working(&mut self, step: Work, at: i64) {
         self.work = Some(ReportedWork { step, at });
         self.next_check = None;
@@ -210,10 +220,15 @@ impl Frame {
     }
 
     fn has_details(&self) -> bool {
-        self.notice.is_some() || !self.reasons.is_empty()
+        self.notice.is_some() || self.counts.is_some_and(|c| c.held > 0)
     }
 
-    pub fn observe(&mut self, counts: QueueProgress, issue: Option<Error>) {
+    pub fn observe(
+        &mut self,
+        counts: QueueProgress,
+        reasons: BTreeMap<String, usize>,
+        issue: Option<Error>,
+    ) {
         if let Some(work) = &mut self.work {
             work.at = now();
         }
@@ -221,19 +236,44 @@ impl Frame {
         if previous.is_none() {
             self.previous_held = counts.held;
         }
-        let added = counts.held.saturating_sub(previous.unwrap_or(counts).held);
-        if added > 0 {
-            let reason = match issue {
-                Some(Error("existing-mail-in-spam-or-trash")) => {
-                    "Gmail 스팸함 또는 휴지통에서 같은 메일 ID를 찾았습니다.".into()
-                }
-                Some(e) => e.progress_message().into_owned(),
-                None => "보류 사유를 확인할 수 없습니다.".into(),
-            };
-            *self.reasons.entry(reason).or_default() += added;
-        } else if let Some(e) = issue {
+        self.reasons = reasons;
+        if let Some(e) = issue.filter(|_| counts.held <= previous.unwrap_or(counts).held) {
             self.set_notice(e, false);
         }
+    }
+
+    fn exclusion_counts(&self) -> impl Iterator<Item = (&str, usize)> {
+        // Older monitor frames only supplied reasons for the current cycle.
+        let missing = self
+            .counts
+            .map_or(0, |c| c.held)
+            .saturating_sub(self.reasons.values().sum());
+        self.reasons
+            .iter()
+            .map(|(reason, n)| (reason.as_str(), *n))
+            .chain((missing > 0).then_some((UNKNOWN_EXCLUSION, missing)))
+    }
+
+    fn exclusion_summary(&self, layout: &Layout, room: usize) -> Vec<String> {
+        let Some((reason, count)) = self.exclusion_counts().max_by_key(|(_, count)| *count) else {
+            return Vec::new();
+        };
+        let remaining = self.counts.map_or(0, |c| c.held).saturating_sub(count);
+        let mut text = format!("제외 사유 · {count}통 · {reason}");
+        if remaining > 0 {
+            text.push_str(&format!(" (외 {remaining}통)"));
+        }
+        let mut lines = layout.wrap(text.split_whitespace(), " ");
+        let policy = layout.wrap(EXCLUSION_POLICY.split(" · "), " · ");
+        if lines.len() + policy.len() > room {
+            lines.clear();
+        }
+        lines.extend(policy);
+        lines.truncate(room);
+        lines
+            .into_iter()
+            .map(|s| style(s).yellow().to_string())
+            .collect()
     }
 
     pub fn finish(&mut self, report: &Report) {
@@ -329,11 +369,12 @@ impl Frame {
         if let Some(page) = page.filter(|_| self.has_details()) {
             return self.detail_page(layout, page, can_stop, &badge);
         }
-        let detail_key = match (self.notice.is_some(), self.reasons.is_empty()) {
-            (true, true) => Some("Enter 알림 상세"),
-            (true, false) => Some("Enter 알림·보류 상세"),
-            (false, false) => Some("Enter 보류 사유 펼치기"),
-            (false, true) => None,
+        let excluded = self.counts.is_some_and(|c| c.held > 0);
+        let detail_key = match (self.notice.is_some(), excluded) {
+            (true, true) => Some("Enter 알림·제외 사유"),
+            (true, false) => Some("Enter 알림 상세"),
+            (false, true) => Some("Enter 제외 사유"),
+            (false, false) => None,
         };
         let footer = monitor_keys(layout, detail_key, can_stop);
         let room = layout.height.saturating_sub(footer.len());
@@ -351,7 +392,9 @@ impl Frame {
                 panel.extend(bottom);
             }
         }
-        let summary_room = room.saturating_sub(panel.len());
+        let available = room.saturating_sub(panel.len());
+        let exclusion_note = self.exclusion_summary(layout, available.saturating_sub(5));
+        let summary_room = available - exclusion_note.len();
         let mut lines = layout.brand();
         if layout.height >= 14 {
             lines.push(layout.rule(true));
@@ -400,12 +443,12 @@ impl Frame {
             if layout.height >= 18 {
                 lines.push(String::new());
             }
-            let labels = ["연동 완료", "재확인 필요", "보류", "처리 대기"];
-            if !panel.is_empty()
+            let labels = ["연동 완료", "재확인 필요", "자동 처리 제외", "처리 대기"];
+            if (!panel.is_empty() || excluded)
                 && lines[header_len..].iter().filter(|r| !r.is_empty()).count() + labels.len()
                     > summary_room
             {
-                let labels = ["완료", "재확인 필요", "보류", "대기"];
+                let labels = ["완료", "재확인 필요", "자동 제외", "대기"];
                 let groups = labels
                     .into_iter()
                     .zip(values)
@@ -446,7 +489,7 @@ impl Frame {
                     } else {
                         layout.columns(&format!("{mark} {label}"), &amount)
                     };
-                    if i == 2 && value > 0 {
+                    if i == 2 && value > self.previous_held {
                         let new = value.saturating_sub(self.previous_held);
                         let parts = format!("기존 {}통 + 이번 {new}통", value - new);
                         let with_parts = format!("{row}  {}", style(format!("({parts})")).dim());
@@ -454,12 +497,14 @@ impl Frame {
                             lines.push(with_parts);
                         } else {
                             lines.push(row);
-                            lines.extend(
-                                layout
-                                    .wrap(parts.split_whitespace(), " ")
-                                    .into_iter()
-                                    .map(|s| style(s).dim().to_string()),
-                            );
+                            let wrapped = layout.wrap(parts.split_whitespace(), " ");
+                            let used = lines[header_len..].iter().filter(|r| !r.is_empty()).count();
+                            // Keep the final waiting count visible before the optional breakdown.
+                            if used + wrapped.len() < summary_room {
+                                lines.extend(
+                                    wrapped.into_iter().map(|s| style(s).dim().to_string()),
+                                );
+                            }
                         }
                     } else {
                         lines.push(row);
@@ -481,7 +526,11 @@ impl Frame {
                 lines.extend(activity);
             }
         }
-        if !panel.is_empty() && lines.len() < summary_room {
+        if !exclusion_note.is_empty() && lines.len() < summary_room {
+            lines.push(String::new());
+        }
+        lines.extend(exclusion_note);
+        if !panel.is_empty() && lines.len() < available {
             lines.push(String::new());
         }
         lines.extend(panel);
@@ -505,7 +554,7 @@ impl Frame {
         let title = if self.notice.is_some() {
             "알림 상세"
         } else {
-            "이번 보류 사유"
+            "자동 처리 제외"
         };
         let title = style(layout.clip(title)).bold().to_string();
         if measure_text_width(&title) + measure_text_width(badge) + 2 <= layout.width {
@@ -539,12 +588,28 @@ impl Frame {
                     details.extend(layout.wrap(follow_up.split_whitespace(), " "));
                 }
             }
-            if !self.reasons.is_empty() {
-                details.push(style(layout.clip("이번 보류 사유")).bold().to_string());
-            }
         }
-        for (reason, count) in &self.reasons {
-            details.extend(layout.wrap(format!("{count}통 · {reason}").split_whitespace(), " "));
+        if let Some(counts) = self.counts.filter(|c| c.held > 0) {
+            details.push(
+                style(layout.clip(&format!("누적 제외 사유 · {}통", counts.held)))
+                    .bold()
+                    .to_string(),
+            );
+            details.extend(layout.wrap(EXCLUSION_POLICY.split_whitespace(), " "));
+            if counts.held > self.previous_held {
+                let new = counts.held - self.previous_held;
+                details.extend(layout.wrap(
+                    [
+                        format!("기존 {}통", self.previous_held),
+                        format!("이번 {new}통"),
+                    ],
+                    " + ",
+                ));
+            }
+            for (reason, count) in self.exclusion_counts() {
+                details
+                    .extend(layout.wrap(format!("{count}통 · {reason}").split_whitespace(), " "));
+            }
         }
         let space = layout
             .height
@@ -828,6 +893,10 @@ mod tests {
     use super::*;
     use console::strip_ansi_codes;
 
+    fn exclusions(code: &str, n: usize) -> BTreeMap<String, usize> {
+        [(crate::error::exclusion_reason(Some(code)).to_owned(), n)].into()
+    }
+
     fn screen_text(rows: &[String]) -> String {
         rows.iter()
             .map(|row| strip_ansi_codes(row))
@@ -882,6 +951,7 @@ mod tests {
                 waiting: 98,
                 ..Default::default()
             },
+            BTreeMap::new(),
             None,
         );
         frame.working(Work::GmailRead, 100);
@@ -925,7 +995,7 @@ mod tests {
     }
 
     #[test]
-    fn dashboard_keeps_the_cycle_baseline_and_only_opens_its_own_hold_reasons() {
+    fn dashboard_shows_cumulative_exclusions_and_explains_the_retry_policy() {
         let initial = QueueProgress {
             completed: 12,
             retrying: 7,
@@ -933,14 +1003,17 @@ mod tests {
             waiting: 182,
         };
         let mut view = Frame::default();
-        view.observe(initial, None);
+        let mut reasons = exclusions("source-missing", 2);
+        view.observe(initial, reasons.clone(), None);
         for n in 1..=25 {
+            reasons.extend(exclusions("existing-mail-in-spam-or-trash", n));
             view.observe(
                 QueueProgress {
                     held: 2 + n,
                     waiting: 182 - n,
                     ..initial
                 },
+                reasons.clone(),
                 Some(Error("existing-mail-in-spam-or-trash")),
             );
         }
@@ -956,35 +1029,90 @@ mod tests {
             },
         ] {
             let (rows, _) = view.lines(&layout, None, 100, true);
-            let text = rows.join("\n");
+            let text = screen_text(&rows);
             assert!(
-                text.contains("203통")
-                    && text.contains("27통")
-                    && text.contains("기존 2통 + 이번 25통")
+                ["203통", "27통", "157통", "기존 2통 + 이번 25통"]
+                    .iter()
+                    .all(|item| text.contains(item)),
+                "{text}"
             );
             assert!(
-                text.contains("60초") && text.contains("재확인 필요") && text.contains("펼치기")
+                text.contains("60초")
+                    && text.contains("재확인 필요")
+                    && text.contains("Enter 제외 사유")
             );
-            assert!(!text.contains("스팸함"));
+            assert!(
+                text.contains("25통 · Gmail 스팸함") && text.contains("외 2통"),
+                "{text}"
+            );
+            assert!(
+                text.contains("자동 재시도 없음") && text.contains("네이버 읽음 반영 없음"),
+                "{text}"
+            );
             assert!(
                 rows.len() <= layout.height
                     && rows
                         .iter()
                         .all(|row| measure_text_width(row) <= layout.width)
             );
-            let (open, _) = view.lines(&layout, Some(0), 101, true);
-            assert!(open.join(" ").contains("25통 · Gmail 스팸함"));
+            let (_, pages) = view.lines(&layout, Some(0), 101, true);
+            let all = (0..pages)
+                .map(|page| {
+                    let (open, _) = view.lines(&layout, Some(page), 101, true);
+                    assert!(
+                        open.len() <= layout.height
+                            && open
+                                .iter()
+                                .all(|row| measure_text_width(row) <= layout.width)
+                    );
+                    screen_text(&open)
+                })
+                .collect::<Vec<_>>()
+                .join(" ");
             assert!(
-                open.len() <= layout.height
-                    && open
-                        .iter()
-                        .all(|row| measure_text_width(row) <= layout.width)
+                all.contains("25통 · Gmail 스팸함") && all.contains("2통 · 네이버"),
+                "{all}"
             );
         }
-        let mut next = Frame::default();
-        next.observe(view.counts.unwrap(), None);
-        assert_eq!(next.previous_held, 27);
-        assert!(next.reasons.is_empty());
+        view.begin_cycle();
+        assert_eq!(view.previous_held, 27);
+        assert_eq!(view.reasons, reasons);
+        let next = screen_text(
+            &view
+                .lines(
+                    &Layout {
+                        width: 76,
+                        height: 24,
+                    },
+                    None,
+                    102,
+                    true,
+                )
+                .0,
+        );
+        assert!(next.contains("25통 · Gmail 스팸함") && !next.contains("이번 0통"));
+    }
+
+    #[test]
+    fn older_frames_only_attribute_exclusions_with_a_recorded_reason() {
+        let saved = r#"{"counts":{"completed":0,"retrying":0,"held":5,"waiting":0},"previous_held":3,"reasons":{"네이버 원본 없음":2},"activity":"","issue":"","next_check":null}"#;
+        let frame: Frame = serde_json::from_str(saved).unwrap();
+        let screen = screen_text(
+            &frame
+                .lines(
+                    &Layout {
+                        width: 76,
+                        height: 24,
+                    },
+                    Some(0),
+                    0,
+                    true,
+                )
+                .0,
+        );
+        assert!(screen.contains("누적 제외 사유 · 5통"));
+        assert!(screen.contains("2통 · 네이버 원본 없음"));
+        assert!(screen.contains(&format!("3통 · {UNKNOWN_EXCLUSION}")));
     }
 
     #[test]
@@ -996,14 +1124,19 @@ mod tests {
             waiting: 154,
         };
         let mut frame = Frame::default();
-        frame.observe(counts, None);
-        frame.observe(counts, Some(Error("copy-label-unverified")));
+        frame.observe(counts, exclusions("source-missing", 28), None);
+        frame.observe(
+            counts,
+            exclusions("source-missing", 28),
+            Some(Error("copy-label-unverified")),
+        );
         frame.observe(
             QueueProgress {
                 completed: 15,
                 waiting: 153,
                 ..counts
             },
+            exclusions("source-missing", 28),
             None,
         );
         for width in [35, 76] {
@@ -1017,7 +1150,7 @@ mod tests {
             assert!(!text.contains("copy-label-unverified"));
             assert!(rows.iter().all(|line| measure_text_width(line) <= width));
         }
-        assert!(frame.reasons.is_empty());
+        assert_eq!(frame.reasons, exclusions("source-missing", 28));
     }
 
     #[test]
@@ -1030,8 +1163,8 @@ mod tests {
         };
         let error = Error("gmail-imap-extension-missing");
         let mut frame = Frame::default();
-        frame.observe(counts, None);
-        frame.observe(counts, Some(error));
+        frame.observe(counts, BTreeMap::new(), None);
+        frame.observe(counts, BTreeMap::new(), Some(error));
         for (width, height) in [(76, 24), (35, 15), (28, 14)] {
             let layout = Layout { width, height };
             let render = |page| {
@@ -1120,7 +1253,7 @@ mod tests {
             (Error("permission"), "메일 접근 권한을 확인해 주세요."),
             (Error("future-mail-error"), "이번 작업을 마치지 못했습니다."),
         ] {
-            frame.observe(QueueProgress::default(), Some(error));
+            frame.observe(QueueProgress::default(), BTreeMap::new(), Some(error));
             let main = screen_text(&frame.lines(&layout, None, 0, false).0);
             assert!(main.contains(expected) && !main.contains("자동 재확인"));
             assert!(!main.contains(error.0));
@@ -1134,6 +1267,7 @@ mod tests {
         let mut frame = Frame::default();
         frame.observe(
             QueueProgress::default(),
+            BTreeMap::new(),
             Some(Error("gmail-imap-capability-unconfirmed")),
         );
         frame.observe(
@@ -1141,6 +1275,7 @@ mod tests {
                 held: 1,
                 ..Default::default()
             },
+            exclusions("existing-mail-in-spam-or-trash", 1),
             Some(Error("existing-mail-in-spam-or-trash")),
         );
         let layout = Layout {
@@ -1174,6 +1309,7 @@ mod tests {
                 held: 2,
                 ..Default::default()
             },
+            exclusions("source-missing", 2),
             None,
         );
         frame.observe(
@@ -1181,13 +1317,14 @@ mod tests {
                 held: 3,
                 ..Default::default()
             },
+            exclusions("source-missing", 3),
             Some(Error("source-missing")),
         );
         feed.publish(&frame);
         for _ in 0..2 {
             let latest = read_frame(&path).await.unwrap();
             assert_eq!((latest.previous_held, latest.counts.unwrap().held), (2, 3));
-            assert_eq!(latest.reasons.values().copied().sum::<usize>(), 1);
+            assert_eq!(latest.reasons, exclusions("source-missing", 3));
         }
         drop(feed);
         assert!(!path.exists());

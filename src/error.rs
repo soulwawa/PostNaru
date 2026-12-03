@@ -105,7 +105,7 @@ impl Error {
             "gmail-account-check-timeout" => "Gmail 응답이 늦어 계정 연결을 확인하지 못했습니다.",
             "naver-mailbox-timeout" => "네이버 응답이 늦어 메일함을 확인하지 못했습니다.",
             "existing-mail-in-spam-or-trash" => {
-                "Gmail 스팸함 또는 휴지통에서 같은 메일 ID를 찾아 이 메일만 보류합니다."
+                "Gmail 스팸함 또는 휴지통에서 같은 메일 ID를 찾아 이 메일을 자동 처리에서 제외했습니다."
             }
             "existing-original-mismatch" => {
                 "같은 메일 ID로 찾은 Gmail 메일의 내용이 네이버 원문과 다릅니다."
@@ -151,5 +151,25 @@ impl Error {
         } else {
             (30_i64 * 2_i64.pow(attempts.min(7))).min(3600)
         }
+    }
+}
+
+pub(crate) const UNKNOWN_EXCLUSION: &str = "저장된 기록에서 사유를 확인할 수 없음";
+
+// Stored codes can come from older versions. Only fixed text goes to the monitor.
+pub(crate) fn exclusion_reason(code: Option<&str>) -> &'static str {
+    match code {
+        Some("existing-mail-in-spam-or-trash") => "Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견",
+        Some("existing-original-mismatch") => "같은 메일 ID의 Gmail 메일과 네이버 원문이 다름",
+        Some("existing-multiple-matches") => "Gmail에 같은 메일 ID가 여러 통 있음",
+        Some("existing-already-linked") => "Gmail 메일이 다른 네이버 원본과 이미 연결됨",
+        Some("uidvalidity-changed") => "네이버 메일함의 메일 번호가 바뀜",
+        Some("source-missing") => "네이버 메일함에서 원본을 찾을 수 없음",
+        Some("source-content-changed") => "네이버 원본이 이전에 확인한 기록과 다름",
+        Some("message-too-large") => "메일이 가져오기 크기 제한을 초과함",
+        Some("ambiguous-arrival") => "네이버 원본의 도착 기록을 구분할 수 없음",
+        Some("non-crlf-mime") => "원문의 줄바꿈 형식을 보존해 가져올 수 없음",
+        Some("reserved-header-present") => "원문에 PostNaru가 사용하는 식별 헤더가 이미 있음",
+        _ => UNKNOWN_EXCLUSION,
     }
 }

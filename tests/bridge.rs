@@ -570,7 +570,7 @@ async fn unread_onboarding_includes_unconfirmed_mail_and_recovers_existing_origi
     r.source.folders.get_mut("INBOX").unwrap().0 = 0;
     let (result, screen) = r.first_start("1\n\nL↓\nNewLabel\n→\n").await;
     result.unwrap();
-    assert!(screen.contains("범위 대상 3통 · 이미 완료 1통 · 보류 0통"));
+    assert!(screen.contains("범위 대상 3통 · 이미 완료 1통 · 자동 제외 0통"));
     assert!(screen.contains("미확정 1통 포함"));
     assert!(screen.contains("받은메일함 3통 1통 2통"));
     assert!(screen.contains("이번에 처리할 메일 합계 2통"));
@@ -1363,7 +1363,7 @@ async fn reconfiguration_counts_reserved_links_once_and_finishes_them_even_outsi
         "켜짐 [Space]",
         "범위 대상 4통",
         "이미 완료 1통",
-        "보류 1통",
+        "스팸·휴지통 자동 제외 1통",
         "범위 밖 연결 마무리 1통 포함",
         "이번에 처리할 메일 합계 3통",
     ] {
@@ -1426,6 +1426,7 @@ async fn discarded_original_holds_only_its_receipt_even_after_an_explicit_retry(
     r.gmail.existing("discarded", MIME, true);
     r.gmail.mail.get_mut("discarded").unwrap().trash = true;
     r.activate(START).await.unwrap();
+    r.state.set("sync_existing_read", "1").unwrap();
     r.state
         .db
         .execute(
@@ -1451,7 +1452,7 @@ async fn discarded_original_holds_only_its_receipt_even_after_an_explicit_retry(
     assert_eq!((report.copied, report.held, report.problems), (1, 1, 0));
     assert_eq!(
         progress.last().unwrap().0,
-        "완료 1통 · 재확인 필요 0통 · 보류 1통 · 처리 대기 0통"
+        "완료 1통 · 재확인 필요 0통 · 자동 처리 제외 1통 · 처리 대기 0통"
     );
     assert!(
         progress
@@ -1466,6 +1467,45 @@ async fn discarded_original_holds_only_its_receipt_even_after_an_explicit_retry(
     assert!(r.gmail.linked_labels.is_empty());
     assert!(r.source.writes.is_empty());
     assert_eq!(r.gmail.inserts, 1);
+}
+
+#[tokio::test]
+async fn monitor_counts_every_persisted_exclusion_in_the_selected_folders_after_restart() {
+    let mut r = Rig::new().await;
+    let epoch = r.state.folder("INBOX").unwrap().unwrap().epoch;
+    for uid in 1..=131 {
+        r.state
+            .enqueue_initial("INBOX", epoch, uid, START, START)
+            .unwrap();
+    }
+    r.state.add_folder("Other", epoch, 1, START).unwrap();
+    r.state
+        .enqueue_initial("Other", epoch, 1, START, START)
+        .unwrap();
+    r.state
+        .db
+        .execute_batch(
+            "UPDATE copies SET stage='held', error='existing-mail-in-spam-or-trash';
+         UPDATE copies SET error='unrecognized-private-text' WHERE folder='Other'",
+        )
+        .unwrap();
+    r.reopen();
+    let (counts, reasons) = r
+        .state
+        .queue_progress_with_reasons(&r.config.folders)
+        .unwrap();
+    assert_eq!((counts.held, counts.retrying, counts.waiting), (131, 0, 0));
+    assert_eq!(reasons.len(), 1);
+    assert_eq!(
+        reasons["Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견"],
+        131
+    );
+    let (counts, reasons) = r
+        .state
+        .queue_progress_with_reasons(&["Other".into()])
+        .unwrap();
+    assert_eq!(counts.held, 1);
+    assert_eq!(reasons["저장된 기록에서 사유를 확인할 수 없음"], 1);
 }
 
 #[tokio::test]
@@ -1498,7 +1538,7 @@ async fn cycle_summary_distinguishes_new_holds_from_older_holds_and_outstanding_
     let report = r.cycle(START + 1).await.unwrap();
     assert_eq!(
         report.to_string(),
-        "이번 처리 · 새로 보류 25통\n  보류 사유 · 25통은 Gmail 스팸함 또는 휴지통에서 같은 메일 ID를 찾았습니다.\n동기화 기록에 남은 확인 항목 7건 (이전 기록 포함)"
+        "이번 처리 · 자동 처리에서 25통 제외\n  제외 사유 · Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견 25통 · 자동 재시도 없음\n동기화 기록에 남은 확인 항목 7건 (이전 기록 포함)"
     );
     assert_eq!(
         serde_json::to_value(&report).unwrap(),
@@ -1613,7 +1653,7 @@ async fn one_existing_gmail_message_cannot_be_bound_to_two_naver_receipts() {
     assert_eq!((report.linked, report.problems, r.gmail.inserts), (1, 1, 0));
     assert_eq!(
         report.to_string(),
-        "이번 처리 · 기존 Gmail 메일과 연결 1통 · 새로 보류 1통\n  이번에 마치지 못한 확인 1건\n동기화 기록에 남은 확인 항목 1건 (이전 기록 포함)"
+        "이번 처리 · 기존 Gmail 메일과 연결 1통 · 자동 처리에서 1통 제외\n  이번에 마치지 못한 확인 1건\n동기화 기록에 남은 확인 항목 1건 (이전 기록 포함)"
     );
     assert_eq!(
         r.count("copies", "stage='held' AND error='existing-already-linked'"),
@@ -1824,8 +1864,11 @@ async fn trash_deletion_and_archival_do_not_recreate_or_propagate() {
     r.gmail.mail.get_mut("new1").unwrap().seen = true;
     r.cycle(START + 3).await.unwrap();
     assert!(r.source.writes.is_empty());
-    r.gmail.mail.remove("new1");
+    r.gmail.mail.get_mut("new1").unwrap().trash = false;
     r.cycle(START + 4).await.unwrap();
+    assert!(r.source.writes.is_empty());
+    r.gmail.mail.remove("new1");
+    r.cycle(START + 5).await.unwrap();
     r.reopen();
     r.cycle(START + 60).await.unwrap();
     assert_eq!(r.gmail.inserts, 1);
