@@ -51,7 +51,10 @@ impl Error {
         Some(match self.0 {
             "monitor-terminal-required" => "진행 화면은 터미널에서 열어 주세요.",
             "monitor-unavailable" => "실행 중인 동기화의 진행 화면에 연결할 수 없습니다.",
-            "monitor-disconnected" => "동기화 프로세스와의 연결이 종료되었습니다.",
+            "monitor-disconnected" => "진행 화면 연결이 끊겨 현재 연동 상태를 확인할 수 없습니다.",
+            "monitor-stopped" => {
+                "연동이 중지되었습니다. ./scripts/start.sh 로 이어서 시작할 수 있습니다."
+            }
             "authentication" => {
                 "메일 계정에 로그인하지 못했습니다. 계정 주소와 인증 정보를 확인해 주세요."
             }

@@ -1515,6 +1515,52 @@ async fn cycle_summary_distinguishes_new_holds_from_older_holds_and_outstanding_
 }
 
 #[tokio::test]
+async fn read_checks_report_real_work_even_when_mail_totals_stay_the_same() {
+    use engine::Work::{Account, GmailRead, Mail, Mailboxes, NaverRead};
+    let mut r = Rig::new().await;
+    r.source.add("INBOX", mail(false, START + 1));
+    r.source.add("INBOX", mail(false, START + 2));
+    let mut steps = Vec::new();
+    for time in [START + 3, START + 90] {
+        steps.clear();
+        let report = engine::cycle_with_updates(
+            &mut r.state,
+            &mut r.source,
+            &mut r.gmail,
+            &r.config,
+            time,
+            5,
+            |_, update| {
+                if let engine::CycleUpdate::Working(work) = update {
+                    steps.push(work);
+                }
+                Ok(())
+            },
+        )
+        .await
+        .unwrap();
+        if time == START + 3 {
+            assert_eq!(report.copied, 2);
+            assert_eq!(
+                steps,
+                [
+                    Mailboxes, Account, Mailboxes, Mail, Mail, GmailRead, GmailRead
+                ]
+            );
+            r.gmail.mail.get_mut("new1").unwrap().seen = true;
+        } else {
+            assert_eq!((report.copied, report.read_events), (0, 1));
+            assert_eq!(
+                steps,
+                [
+                    Mailboxes, Account, Mailboxes, GmailRead, GmailRead, NaverRead
+                ]
+            );
+        }
+    }
+}
+
+#[tokio::test]
 async fn lookup_and_label_timeouts_back_off_while_another_ready_receipt_finishes() {
     let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
     r.config.initial_import = InitialImport::Unread;

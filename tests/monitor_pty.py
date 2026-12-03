@@ -4,6 +4,7 @@ import os
 import pty
 import select
 import struct
+import subprocess
 import termios
 import time
 
@@ -53,8 +54,19 @@ def session(steps, columns):
             os.waitpid(pid, 0)
 
 
+def running_bridge():
+    bridge = subprocess.check_output(["docker", "compose", "ps", "--quiet", "bridge"], text=True).strip()
+    return subprocess.check_output(["docker", "inspect", "--format", "{{.Id}} {{.State.StartedAt}}", bridge])
+
+
 if __name__ == "__main__":
     assert os.environ["COMPOSE_PROJECT_NAME"].startswith("postnaru-test-")
+    original_bridge = running_bridge()
+    session([
+        ("Ctrl+C 화면 닫기", b"\x03"),
+        ("다시 보려면 ./scripts/start.sh", None),
+    ], 82)
+    assert running_bridge() == original_bridge
     session([
         ("Enter 알림 상세", b"\r"),
         ("진단 코드", None),
@@ -67,7 +79,9 @@ if __name__ == "__main__":
         ("[ › 연동 종료 ]", b"\x1b"),
         ("S 연동 종료", b"s"),
         ("[ › 계속 연동 ]", b"\x03"),
+        ("다시 보려면 ./scripts/start.sh", None),
     ], 38)
+    assert running_bridge() == original_bridge, "Closing the screen must leave the same worker running"
     session([
         ("S 연동 종료", b"s"),
         ("[ › 계속 연동 ]", b"\x1b[C"),

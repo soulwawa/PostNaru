@@ -1,5 +1,5 @@
 use crate::{
-    engine::Report,
+    engine::{Report, Work},
     error::{Error, Result},
     menu::{Layout, terminal_key},
     now,
@@ -24,6 +24,7 @@ use tokio::{
 };
 
 const SOCKET: &str = "progress.sock";
+const QUIET_SECONDS: i64 = 60;
 
 // Only counts and fixed application messages cross this local, read-only connection.
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -36,6 +37,16 @@ pub struct Frame {
     #[serde(default)]
     notice: Option<Notice>,
     next_check: Option<i64>,
+    #[serde(default)]
+    work: Option<ReportedWork>,
+    #[serde(default)]
+    retry_wait: bool,
+}
+
+#[derive(Clone, Copy, Serialize, Deserialize)]
+struct ReportedWork {
+    step: Work,
+    at: i64,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -184,6 +195,12 @@ fn notice_panel(layout: &Layout, cause: &str, notice: Option<&Notice>) -> Vec<St
 }
 
 impl Frame {
+    pub fn working(&mut self, step: Work, at: i64) {
+        self.work = Some(ReportedWork { step, at });
+        self.next_check = None;
+        self.retry_wait = false;
+    }
+
     fn set_notice(&mut self, error: Error, waiting: bool) {
         self.issue = error
             .description()
@@ -197,6 +214,9 @@ impl Frame {
     }
 
     pub fn observe(&mut self, counts: QueueProgress, issue: Option<Error>) {
+        if let Some(work) = &mut self.work {
+            work.at = now();
+        }
         let previous = self.counts.replace(counts);
         if previous.is_none() {
             self.previous_held = counts.held;
@@ -233,9 +253,69 @@ impl Frame {
 
     pub fn wait_until(&mut self, at: i64, error: Option<Error>) {
         self.next_check = Some(at);
+        self.retry_wait = error.is_some();
         if let Some(e) = error {
             self.set_notice(e, true);
         }
+    }
+
+    fn live_status(&self, time: i64) -> (String, String, String) {
+        if let Some(at) = self.next_check {
+            let left = at.saturating_sub(time);
+            if left > 0 {
+                let (badge, detail) = if self.retry_wait {
+                    (
+                        style(" ↻ 재시도 대기 ").black().on_yellow(),
+                        format!("다시 시도하기까지 {left}초"),
+                    )
+                } else {
+                    (
+                        style(" Ⅱ 대기 중 ").reverse().blue(),
+                        format!("다음 확인까지 {left}초"),
+                    )
+                };
+                return (badge.to_string(), detail, String::new());
+            }
+            let late = time.saturating_sub(at);
+            return (
+                style(if late < QUIET_SECONDS {
+                    " 갱신 대기 "
+                } else {
+                    " ! 진행 확인 지연 "
+                })
+                .black()
+                .on_yellow()
+                .to_string(),
+                "다음 작업 신호 대기".into(),
+                format!("예정 시각에서 {late}초"),
+            );
+        }
+        let Some(work) = self.work else {
+            return (
+                style(" 상태 미확인 ").reverse().to_string(),
+                "작업 신호 대기".into(),
+                String::new(),
+            );
+        };
+        let age = time.saturating_sub(work.at).max(0);
+        let badge = if age >= QUIET_SECONDS {
+            style(" ! 진행 확인 지연 ").black().on_yellow()
+        } else {
+            style(" ▶ 처리 중 ").black().on_cyan()
+        };
+        let task = match work.step {
+            Work::Mailboxes => "네이버 메일함 확인",
+            Work::Account => "Gmail 계정 확인",
+            Work::Mail => "네이버 메일 가져오기",
+            Work::GmailRead => "Gmail 읽음 상태 확인",
+            Work::NaverRead => "네이버 읽음 반영",
+        };
+        let when = match age {
+            0 => "방금".to_owned(),
+            1..60 => format!("{age}초 전"),
+            _ => format!("{}분 {}초 전", age / 60, age % 60),
+        };
+        (badge.to_string(), task.into(), when)
     }
 
     fn lines(
@@ -245,8 +325,9 @@ impl Frame {
         time: i64,
         can_stop: bool,
     ) -> (Vec<String>, usize) {
+        let (badge, task, when) = self.live_status(time);
         if let Some(page) = page.filter(|_| self.has_details()) {
-            return self.detail_page(layout, page, can_stop);
+            return self.detail_page(layout, page, can_stop, &badge);
         }
         let detail_key = match (self.notice.is_some(), self.reasons.is_empty()) {
             (true, true) => Some("Enter 알림 상세"),
@@ -276,9 +357,15 @@ impl Frame {
             lines.push(layout.rule(true));
         }
         let header_len = lines.len();
-        let phase = match self.next_check {
-            Some(at) if at > time => format!("다음 확인까지 {}초", at - time),
-            _ => "확인 중…".into(),
+        let activity_time = if layout.width >= 44 && self.next_check.is_none() && !when.is_empty() {
+            format!("마지막 활동 {when}")
+        } else {
+            when
+        };
+        let task_line = if activity_time.is_empty() {
+            layout.clip(&task)
+        } else {
+            layout.columns(&task, &activity_time)
         };
         if let Some(counts) = self.counts {
             let values = [
@@ -298,11 +385,15 @@ impl Frame {
             } else {
                 total_label
             };
-            if measure_text_width(&heading) + measure_text_width(&phase) + 2 <= layout.width {
-                lines.push(layout.columns(&heading, &phase));
+            if measure_text_width(&heading) + measure_text_width(&badge) + 2 <= layout.width {
+                lines.push(layout.columns(&heading, &badge));
             } else {
+                lines.push(layout.clip(&badge));
                 lines.push(layout.clip(&heading));
-                lines.push(layout.clip(&phase));
+            }
+            let task_row = lines.len();
+            if self.work.is_some() || self.next_check.is_some() {
+                lines.push(task_line);
             }
             let graph_index = lines.len();
             lines.push(bar(&values, layout.width));
@@ -326,6 +417,12 @@ impl Frame {
                     .collect();
                 if graph_index - header_len + 1 + compact.len() > summary_room {
                     lines.truncate(graph_index);
+                    // The badge still shows the worker state when only the two count rows fit.
+                    if task_row < graph_index
+                        && lines.len() - header_len + compact.len() > summary_room
+                    {
+                        lines.remove(task_row);
+                    }
                 }
                 lines.extend(compact);
             } else {
@@ -370,7 +467,8 @@ impl Frame {
                 }
             }
         } else {
-            lines.push(layout.clip(&format!("동기화 현황 · {phase}")));
+            lines.push(layout.columns("연동 현황", &badge));
+            lines.push(task_line);
         }
         if lines.len() > summary_room {
             lines.drain(..header_len);
@@ -390,7 +488,13 @@ impl Frame {
         (with_toolbar(layout, lines, footer), 0)
     }
 
-    fn detail_page(&self, layout: &Layout, page: usize, can_stop: bool) -> (Vec<String>, usize) {
+    fn detail_page(
+        &self,
+        layout: &Layout,
+        page: usize,
+        can_stop: bool,
+        badge: &str,
+    ) -> (Vec<String>, usize) {
         let close = monitor_keys(layout, Some("Enter 접기"), can_stop);
         let next = monitor_keys(layout, Some("Enter 다음 쪽"), can_stop);
         let footer_height = close.len().max(next.len());
@@ -403,7 +507,12 @@ impl Frame {
         } else {
             "이번 보류 사유"
         };
-        lines.push(style(layout.clip(title)).bold().to_string());
+        let title = style(layout.clip(title)).bold().to_string();
+        if measure_text_width(&title) + measure_text_width(badge) + 2 <= layout.width {
+            lines.push(layout.columns(&title, badge));
+        } else {
+            lines.push(title);
+        }
         if layout.height >= 18 {
             lines.push(String::new());
         }
@@ -557,6 +666,14 @@ async fn read_frame(path: &Path) -> io::Result<Frame> {
     Ok(serde_json::from_slice(&data)?)
 }
 
+fn connection_error(dir: &Path, fallback: Error) -> Error {
+    if matches!(crate::state::is_running(dir), Ok(false)) {
+        Error("monitor-stopped")
+    } else {
+        fallback
+    }
+}
+
 pub enum MonitorExit {
     Closed,
     StopRequested,
@@ -636,7 +753,7 @@ pub async fn monitor(dir: &Path, can_stop: bool) -> Result<MonitorExit> {
         }
     })
     .await
-    .map_err(|_| Error("monitor-unavailable"))?;
+    .map_err(|_| connection_error(dir, Error("monitor-unavailable")))?;
     if std::env::var_os("NO_COLOR").is_some_and(|s| !s.is_empty()) {
         console::set_colors_enabled(false);
     }
@@ -697,7 +814,8 @@ pub async fn monitor(dir: &Path, can_stop: bool) -> Result<MonitorExit> {
             }
             _ = tick.tick() => {
                 frame = tokio::time::timeout(Duration::from_secs(2), read_frame(&path)).await
-                    .ok().and_then(|result| result.ok()).ok_or(Error("monitor-disconnected"))?;
+                    .ok().and_then(|result| result.ok())
+                    .ok_or_else(|| connection_error(dir, Error("monitor-disconnected")))?;
                 if !frame.has_details() { page = None; }
             }
         }
@@ -746,6 +864,64 @@ mod tests {
                 assert!("█▓▒░".chars().all(|ch| text.contains(ch)));
             }
         }
+    }
+
+    #[test]
+    fn unchanged_counts_can_be_active_quiet_or_waiting_until_the_worker_reports_again() {
+        let legacy = r#"{"counts":null,"previous_held":0,"reasons":{},"activity":"","issue":"","next_check":null}"#;
+        let mut frame: Frame = serde_json::from_str(legacy).unwrap();
+        let layout = Layout {
+            width: 76,
+            height: 24,
+        };
+        let render = |f: &Frame, time| screen_text(&f.lines(&layout, None, time, true).0);
+        assert!(render(&frame, 100).contains("상태 미확인"));
+        frame.observe(
+            QueueProgress {
+                completed: 20,
+                waiting: 98,
+                ..Default::default()
+            },
+            None,
+        );
+        frame.working(Work::GmailRead, 100);
+        let active = render(&frame, 107);
+        assert!(
+            active.contains("▶ 처리 중")
+                && active.contains("Gmail 읽음 상태 확인")
+                && active.contains("마지막 활동 7초 전")
+        );
+        let quiet = render(&frame, 160);
+        assert!(
+            quiet.contains("진행 확인 지연")
+                && quiet.contains("1분 0초 전")
+                && !quiet.contains("연동이 중지")
+        );
+        frame.working(Work::GmailRead, 161);
+        assert!(render(&frame, 161).contains("마지막 활동 방금"));
+        frame.wait_until(240, None);
+        assert!(render(&frame, 200).contains("다음 확인까지 40초"));
+        assert!(render(&frame, 241).contains("다음 작업 신호 대기"));
+        assert!(render(&frame, 300).contains("진행 확인 지연"));
+        frame.wait_until(400, Some(Error("network")));
+        assert!(render(&frame, 300).contains("다시 시도하기까지 100초"));
+        frame.working(Work::Mail, 401);
+        assert!(render(&frame, 402).contains("▶ 처리 중"));
+        assert!(!render(&frame, 402).contains("다시 시도하기까지"));
+    }
+
+    #[test]
+    fn socket_loss_is_reported_as_stopped_only_when_the_worker_lock_is_free() {
+        let dir = tempfile::tempdir().unwrap();
+        let disconnected = Error("monitor-disconnected");
+        assert_eq!(connection_error(dir.path(), disconnected), disconnected);
+        let worker = crate::state::lock(dir.path()).unwrap();
+        assert_eq!(connection_error(dir.path(), disconnected), disconnected);
+        drop(worker);
+        assert_eq!(
+            connection_error(dir.path(), disconnected),
+            Error("monitor-stopped")
+        );
     }
 
     #[test]
@@ -895,6 +1071,15 @@ mod tests {
             assert!(main.contains("이 메일은 다시 확인합니다. 다른 메일은 계속 처리합니다."));
             assert!(main.contains("Enter 알림 상세") && main.contains("S 연동 종료"));
             assert!(!main.contains(error.0) && !main.contains("오류 코드"));
+            let mut active = frame.clone();
+            active.working(Work::Mail, 100);
+            let active = screen_text(&active.lines(&layout, None, 105, true).0);
+            assert!(
+                ["처리 중", "204통", "12통", "2통", "0통", "190통"]
+                    .iter()
+                    .all(|word| active.contains(word)),
+                "{active}"
+            );
             let (_, pages) = render(Some(0));
             let detail = (0..pages)
                 .map(|p| render(Some(p)).0)

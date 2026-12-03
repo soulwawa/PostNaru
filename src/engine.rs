@@ -7,7 +7,7 @@ use crate::{
     state::{InitialCopy, Job, State},
 };
 use rusqlite::params;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
     cmp::Reverse,
     collections::{BTreeSet, BinaryHeap, HashSet},
@@ -430,6 +430,44 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
     max_copies: usize,
     mut progress: impl FnMut(&State, &[String], Option<Error>) -> Result<()>,
 ) -> Result<Report> {
+    cycle_with_updates(
+        state,
+        source,
+        dest,
+        config,
+        now,
+        max_copies,
+        |state, update| match update {
+            CycleUpdate::Queue(folders, issue) => progress(state, folders, issue),
+            CycleUpdate::Working(_) => Ok(()),
+        },
+    )
+    .await
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum Work {
+    Mailboxes,
+    Account,
+    Mail,
+    GmailRead,
+    NaverRead,
+}
+
+pub enum CycleUpdate<'a> {
+    Working(Work),
+    Queue(&'a [String], Option<Error>),
+}
+
+pub async fn cycle_with_updates<S: Source, D: Destination>(
+    state: &mut State,
+    source: &mut S,
+    dest: &mut D,
+    config: &Config,
+    now: i64,
+    max_copies: usize,
+    mut progress: impl FnMut(&State, CycleUpdate<'_>) -> Result<()>,
+) -> Result<Report> {
     let began = std::time::Instant::now();
     let current_time = || now.saturating_add(began.elapsed().as_secs() as i64);
     match state.get("active")?.as_deref() {
@@ -441,6 +479,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
     let copy_label = (!label.is_empty()).then_some(label.as_str());
     let mut report = Report::default();
     let auto = config.smart_folders && state.get("smart_folders")?.as_deref() == Some("1");
+    progress(state, CycleUpdate::Working(Work::Mailboxes))?;
     let names = if let Some(confirmed) = state.confirmed_folders()? {
         confirmed
     } else if auto {
@@ -457,12 +496,14 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
         }
         names
     };
-    progress(state, &names, None)?;
+    progress(state, CycleUpdate::Queue(&names, None))?;
+    progress(state, CycleUpdate::Working(Work::Account))?;
     check_identity(dest, config).await?;
     state.set("last_cycle", &now.to_string())?;
     state.recover_events()?;
     let mut checked_folders = HashSet::new();
     for name in &names {
+        progress(state, CycleUpdate::Working(Work::Mailboxes))?;
         let Some(folder) = state.folder(name)? else {
             if auto && !config.folders.contains(name) {
                 // Start a newly observed smart mailbox at its current boundary, like add-folder.
@@ -522,7 +563,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
             }
             state.set("last_error", e.0)?;
             report.incomplete_checks += 1;
-            progress(state, &names, Some(e))?;
+            progress(state, CycleUpdate::Queue(&names, Some(e)))?;
         } else {
             checked_folders.insert(name.as_str());
         }
@@ -540,6 +581,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
         {
             continue;
         }
+        progress(state, CycleUpdate::Working(Work::Mail))?;
         let result = async {
             if unconfirmed || job.stage == "retry_requested" {
                 match recover(state, dest, &job).await? {
@@ -591,7 +633,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
                 state.stage(job.id, "held", Some(e.0))?;
                 report.held += 1;
                 report.held_in_spam_or_trash += 1;
-                progress(state, &names, Some(e))?;
+                progress(state, CycleUpdate::Queue(&names, Some(e)))?;
                 continue;
             }
             if stage == "retry_requested"
@@ -632,13 +674,13 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
             }
             state.retry(&job, e, current_time())?;
             report.incomplete_checks += 1;
-            progress(state, &names, Some(e))?;
+            progress(state, CycleUpdate::Queue(&names, Some(e)))?;
             if e.blocks_account() {
                 report.account_error = Some(e.0);
                 break;
             }
         } else {
-            progress(state, &names, None)?;
+            progress(state, CycleUpdate::Queue(&names, None))?;
         }
     }
 
@@ -649,6 +691,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
         if !names.contains(&job.folder) {
             continue;
         }
+        progress(state, CycleUpdate::Working(Work::GmailRead))?;
         match dest
             .get(
                 job.gmail_id.as_deref().ok_or(Error("state-corrupt"))?,
@@ -665,7 +708,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
                 let e = e.timeout_at("gmail-read-timeout");
                 state.retry(&job, e, current_time())?;
                 report.incomplete_checks += 1;
-                progress(state, &names, Some(e))?;
+                progress(state, CycleUpdate::Queue(&names, Some(e)))?;
                 if e.blocks_account() {
                     report.account_error = Some(e.0);
                     break;
@@ -703,6 +746,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
             continue;
         }
         let internal_date = job.internal_date.ok_or(Error("state-corrupt"))?;
+        progress(state, CycleUpdate::Working(Work::NaverRead))?;
         // Anything after this commit may have reached IMAP; never replay on restart.
         state
             .db
@@ -733,7 +777,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
                     params![stage, e.0, event_id],
                 )?;
                 report.incomplete_checks += 1;
-                progress(state, &names, Some(e))?;
+                progress(state, CycleUpdate::Queue(&names, Some(e)))?;
                 if e.blocks_account() {
                     report.account_error = Some(e.0);
                 }
@@ -760,7 +804,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
             report.account_error.unwrap_or("cycle-has-pending-problems"),
         )?;
     }
-    progress(state, &names, None)?;
+    progress(state, CycleUpdate::Queue(&names, None))?;
     Ok(report)
 }
 

@@ -92,7 +92,7 @@ async fn main() {
     if let Err(error) = execute(cli, human_logs).await {
         if monitor {
             eprintln!("{}", error.progress_message());
-            std::process::exit(3);
+            std::process::exit(if error.0 == "monitor-stopped" { 4 } else { 3 });
         }
         if error.0 == "onboarding-cancelled" {
             eprintln!("시작을 취소했습니다.");
@@ -369,7 +369,20 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
             let feed = progress::Feed::open(&config.state_dir).ok();
             loop {
                 let mut frame = progress::Frame::default();
-                let show_progress = |state: &State, folders: &[String], issue: Option<Error>| {
+                if let Some(counts) = last_progress {
+                    frame.observe(counts, None);
+                }
+                let show_progress = |state: &State, update: engine::CycleUpdate<'_>| {
+                    let (folders, issue) = match update {
+                        engine::CycleUpdate::Working(step) => {
+                            if let Some(feed) = &feed {
+                                frame.working(step, now());
+                                feed.publish(&frame);
+                            }
+                            return Ok(());
+                        }
+                        engine::CycleUpdate::Queue(folders, issue) => (folders, issue),
+                    };
                     let counts = state.queue_progress(folders)?;
                     if let Some(feed) = &feed {
                         frame.observe(counts, issue);
@@ -393,7 +406,7 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                     last_progress = Some(counts);
                     Ok(())
                 };
-                let cycle = engine::cycle_with_progress(
+                let cycle = engine::cycle_with_updates(
                     &mut state,
                     &mut source,
                     &mut dest,
