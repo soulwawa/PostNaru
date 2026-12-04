@@ -164,6 +164,9 @@ fn notice_panel(layout: &Layout, cause: &str, notice: Option<&Notice>) -> Vec<St
         lines.push(row(&style(line).bold().to_string()));
     }
     if !next.is_empty() {
+        if spacious && layout.height >= 26 {
+            lines.push(row(""));
+        }
         let indent = if width >= 44 { 2 } else { 0 };
         let note = Layout {
             width: body.width - indent,
@@ -439,13 +442,54 @@ impl Frame {
             if self.work.is_some() || self.next_check.is_some() {
                 lines.push(task_line);
             }
+            if layout.width >= 56 && summary_room >= lines.len() + 8 {
+                lines.push(String::new());
+            }
             let graph_index = lines.len();
             lines.push(bar(&values, layout.width));
             if layout.height >= 18 {
                 lines.push(String::new());
             }
             let labels = ["연동 완료", "재확인 필요", "자동 처리 제외", "처리 대기"];
-            if (!panel.is_empty() || excluded)
+            if layout.width >= 56 && layout.height >= 18 {
+                // Leave a gutter between the two columns and keep each number with its label.
+                let metrics = labels
+                    .into_iter()
+                    .zip(values)
+                    .enumerate()
+                    .map(|(i, (label, n))| {
+                        format!(
+                            "{} {label}  {}",
+                            segment(i, 1),
+                            style(format!("{n}통")).bold()
+                        )
+                    })
+                    .collect::<Vec<_>>();
+                let mut groups = Vec::new();
+                for pair in metrics.as_chunks::<2>().0 {
+                    let width = layout.width / 2;
+                    if measure_text_width(&pair[0]) + 2 <= width
+                        && measure_text_width(&pair[1]) <= layout.width - width
+                    {
+                        groups.push(vec![format!(
+                            "{}{}",
+                            pad_str(&pair[0], width, Alignment::Left, None),
+                            pair[1]
+                        )]);
+                    } else {
+                        groups.push(pair.iter().map(|s| layout.clip(s)).collect());
+                    }
+                }
+                if counts.held > self.previous_held {
+                    let new = counts.held - self.previous_held;
+                    groups.last_mut().unwrap().push(
+                        style(format!("  기존 {}통 + 이번 {new}통", self.previous_held))
+                            .dim()
+                            .to_string(),
+                    );
+                }
+                lines.extend(layout.sections(groups, summary_room.saturating_sub(lines.len())));
+            } else if (!panel.is_empty() || excluded)
                 && lines[header_len..].iter().filter(|r| !r.is_empty()).count() + labels.len()
                     > summary_room
             {
@@ -591,6 +635,9 @@ impl Frame {
             }
         }
         if let Some(counts) = self.counts.filter(|c| c.held > 0) {
+            if !details.is_empty() {
+                details.push(String::new());
+            }
             details.push(
                 style(layout.clip(&format!("누적 제외 사유 · {}통", counts.held)))
                     .bold()
@@ -608,6 +655,9 @@ impl Frame {
                 ));
             }
             for (reason, count) in self.exclusion_counts() {
+                if layout.height >= 18 {
+                    details.push(String::new());
+                }
                 details
                     .extend(layout.wrap(format!("{count}통 · {reason}").split_whitespace(), " "));
             }
@@ -710,16 +760,15 @@ pub enum MonitorExit {
 fn stop_confirmation(layout: &Layout, stop: bool) -> Vec<String> {
     let mut lines = layout.brand();
     lines.push(layout.rule(true));
-    lines.push(style("연동을 종료할까요?").bold().to_string());
-    lines.extend(layout.wrap(
+    let title = vec![style(layout.clip("연동을 종료할까요?")).bold().to_string()];
+    let mut effect = layout.wrap(
         "메일 가져오기와 읽음 반영을 멈춥니다.".split_whitespace(),
         " ",
-    ));
-    lines.extend(layout.wrap(
+    );
+    effect.extend(layout.wrap(
         "다음 시작 때 저장된 이력에서 이어갈 수 있습니다.".split_whitespace(),
         " ",
     ));
-    lines.push(String::new());
     let buttons = ["계속 연동", "연동 종료"]
         .into_iter()
         .enumerate()
@@ -730,8 +779,12 @@ fn stop_confirmation(layout: &Layout, stop: bool) -> Vec<String> {
                 format!("[   {label} ]")
             }
         });
-    lines.extend(layout.wrap(buttons, "  "));
-    lines.extend(layout.wrap(["← → 선택", "Enter 결정", "Esc 돌아가기"], "  ·  "));
+    let buttons = layout.wrap(buttons, "    ");
+    let keys = layout.hints(&["←→ 선택", "Enter 결정", "Esc 돌아가기"]);
+    lines.extend(layout.sections(
+        vec![title, effect, buttons, keys],
+        layout.height.saturating_sub(lines.len()),
+    ));
     lines
 }
 

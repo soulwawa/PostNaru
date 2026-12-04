@@ -49,7 +49,7 @@ const RANGES: [&str; 5] = [
     "최근 N일",
     "지정 날짜부터",
 ];
-const ACTIONS: [&str; 3] = ["취소", "이 설정으로 시작", "이전 단계"];
+const ACTIONS: [&str; 4] = ["취소", "이 설정으로 시작", "이전 단계", "통수 상세"];
 const LABEL_OPTIONS: [&str; 4] = ["기본값 사용", "이름 변경", "라벨 끄기", "돌아가기"];
 pub(crate) const PREVIEW_REFRESH: Duration = Duration::from_millis(250);
 
@@ -173,7 +173,12 @@ impl LabelField {
 }
 
 pub(crate) struct ResumeOverview {
-    pub settings: Vec<(&'static str, String)>,
+    pub folders: Vec<String>,
+    pub auto_folders: bool,
+    pub range: String,
+    pub label: String,
+    pub existing_read: Option<bool>,
+    pub trash: crate::trash::Policy,
     pub counts: QueueProgress,
     pub reasons: BTreeMap<String, usize>,
 }
@@ -310,39 +315,47 @@ impl Layout {
         lines
     }
 
-    fn header(&self, completed: &[&str]) -> Vec<String> {
-        let mut lines = self.brand();
-        for (i, result) in completed.iter().enumerate() {
-            let mark = if self.height >= 18 {
-                lines.push(self.rule(false));
-                "✓"
-            } else {
-                "─ ✓"
-            };
-            let (title, value) = if self.width < 44 {
-                let step = ["메일함", "범위"][i];
-                (
-                    format!("{mark} {}/3 {step}", i + 1),
-                    result.trim_end_matches(" (한국 시간)"),
-                )
-            } else {
-                (format!("{mark} {}/3  {}", i + 1, STEPS[i]), *result)
-            };
-            lines.push(self.columns(&title, value));
-        }
-        let stage = completed.len();
-        let compact_review = stage == 2 && self.height < 16;
-        if !compact_review {
-            lines.push(self.rule(true));
-        }
-        lines.push(self.clip(&format!(
-            "{}{}  {}",
-            if compact_review { "━ " } else { "" },
+    fn step_title(&self, stage: usize) -> String {
+        self.clip(&format!(
+            "{}   {}",
             style(format!("{}/3", stage + 1)).cyan().bold(),
             style(STEPS[stage]).bold()
-        )));
-        if self.height >= 22 {
+        ))
+    }
+
+    fn header(&self, completed: &[&str]) -> Vec<String> {
+        let mut lines = self.brand();
+        if self.height >= 14 {
+            lines.push(self.rule(true));
+        }
+        lines.push(self.step_title(completed.len()));
+        if !completed.is_empty() {
+            let choices = ["메일함", "범위"]
+                .into_iter()
+                .zip(completed)
+                .map(|(key, value)| format!("{key} {}", value.trim_end_matches(" (한국 시간)")));
+            lines.extend(
+                self.wrap(choices, "    ")
+                    .into_iter()
+                    .map(|s| style(s).dim().to_string()),
+            );
+        }
+        if self.height >= 18 {
             lines.push(String::new());
+        }
+        lines
+    }
+
+    /// Spend spare rows between groups; never drop information to make space.
+    pub(crate) fn sections(&self, groups: Vec<Vec<String>>, room: usize) -> Vec<String> {
+        let mut spare = room.saturating_sub(groups.iter().map(Vec::len).sum());
+        let mut lines = Vec::new();
+        for group in groups.into_iter().filter(|group| !group.is_empty()) {
+            if !lines.is_empty() && spare > 0 {
+                lines.push(String::new());
+                spare -= 1;
+            }
+            lines.extend(group);
         }
         lines
     }
@@ -375,7 +388,7 @@ impl Layout {
         self.wrap(
             groups.iter().map(|group| {
                 let (key, action) = group.split_once(' ').unwrap_or((group, ""));
-                format!("{} {}", style(key).bold(), style(action).dim())
+                format!("{} {action}", style(key).cyan().bold())
             }),
             "   ",
         )
@@ -390,44 +403,26 @@ impl Layout {
     }
 
     fn actions(&self, focus: Option<usize>) -> Vec<String> {
-        let mut labels: Vec<_> = ACTIONS
-            .iter()
-            .enumerate()
-            .map(|(i, label)| {
-                let cursor = if Some(i) == focus { "›" } else { " " };
-                format!("[ {cursor} {label} ]")
-            })
-            .collect();
-        if measure_text_width(&labels.join("  ")) > self.width {
-            let compact: Vec<_> = ["취소", "시작", "이전 단계"]
-                .iter()
-                .enumerate()
-                .map(|(i, label)| {
-                    format!("[{}{}]", if Some(i) == focus { "› " } else { "" }, label)
-                })
-                .collect();
-            if measure_text_width(&compact.join("  ")) <= self.width {
-                labels = compact;
-            }
-        }
-        let horizontal = measure_text_width(&labels.join("  ")) <= self.width;
-        let buttons: Vec<_> = labels
-            .iter()
-            .enumerate()
-            .map(|(i, label)| {
-                let label = self.clip(label);
-                if i == 1 && Some(i) != focus {
-                    style(label).cyan().to_string()
-                } else {
-                    self.focus(label, Some(i) == focus)
-                }
-            })
-            .collect();
-        if horizontal {
-            vec![buttons.join("  ")]
+        let compact = self.width < 54;
+        let names = if compact {
+            ["취소", "시작", "이전", "상세"]
         } else {
-            buttons
-        }
+            ACTIONS
+        };
+        let buttons = names.iter().enumerate().map(|(i, name)| {
+            let active = Some(i) == focus;
+            let text = if active {
+                format!(" › {name} ")
+            } else {
+                format!("   {name} ")
+            };
+            if i == 1 && !active {
+                style(text).cyan().bold().to_string()
+            } else {
+                self.focus(text, active)
+            }
+        });
+        self.wrap(buttons, if compact { " " } else { "   " })
     }
 
     fn options(
@@ -439,17 +434,30 @@ impl Layout {
         row: impl Fn(usize) -> (String, String),
     ) {
         let keys = self.hints(hints);
-        // Leave space for the rule, controls, and the terminal cursor below the frame.
-        let visible = self
-            .height
-            .saturating_sub(lines.len() + keys.len() + 2)
-            .max(1);
+        let room = self.height.saturating_sub(lines.len() + keys.len() + 2);
+        let gap = usize::from(self.height >= 18 && room > count.min(4) * 2);
+        if room >= count.min(4) + 2 && lines.last().is_some_and(|s| !s.is_empty()) {
+            lines.push(String::new());
+        }
+        let remaining = self.height.saturating_sub(lines.len() + keys.len() + 2);
+        let visible = ((remaining + gap) / (1 + gap)).max(1);
         let first = (focus + 1).saturating_sub(visible);
+        // Keep each value close to its option, even in a wide terminal.
+        let list = Layout {
+            width: self.width.min(56),
+            height: self.height,
+        };
         for i in first..(first + visible).min(count) {
+            if i > first && gap > 0 {
+                lines.push(String::new());
+            }
             let cursor = if i == focus { "›" } else { " " };
             let (label, value) = row(i);
-            let row = self.columns(&format!("{cursor} {label}"), &value);
+            let row = list.columns(&format!("{cursor} {label}"), &value);
             lines.push(self.focus(row, i == focus));
+        }
+        if lines.len() + keys.len() + 2 < self.height {
+            lines.push(String::new());
         }
         lines.push(self.rule(false));
         lines.extend(keys);
@@ -458,11 +466,9 @@ impl Layout {
     fn saved_field(&self, lines: &mut Vec<String>, name: &str, mut value: &str) {
         let indent = if self.width >= 48 { 24 } else { 2 };
         let mut prefix = if self.width >= 48 {
-            style(pad_str(name, indent, Alignment::Left, None))
-                .dim()
-                .to_string()
+            pad_str(name, indent, Alignment::Left, None).into_owned()
         } else {
-            lines.push(style(self.clip(name)).dim().to_string());
+            lines.push(self.clip(name));
             "  ".into()
         };
         let continuation = " ".repeat(indent);
@@ -480,86 +486,139 @@ impl Layout {
         }
     }
 
-    fn resume(
-        &self,
-        lines: &mut Vec<String>,
-        saved: &ResumeOverview,
-        focus: usize,
-        offset: &mut usize,
-    ) -> usize {
+    fn resume(&self, lines: &mut Vec<String>, saved: &ResumeOverview, focus: usize) {
+        let counts = saved.counts;
+        let headline = if counts.waiting == 0 && counts.retrying == 0 {
+            "현재 대기 중인 메일이 없습니다".to_owned()
+        } else {
+            format!(
+                "처리 대기 {}통 · 재확인 필요 {}통",
+                counts.waiting, counts.retrying
+            )
+        };
+        let mut status = self
+            .wrap(headline.split_whitespace(), " ")
+            .into_iter()
+            .map(|s| style(s).bold().to_string())
+            .collect::<Vec<_>>();
+        status.extend(self.wrap(
+            [
+                format!("완료 {}통", counts.completed),
+                format!("자동 제외 {}통", counts.held),
+            ],
+            "    ",
+        ));
+        let mut settings = self.wrap(
+            [
+                format!("네이버 메일함 {}개", saved.folders.len()),
+                format!("Gmail 라벨 {}", saved.label),
+            ],
+            "     ",
+        );
+        settings.extend(self.wrap(["Gmail 휴지통", saved.trash.short_label()], "   "));
         if self.height >= 16 {
             lines.push(self.rule(true));
         }
-        lines.push(style(self.clip("저장된 연동 설정")).bold().to_string());
-        let mut details = Vec::new();
-        for (name, value) in &saved.settings {
-            self.saved_field(&mut details, name, value);
+        let title = vec![style(self.clip("연동 재개")).cyan().bold().to_string()];
+        let hints = [
+            "↑↓ 이동",
+            if counts.held > 0 {
+                "→ 설정·제외 사유"
+            } else {
+                "→ 설정 상세"
+            },
+            ["Enter 바로 시작", "Enter 설정 열기", "Enter 닫기"][focus],
+            "Esc/Q 취소",
+        ];
+        let room = self
+            .height
+            .saturating_sub(lines.len() + self.hints(&hints).len() + 6);
+        lines.extend(self.sections(vec![title, status, settings], room));
+        self.options(lines, 3, focus, &hints, |i| {
+            (
+                ["이어서 시작", "설정 다시 선택", "취소"][i].into(),
+                String::new(),
+            )
+        });
+    }
+
+    fn resume_details(&self, saved: &ResumeOverview) -> Vec<String> {
+        let mut folders = format!("{}개 · {}", saved.folders.len(), saved.folders.join(" · "));
+        if saved.auto_folders {
+            folders.push_str(" (스마트 메일함 자동 확인)");
+        }
+        let mut fields = vec![
+            ("네이버 메일함", folders.as_str()),
+            ("첫 가져오기 범위", &saved.range),
+            ("Gmail 라벨", &saved.label),
+        ];
+        if let Some(read) = saved.existing_read {
+            fields.push((
+                "이미 읽은 Gmail 메일",
+                if read {
+                    "연결할 때 네이버에도 읽음 표시"
+                } else {
+                    "연결할 때 네이버 읽음 상태 유지"
+                },
+            ));
+        }
+        fields.push(("Gmail 휴지통 → 네이버", saved.trash.label()));
+        let mut lines = Vec::new();
+        for (name, value) in fields {
+            self.saved_field(&mut lines, name, value);
+            lines.push(String::new());
         }
         let counts = saved.counts;
         let total = counts.completed + counts.retrying + counts.held + counts.waiting;
-        details.push(self.rule(false));
-        details.push(self.columns(
-            &style("지난 처리 결과").bold().to_string(),
-            &format!("전체 {total}통"),
-        ));
-        details.extend(self.wrap(counts.to_string().split(" · "), " · "));
+        lines.push(
+            style(format!("지난 처리 결과 · 전체 {total}통"))
+                .bold()
+                .to_string(),
+        );
+        lines.extend(self.wrap(counts.to_string().split(" · "), " · "));
         if counts.held > 0 {
-            details.extend(
-                self.wrap(
-                    "자동 제외 사유 · 이어서 시작해도 다시 가져오지 않습니다.".split_whitespace(),
-                    " ",
-                )
-                .into_iter()
-                .map(|s| style(s).yellow().to_string()),
-            );
+            lines.push(String::new());
+            lines.extend(self.wrap(
+                "자동 제외된 메일은 재개해도 다시 가져오지 않습니다.".split_whitespace(),
+                " ",
+            ));
             for (reason, n) in &saved.reasons {
-                details.extend(self.wrap(format!("{n}통 · {reason}").split_whitespace(), " "));
+                lines.extend(self.wrap(format!("{n}통 · {reason}").split_whitespace(), " "));
             }
         }
+        lines
+    }
 
-        let mut footer = Vec::new();
+    fn detail_page(&self, title: &str, body: &[String], page: &mut usize) -> (Vec<String>, usize) {
+        let mut lines = self.brand();
         if self.height >= 16 {
-            footer.push(self.rule(false));
+            lines.push(self.rule(true));
         }
-        let actions = [
-            ("이어서 시작", "지금 설정으로 바로 연동", "바로 연동"),
-            ("설정 다시 선택", "예상 통수 확인 후 시작 결정", "미리보기"),
-            ("취소", "연동 없이 닫기", "닫기"),
-        ];
-        self.options(
-            &mut footer,
-            actions.len(),
-            focus,
-            &["↑↓ 이동", "Enter 선택", "Esc/Q 취소"],
-            |i| {
-                let (action, effect, short) = actions[i];
-                (
-                    action.into(),
-                    if self.width >= 48 { effect } else { short }.into(),
-                )
-            },
-        );
-        let room = self.height.saturating_sub(lines.len() + footer.len() + 1);
-        let pages = details.len() > room;
-        let size = room.saturating_sub(usize::from(pages)).max(1);
-        // Keep the actions visible while long folder lists and small terminals page the details.
-        let last_page = (details.len() - 1) / size;
-        let page = (*offset / size).min(last_page);
-        *offset = page * size;
-        lines.extend(details.into_iter().skip(*offset).take(size));
-        if pages {
-            lines.push(
-                style(self.clip(&format!(
-                    "정보 {}/{}   [ 이전   ] 다음",
-                    page + 1,
-                    last_page + 1
-                )))
-                .cyan()
-                .to_string(),
-            );
+        let back = self.hints(&["←/Esc 돌아가기"]);
+        let keys = if body.len() + lines.len() + back.len() + 3 <= self.height {
+            back
+        } else {
+            self.hints(&["↑↓ 넘기기", "←/Esc 돌아가기"])
+        };
+        let space = self
+            .height
+            .saturating_sub(lines.len() + keys.len() + 3)
+            .max(1);
+        let pages = body.len().div_ceil(space).max(1);
+        *page = (*page).min(pages - 1);
+        let counter = if pages > 1 {
+            format!("{} / {pages}", *page + 1)
+        } else {
+            String::new()
+        };
+        lines.push(self.columns(&style(title).cyan().bold().to_string(), &counter));
+        lines.extend_from_slice(&body[*page * space..((*page + 1) * space).min(body.len())]);
+        if lines.len() + keys.len() + 2 < self.height {
+            lines.push(String::new());
         }
-        lines.extend(footer);
-        size
+        lines.push(self.rule(false));
+        lines.extend(keys);
+        (lines, pages)
     }
 
     fn preview_lines(
@@ -642,15 +701,7 @@ impl Layout {
         }
     }
 
-    fn review(
-        &self,
-        lines: &mut Vec<String>,
-        counts: &[ReviewRow<'_>],
-        config: &Config,
-        focus: usize,
-        field: &ReviewField,
-        offset: &mut usize,
-    ) -> usize {
+    fn review_details(&self, counts: &[ReviewRow<'_>], config: &Config) -> Vec<String> {
         let total: usize = counts.iter().map(|r| r.planned).sum();
         let in_range: usize = counts.iter().map(|r| r.in_range).sum();
         let retries: usize = counts.iter().map(|r| r.retries).sum();
@@ -661,25 +712,15 @@ impl Layout {
         let linking: usize = counts.iter().map(|r| r.linking).sum();
         let excluded = in_range + outside - total;
         let trash_count = config.trash.approved_count();
-        let sum = self.columns(
-            " 이번에 처리할 메일 합계",
-            &format!("{}통 ", total + trash_count),
-        );
-        lines.push(style(sum).black().on_cyan().bold().to_string());
-        let compact = self.height < 18 && completed + held > 0;
-        let mut breakdown = Vec::new();
-        if compact {
-            breakdown.extend([
-                format!("대상 {in_range}통"),
-                format!("완료 {completed}통"),
-                format!("제외 {held}통"),
-            ]);
-        } else {
-            breakdown.push(format!("범위 대상 {in_range}통"));
-        }
+        let mut lines = vec![
+            style(format!("처리 예정 합계 {}통", total + trash_count))
+                .bold()
+                .to_string(),
+        ];
+        let mut breakdown = vec![format!("범위 대상 {in_range}통")];
         if completed + held == 0 {
             breakdown.push(format!("이력 제외 {excluded}통"));
-        } else if !compact {
+        } else {
             breakdown.push(format!("이미 완료 {completed}통"));
             if discarded > 0 {
                 breakdown.push(format!("스팸·휴지통 자동 제외 {discarded}통"));
@@ -695,53 +736,120 @@ impl Layout {
             breakdown.push(format!("범위 밖 연결 마무리 {outside}통 포함"));
         }
         if trash_count > 0 {
-            breakdown = vec![
-                format!("Gmail 가져오기·연결 {total}통"),
-                format!("기존 휴지통 처리 {trash_count}통"),
-            ];
+            lines.extend(self.wrap(
+                [
+                    format!("Gmail 가져오기·연결 {total}통"),
+                    format!("기존 휴지통 처리 {trash_count}통"),
+                ],
+                "  ·  ",
+            ));
         }
-        lines.extend(self.wrap(breakdown, if compact { " · " } else { "  ·  " }));
-        if linking > 0 && self.height >= 18 {
-            lines.push(self.clip(&format!("기존 Gmail 메일과 연결 마무리 {linking}통 포함")));
+        lines.extend(self.wrap(breakdown, "  ·  "));
+        if linking > 0 {
+            lines.extend(self.wrap(
+                format!("기존 Gmail 메일과 연결 마무리 {linking}통 포함").split_whitespace(),
+                " ",
+            ));
         }
         if retries > 0 {
-            let retry_summary = if self.width < 48 {
-                format!("미확정 {retries}통 · 없으면 1회 재전송")
-            } else {
-                format!("미확정 {retries}통 포함 · Gmail에서 찾지 못하면 1회 재전송")
-            };
             lines.extend(
-                self.wrap(retry_summary.split_whitespace(), " ")
-                    .into_iter()
-                    .map(|line| style(line).yellow().to_string()),
+                self.wrap(
+                    format!("미확정 {retries}통 포함 · Gmail에서 찾지 못하면 1회 재전송")
+                        .split_whitespace(),
+                    " ",
+                ),
             );
         }
-        if self.height >= 22 {
-            lines.push(String::new());
-        }
-        if self.height >= 18 {
-            lines.push(
-                style(self.review_columns(
-                    "메일함",
-                    "범위 대상",
-                    "이력 제외",
-                    if trash_count > 0 {
-                        "Gmail 연동"
-                    } else {
-                        "처리 예정"
-                    },
-                    excluded > 0,
-                ))
-                .dim()
-                .to_string(),
-            );
-        }
-        let buttons = self.actions(
-            focus
-                .checked_sub(1)
-                .filter(|_| matches!(field, ReviewField::Buttons)),
+        lines.push(String::new());
+        lines.push(
+            style(self.review_columns(
+                "메일함",
+                "범위 대상",
+                "이력 제외",
+                "처리 예정",
+                excluded > 0,
+            ))
+            .bold()
+            .to_string(),
         );
-        let read_option = config.can_sync_existing_read();
+        for row in counts {
+            if self.height >= 18 {
+                lines.push(String::new());
+            }
+            lines.push(self.review_columns(
+                row.name,
+                &format!("{}통", row.in_range),
+                &format!("{}통", row.in_range + row.continuing_outside - row.planned),
+                &format!("{}통", row.planned),
+                excluded > 0,
+            ));
+            if self.width < 52 && excluded > 0 {
+                lines.extend(self.wrap(
+                    [
+                        format!("범위 {}통", row.in_range),
+                        format!(
+                            "이력 제외 {}통",
+                            row.in_range + row.continuing_outside - row.planned
+                        ),
+                    ],
+                    "   ",
+                ));
+            }
+        }
+        lines
+    }
+
+    fn review(
+        &self,
+        lines: &mut Vec<String>,
+        counts: &[ReviewRow<'_>],
+        config: &Config,
+        focus: usize,
+        field: &ReviewField,
+    ) {
+        let import: usize = counts.iter().map(|r| r.planned).sum();
+        let retries: usize = counts.iter().map(|r| r.retries).sum();
+        let trash = config.trash.approved_count();
+        let mut impact = self.wrap(
+            [
+                style("이번에 처리할 메일 합계").bold().to_string(),
+                style(format!(" {}통 ", import + trash))
+                    .black()
+                    .on_cyan()
+                    .bold()
+                    .to_string(),
+            ],
+            "  ",
+        );
+        if trash > 0 {
+            let action = if config.trash.policy == crate::trash::Policy::Move {
+                "휴지통 이동"
+            } else {
+                "읽음 표시"
+            };
+            impact.extend(self.wrap(
+                [
+                    format!("Gmail 가져오기·연결 {import}통"),
+                    format!("네이버 원본 {trash}통 {action}"),
+                ],
+                "  ·  ",
+            ));
+        }
+        if retries > 0 {
+            impact.extend(
+                self.wrap(
+                    [
+                        format!("미확정 {retries}통 포함"),
+                        "Gmail에 없으면 1회 재전송".into(),
+                        "중복 가능".into(),
+                    ],
+                    " · ",
+                )
+                .into_iter()
+                .map(|s| style(s).yellow().to_string()),
+            );
+        }
+
         let keys = match field {
             ReviewField::Label(LabelField {
                 error: Some(error), ..
@@ -750,126 +858,87 @@ impl Layout {
                 keys.extend(self.hints(&["Enter 다시 적용", "Esc 되돌리기"]));
                 keys
             }
-            ReviewField::Label(field) if field.cursor.is_none() => self.hints(&[
-                "입력 새 이름",
-                "←→ 커서",
-                "Enter 옵션",
-                "↓ 버튼",
-                "Esc 복귀",
-            ]),
-            ReviewField::Label(_) => {
-                self.hints(&["←→ 커서", "Enter/↓ 적용", "Esc 되돌리기", "빈칸 끄기"])
+            ReviewField::Label(value) if value.cursor.is_none() => {
+                self.hints(&["입력 새 이름", "Enter 라벨 옵션", "Esc 복귀"])
             }
-            ReviewField::ExistingRead => {
-                self.hints(&["← 끄기", "→ 켜기", "↓ 라벨", "Esc 버튼", "Q 취소"])
+            ReviewField::Label(_) => self.hints(&["Enter 적용", "Esc 되돌리기", "빈칸 끄기"]),
+            ReviewField::ExistingRead => self.hints(&["← 끄기", "→ 켜기", "↓ 라벨", "Esc 복귀"]),
+            ReviewField::Trash => self.hints(&["Enter 휴지통 설정", "↓ 다음 항목", "Esc 복귀"]),
+            ReviewField::Buttons => {
+                self.hints(&["↑ 설정 편집", "←→ 버튼", "Enter 결정", "Esc 뒤로"])
             }
-            ReviewField::Trash => self.hints(&["Enter 휴지통 설정", "↓ 다음 항목", "Esc 버튼"]),
-            ReviewField::Buttons => self.hints(&["←→ 버튼", "Enter 결정", "Esc 뒤로", "Q 취소"]),
         };
-        let note = if retries > 0 {
-            "Gmail 검색에 누락된 메일은 중복될 수 있습니다."
-        } else if trash_count > 0 {
-            "시작하면 미리보기에서 선택한 네이버 원본에도 적용합니다."
-        } else if held > 0 {
-            "기존 휴지통 메일을 처리하려면 Gmail 휴지통에서 미리보기를 선택하세요."
-        } else if excluded > 0 {
-            "이미 처리한 메일은 다시 가져오지 않습니다."
-        } else {
-            "시작 후에는 새 메일도 계속 받습니다."
+        let compact = self.width < 48;
+        let indent = if compact { 13 } else { 22 };
+        let row = |name: &str, value: &str, focused| {
+            let marker = if focused { "› " } else { "  " };
+            let label = pad_str(name, indent, Alignment::Left, None);
+            self.focus(self.clip(&format!("{marker}{label}  {value}")), focused)
         };
-        let show_note = self.height >= 18;
-        let show_rule = self.height >= 18 || !read_option;
-        // Leave room below the table for the settings, buttons, hints and cursor.
-        let space = self
-            .height
-            .saturating_sub(
-                lines.len()
-                    + buttons.len()
-                    + keys.len()
-                    + 3
-                    + usize::from(show_rule)
-                    + usize::from(show_note)
-                    + usize::from(read_option),
-            )
-            .max(1);
-        let page_size = if counts.len() > space {
-            space.saturating_sub(1).max(1)
-        } else {
-            space
-        };
-        *offset = (*offset).min(counts.len().saturating_sub(page_size));
-        for row in counts.iter().skip(*offset).take(page_size) {
-            lines.push(self.review_columns(
-                row.name,
-                &format!("{}통", row.in_range),
-                &format!("{}통", row.in_range + row.continuing_outside - row.planned),
-                &format!("{}통", row.planned),
-                excluded > 0,
+        let mut settings = vec![row(
+            if compact {
+                "Gmail 휴지통"
+            } else {
+                "Gmail 휴지통의 메일"
+            },
+            config.trash.policy.short_label(),
+            matches!(field, ReviewField::Trash),
+        )];
+        if config.can_sync_existing_read() {
+            let read = match (config.sync_existing_read, compact) {
+                (true, false) => "네이버에도 읽음 표시",
+                (false, false) => "네이버 읽음 상태 유지",
+                (true, true) => "네이버 반영 켬",
+                (false, true) => "네이버 반영 끔",
+            };
+            settings.push(row(
+                if compact {
+                    "기존 읽음"
+                } else {
+                    "이미 읽은 Gmail 메일"
+                },
+                read,
+                matches!(field, ReviewField::ExistingRead),
             ));
         }
-        if page_size < counts.len() {
-            lines.push(
-                style(self.clip(&format!(
-                    "{}–{} / {}개   [ 이전   ] 다음",
-                    *offset + 1,
-                    *offset + page_size,
-                    counts.len()
-                )))
-                .dim()
-                .to_string(),
-            );
-        } else if self.height >= 22 && counts.len() < space {
-            lines.push(String::new());
-        }
-        if show_note {
-            lines.push(style(self.clip(note)).dim().to_string());
-        }
-        if show_rule {
-            lines.push(self.rule(false));
-        }
-        let trash_focus = matches!(field, ReviewField::Trash);
-        let cursor = if trash_focus { "›" } else { " " };
-        let value = config.trash.policy.short_label();
-        let key = if trash_focus { "[Enter]" } else { "[T 설정]" };
-        let scope = config.trash.approved.as_ref().map_or_else(
-            || key.to_string(),
-            |targets| {
-                if self.width >= 48 {
-                    format!("기존 {}통 적용  {key}", targets.len())
-                } else {
-                    format!("기존 {}통 적용", targets.len())
-                }
-            },
+        let width = self.width.saturating_sub(indent + 4);
+        settings.push(match field {
+            ReviewField::Label(field) => {
+                let label = pad_str("Gmail 라벨", indent, Alignment::Left, None);
+                self.clip(&format!("› {label}  {}", field.display(width)))
+            }
+            _ => row(
+                "Gmail 라벨",
+                config.copy_label().unwrap_or("사용 안 함"),
+                false,
+            ),
+        });
+        let mut buttons = self.actions(
+            focus
+                .checked_sub(1)
+                .filter(|_| matches!(field, ReviewField::Buttons)),
         );
-        let trash_line = self.columns(&format!("{cursor} Gmail 휴지통   {value}"), &scope);
-        lines.push(self.focus(trash_line, trash_focus));
-        if read_option {
-            let focused = matches!(field, ReviewField::ExistingRead);
-            let cursor = if focused { "›" } else { " " };
-            let name = if self.width >= 62 {
-                "Gmail에서 이미 읽은 메일도 네이버에서 읽음으로 표시"
-            } else {
-                "Gmail 읽음 → 네이버"
-            };
-            let value = if config.sync_existing_read {
-                "켜짐"
-            } else {
-                "꺼짐"
-            };
-            let row = self.columns(&format!("{cursor} {name}"), &format!("{value} [Space]"));
-            lines.push(self.focus(row, focused));
+        let room = self.height.saturating_sub(1 + lines.len());
+        if self.height >= 20
+            && room >= impact.len() + settings.len() + buttons.len() + keys.len() + 5
+        {
+            buttons.insert(0, self.rule(false));
         }
-        if let ReviewField::Label(field) = field {
-            let prefix = "› Gmail 라벨   ";
-            let room = self.width.saturating_sub(measure_text_width(prefix));
-            lines.push(self.clip(&format!("{prefix}{}", field.display(room))));
-        } else {
-            let value = config.copy_label().unwrap_or("끄기");
-            lines.push(self.columns(&format!("  Gmail 라벨   {value}"), "[↑ 편집]"));
+        let spacious = room >= impact.len() + settings.len() * 2 + buttons.len() + keys.len() + 4;
+        let mut options = Vec::new();
+        if self.height >= 18 {
+            options.push(style("연동 설정").bold().to_string());
+            if spacious {
+                options.push(String::new());
+            }
         }
-        lines.extend(buttons);
-        lines.extend(keys);
-        page_size
+        for (i, setting) in settings.into_iter().enumerate() {
+            if i > 0 && spacious {
+                options.push(String::new());
+            }
+            options.push(setting);
+        }
+        lines.extend(self.sections(vec![impact, options, buttons, keys], room));
     }
 }
 
@@ -963,6 +1032,33 @@ impl<'a, W: Write> Screen<'a, W> {
         self.show(&Layout::terminal(), &[], true)
     }
 
+    fn details(
+        &mut self,
+        read: &mut impl FnMut() -> io::Result<Key>,
+        origin: &Page<'_>,
+    ) -> Result<()> {
+        let mut page = 0;
+        loop {
+            let layout = Layout::terminal();
+            let (title, body) = match origin {
+                Page::Resume(saved) => ("저장된 설정과 처리 기록", layout.resume_details(saved)),
+                Page::Review { counts, config } => {
+                    ("메일함별 예상 통수", layout.review_details(counts, config))
+                }
+                _ => return Ok(()),
+            };
+            let (lines, pages) = layout.detail_page(title, &body, &mut page);
+            self.show(&layout, &lines, false)?;
+            match next_key(read)? {
+                Key::ArrowDown | Key::PageDown | Key::Char(']') => page = (page + 1).min(pages - 1),
+                Key::ArrowUp | Key::PageUp | Key::Char('[') => page = page.saturating_sub(1),
+                Key::ArrowLeft | Key::Escape | Key::Enter => return Ok(()),
+                Key::Char('Q' | 'q') => return Err(Error("onboarding-cancelled")),
+                _ => (),
+            }
+        }
+    }
+
     pub(crate) fn line(
         &mut self,
         read: &mut impl FnMut() -> io::Result<Key>,
@@ -980,7 +1076,13 @@ impl<'a, W: Write> Screen<'a, W> {
                 .into_iter()
                 .map(|line| style(line).bold().to_string()),
         );
+        if layout.height >= 18 {
+            lines.push(String::new());
+        }
         lines.extend(layout.wrap(hint.split_whitespace(), " "));
+        if layout.height >= 18 {
+            lines.push(String::new());
+        }
         lines.extend(layout.hints(&["Esc 뒤로", "Ctrl+C 취소"]));
         lines.push(layout.rule(false));
         self.show(&layout, &lines, true)?;
@@ -1035,7 +1137,6 @@ impl<'a, W: Write> Screen<'a, W> {
             return Err(Error("onboarding-no-options"));
         }
         let last = count - 1;
-        let mut offset: usize = 0;
         let mut review_field = ReviewField::Buttons;
         let initial_notice = notice;
         loop {
@@ -1045,30 +1146,35 @@ impl<'a, W: Write> Screen<'a, W> {
             } else {
                 layout.header(completed)
             };
+            let header_len = lines.len();
             if !notice.is_empty() {
-                lines.push(style(layout.clip(notice)).yellow().bold().to_string());
+                lines.extend(
+                    layout
+                        .wrap(notice.split_whitespace(), " ")
+                        .into_iter()
+                        .map(|s| style(s).yellow().bold().to_string()),
+                );
             }
-            let mut page_size = 1;
             match page {
-                Page::Resume(saved) => {
-                    page_size = layout.resume(&mut lines, saved, focus, &mut offset)
-                }
+                Page::Resume(saved) => layout.resume(&mut lines, saved, focus),
                 Page::Folders { counts, checks } => {
                     let selected = checks.iter().filter(|v| **v).count();
                     lines.extend(layout.wrap(folder_totals(counts, checks), "  ·  "));
-                    lines.push(layout.columns(&format!("선택 {selected}/{count}개"), "안 읽음"));
+                    if layout.height >= 18 {
+                        lines.push(String::new());
+                    }
+                    let list = Layout {
+                        width: layout.width.min(56),
+                        height: layout.height,
+                    };
+                    lines.push(
+                        list.columns(&format!("메일함  {selected}/{count}개 선택"), "안 읽음"),
+                    );
                     layout.options(
                         &mut lines,
                         count,
                         focus,
-                        &[
-                            "↑↓ 이동",
-                            "← 해제",
-                            "→ 선택",
-                            "Space 전환",
-                            "Enter 다음",
-                            "Esc/Q 취소",
-                        ],
+                        &["↑↓ 이동", "←→ 해제/선택", "Enter 다음", "Esc/Q 취소"],
                         |i| {
                             let (name, unread) = counts[i];
                             let mark = if checks[i] { "✓ 선택" } else { "· 해제" };
@@ -1080,11 +1186,7 @@ impl<'a, W: Write> Screen<'a, W> {
                     if layout.height >= 18 {
                         lines.extend(
                             layout
-                                .wrap(
-                                    "처음 한 번 적용합니다. 재시작하면 저장한 이력에서 이어갑니다."
-                                        .split_whitespace(),
-                                    " ",
-                                )
+                                .wrap("처음 가져올 메일에만 적용합니다.".split_whitespace(), " ")
                                 .into_iter()
                                 .map(|line| style(line).dim().to_string()),
                         );
@@ -1113,14 +1215,7 @@ impl<'a, W: Write> Screen<'a, W> {
                     );
                 }
                 Page::Review { counts, config } => {
-                    page_size = layout.review(
-                        &mut lines,
-                        counts,
-                        config,
-                        focus,
-                        &review_field,
-                        &mut offset,
-                    );
+                    layout.review(&mut lines, counts, config, focus, &review_field);
                 }
                 Page::Label { planned } => {
                     lines.push(
@@ -1148,7 +1243,15 @@ impl<'a, W: Write> Screen<'a, W> {
                     description,
                     options,
                 } => {
-                    lines.push(style(layout.clip(title)).bold().to_string());
+                    lines.extend(
+                        layout
+                            .wrap(title.split_whitespace(), " ")
+                            .into_iter()
+                            .map(|s| style(s).bold().to_string()),
+                    );
+                    if layout.height >= 18 {
+                        lines.push(String::new());
+                    }
                     lines.extend(layout.wrap(description.split_whitespace(), " "));
                     layout.options(
                         &mut lines,
@@ -1158,6 +1261,10 @@ impl<'a, W: Write> Screen<'a, W> {
                         |i| (options[i].to_string(), String::new()),
                     );
                 }
+            }
+            if lines.len() >= layout.height && !matches!(page, Page::Resume(_)) {
+                // On a short screen give notices, the effect on mail and the controls priority.
+                lines.splice(..header_len, [layout.step_title(completed.len())]);
             }
             self.show(&layout, &lines, false)?;
             notice = initial_notice;
@@ -1249,6 +1356,7 @@ impl<'a, W: Write> Screen<'a, W> {
                     Page::Review { .. } => focus = focus.saturating_sub(1).max(1),
                     _ => focus = focus.saturating_sub(1),
                 },
+                Key::ArrowRight if matches!(page, Page::Resume(_)) => self.details(read, page)?,
                 Key::ArrowRight => match page {
                     Page::Folders { checks, .. } => checks[focus] = true,
                     _ => focus = (focus + 1).min(last),
@@ -1266,15 +1374,13 @@ impl<'a, W: Write> Screen<'a, W> {
                 Key::Char('t' | 'T') if matches!(page, Page::Review { .. }) => {
                     return Ok(Choice::Focused(4));
                 }
-                Key::PageDown | Key::Char(']')
+                Key::PageDown | Key::PageUp | Key::Char(']' | '[')
                     if matches!(page, Page::Review { .. } | Page::Resume(_)) =>
                 {
-                    offset = offset.saturating_add(page_size)
+                    self.details(read, page)?
                 }
-                Key::PageUp | Key::Char('[')
-                    if matches!(page, Page::Review { .. } | Page::Resume(_)) =>
-                {
-                    offset = offset.saturating_sub(page_size)
+                Key::Enter if matches!(page, Page::Review { .. }) && focus == last => {
+                    self.details(read, page)?
                 }
                 Key::Enter => {
                     if matches!(page, Page::Folders { checks, .. } if !checks.contains(&true)) {
@@ -1343,70 +1449,100 @@ mod tests {
     }
 
     #[test]
-    fn each_step_has_its_own_divider_and_only_completed_choices_have_summaries() {
+    fn each_step_heads_its_screen_and_keeps_previous_choices_together() {
         let layout = Layout {
             width: 72,
             height: 24,
         };
         let results = ["5개 선택", "현재 안 읽은 메일"];
-        for active in 0..STEPS.len() {
-            let header = layout.header(&results[..active]);
-            for (i, step) in STEPS.iter().enumerate() {
-                let title = header.iter().position(|line| line.contains(step));
-                if i > active {
-                    assert!(title.is_none());
-                    continue;
-                }
-                let title = title.unwrap();
-                assert_eq!(header[title - 1], layout.rule(i == active));
-                if i < active {
-                    assert!(header[title].contains(results[i]));
-                }
+        for (stage, step) in STEPS.iter().enumerate() {
+            let header = layout.header(&results[..stage]);
+            let title = header
+                .iter()
+                .position(|s| s.contains(&format!("{}/3", stage + 1)))
+                .unwrap();
+            assert!(header[title].contains(step));
+            assert_eq!(header[title - 1], layout.rule(true));
+            for (i, result) in results.iter().enumerate() {
+                assert_eq!(header.iter().any(|s| s.contains(result)), i < stage);
             }
         }
     }
 
     #[test]
-    fn saved_settings_page_preserves_long_names_and_keeps_actions_visible_on_a_small_terminal() {
-        let layout = Layout {
-            width: 34,
-            height: 13,
-        };
+    fn resume_starts_with_a_summary_and_all_saved_values_remain_reachable() {
         let long_name = "연동할메일".repeat(10);
-        let saved = ResumeOverview {
-            settings: vec![
-                ("네이버 메일함", long_name.clone()),
-                ("Gmail 라벨", "Personal".into()),
-            ],
+        let mut saved = ResumeOverview {
+            folders: vec![long_name.clone()],
+            auto_folders: false,
+            range: "최근 3일".into(),
+            label: "Personal".into(),
+            existing_read: Some(true),
+            trash: crate::trash::Policy::Keep,
             counts: QueueProgress {
                 held: 2,
                 ..Default::default()
             },
             reasons: [("Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견".into(), 2)].into(),
         };
-        let mut offset = 0;
-        let mut all = String::new();
-        loop {
+        for (width, height) in [(34, 13), (76, 24)] {
+            let layout = Layout { width, height };
             let mut frame = layout.brand();
-            let size = layout.resume(&mut frame, &saved, 1, &mut offset);
+            layout.resume(&mut frame, &saved, 1);
             assert!(
-                frame.len() < layout.height
-                    && frame.iter().all(|l| measure_text_width(l) <= layout.width)
+                frame.len() < height && frame.iter().all(|l| measure_text_width(l) <= width),
+                "{frame:?}"
             );
             let text = frame.join("\n");
-            assert!(text.contains("› 설정 다시 선택") && text.contains("Esc/Q"));
-            let marker = frame.iter().position(|l| l.contains("[ 이전")).unwrap();
-            all.push_str(&frame[1..marker].join("").replace(' ', ""));
-            let current = offset;
-            offset += size;
-            let mut next = layout.brand();
-            layout.resume(&mut next, &saved, 1, &mut offset);
-            if current == offset {
-                break;
+            assert!(
+                text.contains("› 설정 다시 선택")
+                    && text.contains("→ 설정·제외 사유")
+                    && text.contains("대기 중인 메일이 없습니다")
+            );
+            assert!(
+                text.contains("Personal")
+                    && !text.contains("같은 메일 ID")
+                    && !text.contains(&long_name)
+            );
+            let detail = layout.resume_details(&saved);
+            let mut combined = String::new();
+            for i in 0.. {
+                let mut current = i;
+                let (page, n) =
+                    layout.detail_page("저장된 설정과 처리 기록", &detail, &mut current);
+                assert!(page.len() < height && page.iter().all(|l| measure_text_width(l) <= width));
+                assert!(!page.iter().any(|s| s.contains("Enter 바로 시작")));
+                combined.push_str(
+                    &page
+                        .iter()
+                        .skip_while(|s| !s.contains("저장된 설정과 처리 기록"))
+                        .skip(1)
+                        .take_while(|s| !s.contains('─'))
+                        .cloned()
+                        .collect::<String>()
+                        .replace(' ', ""),
+                );
+                if i + 1 == n {
+                    break;
+                }
             }
+            assert!(
+                combined.contains(&long_name)
+                    && combined.contains("Personal")
+                    && combined.contains("같은메일ID발견"),
+                "{combined}"
+            );
         }
+        saved.counts.retrying = 1;
+        let layout = Layout {
+            width: 76,
+            height: 24,
+        };
+        let mut frame = layout.brand();
+        layout.resume(&mut frame, &saved, 0);
         assert!(
-            all.contains(&long_name) && all.contains("Personal") && all.contains("같은메일ID발견")
+            frame.join(" ").contains("재확인 필요 1통")
+                && !frame.join(" ").contains("대기 중인 메일이 없습니다")
         );
     }
 
@@ -1501,98 +1637,39 @@ mod tests {
             linking: 0,
             continuing_outside: 0,
         });
-        let mut offset = 0;
-        let mut seen = Vec::new();
-        loop {
-            let mut lines = layout.header(&["5개 · 안 읽음 198통", "최근 26통"]);
-            assert!(
-                lines
-                    .iter()
-                    .any(|line| line.contains("메일함") && line.contains("198통"))
-            );
-            let size = layout.review(
-                &mut lines,
-                &counts,
-                &config,
-                1,
-                &ReviewField::Buttons,
-                &mut offset,
-            );
-            assert!(lines.len() < layout.height);
-            assert!(
-                lines
-                    .iter()
-                    .all(|line| measure_text_width(line) <= layout.width)
-            );
-            assert!(
-                lines
-                    .iter()
-                    .any(|line| line.contains("합계") && line.contains("24통"))
-            );
-            assert!(lines.iter().any(|line| line.contains("› 취소")));
-            assert!(
-                lines
-                    .iter()
-                    .any(|line| line.contains("Gmail 읽음 → 네이버")
-                        && line.contains("꺼짐 [Space]"))
-            );
-            assert!(lines.iter().any(|line| line.contains("범위 대상 26통")));
-            assert!(lines.iter().any(|line| line.contains("이력 제외 2통")));
-            assert!(lines.iter().any(|line| line.contains("] 다음")));
-            for (index, row) in counts.iter().enumerate().skip(offset).take(size) {
-                assert!(lines.contains(&layout.columns(row.name, &format!("{}통", row.planned))));
-                seen.push(index);
-            }
-            if offset + size >= counts.len() {
-                break;
-            }
-            offset += size;
+        let mut lines = layout.header(&["5개 · 안 읽음 198통", "최근 26통"]);
+        layout.review(&mut lines, &counts, &config, 1, &ReviewField::Buttons);
+        assert!(lines.len() < layout.height, "{lines:?}");
+        assert!(lines.iter().all(|s| measure_text_width(s) <= layout.width));
+        let summary = lines.join("\n");
+        for value in [
+            "198통",
+            "합계",
+            "24통",
+            "› 취소",
+            "네이버 반영 끔",
+            "중복 가능",
+            "상세",
+        ] {
+            assert!(summary.contains(value), "{value}: {summary}");
         }
-        assert!((0..counts.len()).all(|i| seen.contains(&i)));
+        assert!(!summary.contains("프로모션"));
+        let detail = layout.review_details(&counts, &config);
+        for row in &counts {
+            assert!(detail.contains(&layout.columns(row.name, &format!("{}통", row.planned))));
+        }
+        let all = detail.join("\n");
+        assert!(all.contains("처리 예정 합계 24통"));
+        assert!(all.contains("범위 대상 26통") && all.contains("이력 제외 2통"));
         let mut field = LabelField::new("INBOX");
         field.edit(Key::End);
         field.error = Some(invalid_label_hint(GmailTransport::Imap, &field.text));
         let mut lines = layout.header(&["5개 · 안 읽음 198통", "최근 26통"]);
-        layout.review(
-            &mut lines,
-            &counts,
-            &config,
-            1,
-            &ReviewField::Label(field),
-            &mut offset,
-        );
-        assert!(lines.len() < layout.height);
-        assert!(lines.iter().any(|line| line.contains("예약된 이름")));
+        layout.review(&mut lines, &counts, &config, 1, &ReviewField::Label(field));
+        assert!(lines.len() < layout.height, "{lines:?}");
         assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("합계") && line.contains("24통"))
+            lines.iter().any(|l| l.contains("예약된 이름"))
+                && lines.iter().any(|l| l.contains("되돌리기"))
         );
-        assert!(lines.iter().any(|line| line.contains("되돌리기")));
-
-        let mut resumed = counts;
-        resumed[0].in_range = 200;
-        resumed[0].planned = 186;
-        resumed[0].completed = 12;
-        resumed[0].held = 2;
-        resumed[0].discarded = 2;
-        resumed[0].linking = 3;
-        resumed[0].retries = 4;
-        let mut lines = layout.header(&["5개 · 안 읽음 212통", "현재 안 읽은 메일"]);
-        layout.review(
-            &mut lines,
-            &resumed,
-            &config,
-            1,
-            &ReviewField::Buttons,
-            &mut 0,
-        );
-        assert!(lines.len() < layout.height);
-        assert!(
-            lines
-                .iter()
-                .any(|line| line.contains("완료 12통") && line.contains("제외 2통"))
-        );
-        assert!(lines.iter().any(|line| line.contains("› 취소")));
     }
 }

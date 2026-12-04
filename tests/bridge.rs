@@ -626,7 +626,7 @@ async fn unread_onboarding_includes_unconfirmed_mail_and_recovers_existing_origi
     );
     assert_eq!(r.count("copies", "stage='pending'"), 2);
     r.source.folders.get_mut("INBOX").unwrap().0 = 0;
-    let (result, screen) = r.first_start("1\n\nL↓\nNewLabel\n→\n").await;
+    let (result, screen) = r.first_start("1\n\n]←L↓\nNewLabel\n→\n").await;
     result.unwrap();
     assert!(screen.contains("범위 대상 3통 · 이미 완료 1통 · 자동 제외 0통"));
     assert!(screen.contains("미확정 1통 포함"));
@@ -688,7 +688,7 @@ async fn unread_onboarding_delivers_new_and_previously_missing_mail_once_across_
     assert_eq!(r.count("copies", "folder='INBOX' AND stage='in_flight'"), 5);
     r.gmail.reject_before_insert = None;
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
-    let (cancelled, screen) = r.first_start("\n\nq").await;
+    let (cancelled, screen) = r.first_start("\n\n]q").await;
     assert_eq!(cancelled, Err(Error("onboarding-cancelled")));
     assert!(screen.contains("이번에 처리할 메일 합계 78통"));
     assert!(screen.contains("범위 대상 78통 · 이력 제외 0통"));
@@ -811,7 +811,7 @@ async fn reselecting_unread_limits_retries_to_the_approved_mailboxes_and_current
     );
     assert_eq!(r.count("copies", "stage='in_flight'"), 2);
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
-    let (result, screen) = r.first_start("전체\n3\n3\n→\n").await;
+    let (result, screen) = r.first_start("전체\n3\n3\n]←→\n").await;
     result.unwrap();
     assert!(screen.contains("범위 대상 3통 · 이력 제외 3통"));
     assert_eq!(r.count("copies", "stage='in_flight'"), 3);
@@ -893,7 +893,7 @@ async fn resume_menu_displays_effective_stored_choices_and_only_their_receipts()
         (result, screen)
     };
     // Pre-wizard installs may have tracked smart folders but never recorded a first-import range.
-    let (result, text) = menu(vec![Key::Enter]);
+    let (result, text) = menu(vec![Key::ArrowRight, Key::ArrowLeft, Key::Enter]);
     assert_eq!(result, Ok(false));
     assert!(
         text.contains("받은메일함 · SNS (스마트 메일함 자동 확인)"),
@@ -908,19 +908,25 @@ async fn resume_menu_displays_effective_stored_choices_and_only_their_receipts()
     r.state.set_copy_label(&r.config, "MyMail").unwrap();
     r.state.set("sync_existing_read", "1").unwrap();
     r.state.set("trash_policy", "trash-move").unwrap();
-    let (result, text) = menu(vec![Key::ArrowDown, Key::Enter]);
+    let (result, text) = menu(vec![
+        Key::ArrowDown,
+        Key::ArrowRight,
+        Key::ArrowDown,
+        Key::Enter,
+        Key::Enter,
+    ]);
     assert_eq!(result, Ok(true));
     for expected in [
         "네이버 메일함 1개 · SNS",
         "첫 가져오기 범위 최근 17통",
         "Gmail 라벨 MyMail",
-        "기존 Gmail 읽음 연결할 때 네이버에도 읽음 표시",
+        "이미 읽은 Gmail 메일 연결할 때 네이버에도 읽음 표시",
         "Gmail 휴지통 → 네이버 네이버도 휴지통으로 이동",
         "전체 1통",
         "자동 처리 제외 1통 · 처리 대기 0통",
         "1통 · Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견",
-        "지금 설정으로 바로 연동",
-        "예상 통수 확인 후 시작 결정",
+        "Enter 바로 시작",
+        "Enter 설정 열기",
     ] {
         assert!(text.contains(expected), "{expected}: {text}");
     }
@@ -1005,7 +1011,7 @@ async fn menu_ranges_preview_the_same_counts_as_the_stored_jobs() {
         r.source.add("INBOX", mail(false, now - 600_000));
         r.source.add("INBOX", mail(true, now - 500_000));
         r.source.add("INBOX", mail(false, now - 60));
-        let (result, screen) = r.first_start(&format!("전체\n{range}\nS\n")).await;
+        let (result, screen) = r.first_start(&format!("전체\n{range}\n]←S\n")).await;
         result.unwrap();
         assert!(screen.contains(&format!("이번에 처리할 메일 합계 {count}통")));
         assert!(screen.contains(&format!("범위 대상 {count}통 · 이력 제외 0통")));
@@ -1320,9 +1326,12 @@ async fn onboarding_can_apply_existing_gmail_reads_once_to_the_matching_unread_s
         let edit = if enabled { " " } else { "" };
         let (result, screen) = r.first_start(&format!("\n\n\n{edit}→\n")).await;
         result.unwrap();
-        assert!(screen.contains("Gmail에서 이미 읽은 메일도 네이버에서 읽음으로 표시"));
-        assert!(screen.contains("꺼짐 [Space]"));
-        assert_eq!(screen.contains("켜짐 [Space]"), enabled);
+        assert!(screen.contains("이미 읽은 Gmail 메일"));
+        assert!(screen.contains("이미 읽은 Gmail 메일 네이버 읽음 상태 유지"));
+        assert_eq!(
+            screen.contains("이미 읽은 Gmail 메일 네이버에도 읽음 표시"),
+            enabled
+        );
         assert!(r.source.writes.is_empty());
         r.reopen();
         let report = r.cycle(now + 1).await.unwrap();
@@ -1362,7 +1371,7 @@ async fn initial_read_choice_requires_start_and_is_only_offered_for_historical_i
     // A fresh wizard can be cancelled even with the checkbox enabled.
     let (cancel, screen) = r.first_start("\n\n↑↑→q").await;
     assert_eq!(cancel, Err(Error("onboarding-cancelled")));
-    assert!(screen.contains("켜짐 [Space]"));
+    assert!(screen.contains("이미 읽은 Gmail 메일 네이버에도 읽음 표시"));
     assert!(r.state.get("sync_existing_read").unwrap().is_none());
     // Space, Enter, and arrows on the checkbox edit the draft; Esc returns to the buttons.
     r.first_start("\n\n↑↑→← \n→\x1b→\n").await.0.unwrap();
@@ -1372,8 +1381,8 @@ async fn initial_read_choice_requires_start_and_is_only_offered_for_historical_i
     );
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
     let (cancel, reopened) = r.first_start("\n\nq").await;
-    assert!(reopened.contains("꺼짐 [Space]"));
-    assert!(!reopened.contains("켜짐 [Space]"));
+    assert!(reopened.contains("이미 읽은 Gmail 메일 네이버 읽음 상태 유지"));
+    assert!(!reopened.contains("이미 읽은 Gmail 메일 네이버에도 읽음 표시"));
     assert_eq!(cancel, Err(Error("onboarding-cancelled")));
     assert!(r.state.get("sync_existing_read").unwrap().is_none());
     let (result, new_only) = r.first_start("\n1\n →\n").await;
@@ -1387,7 +1396,7 @@ async fn initial_read_choice_requires_start_and_is_only_offered_for_historical_i
     api.config.initial_import = InitialImport::Unread;
     let (result, screen) = api.first_start("\n\n →\n").await;
     result.unwrap();
-    assert!(!screen.contains("[Space]"));
+    assert!(!screen.contains("이미 읽은 Gmail 메일"));
     assert!(api.source.writes.is_empty());
 }
 
@@ -1485,13 +1494,13 @@ async fn reconfiguration_counts_reserved_links_once_and_finishes_them_even_outsi
             rusqlite::params![hash(&item.raw), gmail_id, uid]).unwrap();
     }
     r.config.initial_import = InitialImport::Count(1);
-    let (cancel, preview) = r.wizard("\n\nq", true).await;
+    let (cancel, preview) = r.wizard("\n\n]q", true).await;
     assert_eq!(cancel, Err(Error("onboarding-cancelled")));
     for value in [
-        "선택 1/2개",
+        "1/2개 선택",
         "현재 안 읽은 메일",
         "Gmail 라벨 Custom",
-        "켜짐 [Space]",
+        "이미 읽은 Gmail 메일 네이버에도 읽음 표시",
         "범위 대상 4통",
         "이미 완료 1통",
         "스팸·휴지통 자동 제외 1통",
@@ -1519,17 +1528,17 @@ async fn reconfiguration_counts_reserved_links_once_and_finishes_them_even_outsi
     let (cancel, defaults) = r.first_start("\n\n\nq").await;
     assert_eq!(cancel, Err(Error("onboarding-cancelled")));
     for value in [
-        "선택 2/2개",
+        "2/2개 선택",
         "최근 1통",
         "Gmail 라벨 PostNaru",
-        "꺼짐 [Space]",
+        "이미 읽은 Gmail 메일 네이버 읽음 상태 유지",
     ] {
         assert!(defaults.contains(value), "{value}");
     }
     assert!(!defaults.contains("Gmail 라벨 Custom"));
     assert_eq!(r.state.get("active").unwrap().as_deref(), Some("setup"));
     assert_eq!(r.count("copies", "stage='pending'"), 1);
-    let (result, preview) = r.first_start("\n1\n→\n").await;
+    let (result, preview) = r.first_start("\n1\n]←→\n").await;
     result.unwrap();
     assert!(preview.contains("이번에 처리할 메일 합계 2통"));
     assert!(preview.contains("범위 밖 연결 마무리 2통 포함"));

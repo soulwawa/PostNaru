@@ -39,9 +39,9 @@ impl Policy {
     }
     pub(crate) fn short_label(self) -> &'static str {
         match self {
-            Self::Keep => "그대로 두기",
-            Self::IfRead => "읽은 메일만 반영",
-            Self::MarkRead => "버리면 읽음",
+            Self::Keep => "네이버 원본 유지",
+            Self::IfRead => "Gmail 읽음만 반영",
+            Self::MarkRead => "네이버도 읽음 표시",
             Self::Move => "네이버도 휴지통",
         }
     }

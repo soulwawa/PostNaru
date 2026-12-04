@@ -449,47 +449,29 @@ pub fn choose_reconfigure(
         Some(names) => names,
         None => engine::known_folders(state, config)?,
     };
-    let names: Vec<_> = folders
-        .iter()
-        .map(|name| config.display_folder(name))
-        .collect();
-    let mut scope = format!("{}개 · {}", names.len(), names.join(" · "));
-    if auto {
-        scope.push_str(" (스마트 메일함 자동 확인)");
-    }
     let range = match state.saved_import()? {
         Some(InitialImport::Unread) => "설정 당시 안 읽은 메일".into(),
         Some(range) => range.description()?,
         None => "저장된 기록 없음".into(),
     };
     let label = state.copy_label(config)?;
-    let mut settings = vec![
-        ("네이버 메일함", scope),
-        ("첫 가져오기 범위", range),
-        (
-            "Gmail 라벨",
-            if label.is_empty() {
-                "사용 안 함".into()
-            } else {
-                label
-            },
-        ),
-    ];
-    if config.gmail_transport == GmailTransport::Imap {
-        let read = if state.sync_existing_read()? {
-            "연결할 때 네이버에도 읽음 표시"
-        } else {
-            "연결할 때 네이버 읽음 상태 유지"
-        };
-        settings.push(("기존 Gmail 읽음", read.into()));
-    }
-    settings.push((
-        "Gmail 휴지통 → 네이버",
-        Policy::saved(state)?.label().into(),
-    ));
     let (counts, reasons) = state.queue_progress_with_reasons(&folders)?;
     let saved = ResumeOverview {
-        settings,
+        folders: folders
+            .iter()
+            .map(|name| config.display_folder(name).into())
+            .collect(),
+        auto_folders: auto,
+        range,
+        label: if label.is_empty() {
+            "사용 안 함".into()
+        } else {
+            label
+        },
+        existing_read: (config.gmail_transport == GmailTransport::Imap)
+            .then(|| state.sync_existing_read())
+            .transpose()?,
+        trash: Policy::saved(state)?,
         counts,
         reasons,
     };
