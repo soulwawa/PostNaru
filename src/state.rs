@@ -34,6 +34,13 @@ pub struct QueueProgress {
     pub waiting: usize,
 }
 
+#[derive(Default)]
+pub(crate) struct QueueHistory {
+    pub counts: QueueProgress,
+    pub trash_done: usize,
+    pub reasons: BTreeMap<String, usize>,
+}
+
 impl std::fmt::Display for QueueProgress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
@@ -416,23 +423,32 @@ impl State {
         &self,
         folders: &[String],
     ) -> Result<(QueueProgress, BTreeMap<String, usize>)> {
+        let history = self.queue_history(folders)?;
+        Ok((history.counts, history.reasons))
+    }
+
+    pub(crate) fn queue_history(&self, folders: &[String]) -> Result<QueueHistory> {
         let scope = serde_json::to_string(folders).map_err(|_| Error("state-corrupt"))?;
         let mut stmt = self.db.prepare_cached(
             "SELECT stage, error IS NOT NULL, CASE WHEN stage='held' THEN error END, count(*)
              FROM copies WHERE folder IN (SELECT value FROM json_each(?)) GROUP BY 1, 2, 3",
         )?;
         let mut rows = stmt.query([scope])?;
-        let mut counts = QueueProgress::default();
-        let mut reasons = BTreeMap::new();
+        let mut history = QueueHistory::default();
+        let counts = &mut history.counts;
         while let Some(row) = rows.next()? {
             let n = row.get::<_, i64>(3)? as usize;
             match row.get::<_, String>(0)?.as_str() {
-                "done" | "gone" | "trash_done" => counts.completed += n,
+                "done" | "gone" => counts.completed += n,
+                "trash_done" => {
+                    counts.completed += n;
+                    history.trash_done += n;
+                }
                 "held" => {
                     counts.held += n;
                     let code = row.get::<_, Option<String>>(2)?;
                     let reason = exclusion_reason(code.as_deref());
-                    *reasons.entry(reason.to_owned()).or_default() += n;
+                    *history.reasons.entry(reason.to_owned()).or_default() += n;
                 }
                 "in_flight" | "marker_only" | "retry_requested" | "label_pending" => {
                     counts.retrying += n
@@ -444,7 +460,7 @@ impl State {
                 _ => return Err(Error("state-corrupt")),
             }
         }
-        Ok((counts, reasons))
+        Ok(history)
     }
 
     pub(crate) fn request_copy_retry(&self, folder: &str, epoch: u32, uid: u32) -> Result<()> {

@@ -45,6 +45,20 @@ impl Policy {
             Self::Move => "네이버도 휴지통",
         }
     }
+    pub(crate) fn description(self) -> &'static str {
+        match self {
+            Self::Keep => {
+                "Gmail에서 버려도 네이버 원본은 원래 메일함에 두고 읽음 상태도 유지합니다."
+            }
+            Self::IfRead => {
+                "Gmail에서 버린 메일을 읽었을 때만 네이버 원본에도 읽음으로 표시합니다."
+            }
+            Self::MarkRead => {
+                "Gmail에서 버리면 읽었는지와 관계없이 네이버 원본에 읽음으로 표시합니다."
+            }
+            Self::Move => "Gmail에서 버리면 해당 네이버 원본도 네이버 휴지통으로 옮깁니다.",
+        }
+    }
     pub(crate) fn parse(key: &str) -> Result<Self> {
         Self::ALL
             .into_iter()

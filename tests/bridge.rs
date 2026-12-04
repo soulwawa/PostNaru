@@ -900,7 +900,9 @@ async fn resume_menu_displays_effective_stored_choices_and_only_their_receipts()
         "{text}"
     );
     assert!(text.contains("첫 가져오기 범위 저장된 기록 없음"));
-    assert!(text.contains("Gmail 휴지통 → 네이버 그대로 두기 (기본)"));
+    assert!(
+        text.contains("Gmail에서 버려도 네이버 원본은 원래 메일함에 두고 읽음 상태도 유지합니다.")
+    );
     assert!(text.contains("전체 2통"));
 
     r.state.set("onboarding_folders", r#"["SNS"]"#).unwrap();
@@ -921,10 +923,10 @@ async fn resume_menu_displays_effective_stored_choices_and_only_their_receipts()
         "첫 가져오기 범위 최근 17통",
         "Gmail 라벨 MyMail",
         "이미 읽은 Gmail 메일 연결할 때 네이버에도 읽음 표시",
-        "Gmail 휴지통 → 네이버 네이버도 휴지통으로 이동",
+        "Gmail에서 버리면 해당 네이버 원본도 네이버 휴지통으로 옮깁니다.",
         "전체 1통",
         "자동 처리 제외 1통 · 처리 대기 0통",
-        "1통 · Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견",
+        "1통 · Gmail 스팸함이나 휴지통에서 같은 메일 ID를 찾았습니다.",
         "Enter 바로 시작",
         "Enter 설정 열기",
     ] {
@@ -934,8 +936,19 @@ async fn resume_menu_displays_effective_stored_choices_and_only_their_receipts()
     r.state.set_copy_label(&r.config, "").unwrap();
     let (result, text) = menu(vec![Key::Escape]);
     assert_eq!(result, Err(Error("onboarding-cancelled")));
-    assert!(text.contains("Gmail 라벨 사용 안 함"));
+    assert!(text.contains("별도 라벨 없이 Gmail 받은편지함에 표시합니다"));
     assert_eq!(r.count("copies", "stage='held'"), 1);
+
+    r.state
+        .db
+        .execute(
+            "UPDATE copies SET stage='trash_done',error=NULL WHERE folder='SNS'",
+            [],
+        )
+        .unwrap();
+    let (_, text) = menu(vec![Key::Escape]);
+    assert!(text.contains("네이버 원본 1통을 처리했습니다"));
+    assert!(!text.contains("1통을 Gmail과 연결했습니다"));
 }
 
 #[tokio::test]
@@ -1894,7 +1907,7 @@ async fn monitor_counts_every_persisted_exclusion_in_the_selected_folders_after_
     assert_eq!((counts.held, counts.retrying, counts.waiting), (131, 0, 0));
     assert_eq!(reasons.len(), 1);
     assert_eq!(
-        reasons["Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견"],
+        reasons["Gmail 스팸함이나 휴지통에서 같은 메일 ID를 찾았습니다."],
         131
     );
     let (counts, reasons) = r

@@ -168,7 +168,9 @@ pub(crate) const UNKNOWN_EXCLUSION: &str = "저장된 기록에서 사유를 확
 // Stored codes can come from older versions. Only fixed text goes to the monitor.
 pub(crate) fn exclusion_reason(code: Option<&str>) -> &'static str {
     match code {
-        Some("existing-mail-in-spam-or-trash") => "Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견",
+        Some("existing-mail-in-spam-or-trash") => {
+            "Gmail 스팸함이나 휴지통에서 같은 메일 ID를 찾았습니다."
+        }
         Some("trash-no-longer-eligible") => "휴지통 미리보기의 적용 조건이 바뀜",
         Some("trash-write-uncertain") => "네이버 휴지통 처리 결과를 확인할 수 없음",
         Some("naver-trash-unavailable") => "네이버 휴지통 이동 기능을 확인할 수 없음",

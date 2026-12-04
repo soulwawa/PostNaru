@@ -1,12 +1,11 @@
 use crate::{
     config::{Config, GmailTransport},
     error::{Error, Result},
-    state::QueueProgress,
+    state::QueueHistory,
     trash::PreviewProgress,
 };
 use console::{Alignment, Key, Term, measure_text_width, pad_str, style, truncate_str};
 use std::{
-    collections::BTreeMap,
     io::{self, Write},
     time::Duration,
 };
@@ -176,11 +175,10 @@ pub(crate) struct ResumeOverview {
     pub folders: Vec<String>,
     pub auto_folders: bool,
     pub range: String,
-    pub label: String,
+    pub label: Option<String>,
     pub existing_read: Option<bool>,
     pub trash: crate::trash::Policy,
-    pub counts: QueueProgress,
-    pub reasons: BTreeMap<String, usize>,
+    pub history: QueueHistory,
 }
 
 pub(crate) enum Page<'a> {
@@ -486,43 +484,87 @@ impl Layout {
         }
     }
 
-    fn resume(&self, lines: &mut Vec<String>, saved: &ResumeOverview, focus: usize) {
-        let counts = saved.counts;
-        let headline = if counts.waiting == 0 && counts.retrying == 0 {
-            "현재 대기 중인 메일이 없습니다".to_owned()
-        } else {
+    fn resume_paragraphs(&self, saved: &ResumeOverview) -> [Vec<String>; 2] {
+        let history = &saved.history;
+        let counts = history.counts;
+        let linked = counts.completed - history.trash_done;
+        let mut previous = vec![style("지난번 처리 결과").bold().to_string()];
+        if linked > 0 {
+            previous.push(format!(
+                "네이버 메일 {}을 Gmail과 연결했습니다.",
+                style(format!("{linked}통")).bold()
+            ));
+        }
+        if history.trash_done > 0 {
+            previous.push(format!(
+                "Gmail 휴지통 설정에 따라 네이버 원본 {}통을 처리했습니다.",
+                history.trash_done
+            ));
+        }
+        if counts.held > 0 {
+            previous.push(format!(
+                "{}은 건너뛰었습니다. 이어서 시작해도 자동으로 다시 가져오지 않습니다.",
+                style(format!("{}통", counts.held)).bold()
+            ));
+            if let Some((reason, n)) = history.reasons.iter().max_by_key(|(_, n)| *n) {
+                previous.push(if *n == counts.held {
+                    format!("↳ {reason}")
+                } else {
+                    format!("그중 {n}통  ·  {reason}")
+                });
+            }
+        }
+        if counts.waiting == 0 && counts.retrying == 0 {
+            previous.push("지난번 작업에서 이어서 처리할 메일은 없습니다.".into());
+        }
+        if counts.waiting > 0 {
+            previous.push(format!(
+                "지난번 작업에서 {}통이 처리를 기다리고 있습니다.",
+                counts.waiting
+            ));
+        }
+        if counts.retrying > 0 {
+            previous.push(format!(
+                "지난번에 처리를 마치지 못한 {}통은 다시 확인합니다.",
+                counts.retrying
+            ));
+        }
+
+        let mut plan = vec![
+            style("이어서 시작하면").bold().to_string(),
             format!(
-                "처리 대기 {}통 · 재확인 필요 {}통",
-                counts.waiting, counts.retrying
-            )
-        };
-        let mut status = self
-            .wrap(headline.split_whitespace(), " ")
-            .into_iter()
-            .map(|s| style(s).bold().to_string())
-            .collect::<Vec<_>>();
-        status.extend(self.wrap(
-            [
-                format!("완료 {}통", counts.completed),
-                format!("자동 제외 {}통", counts.held),
-            ],
-            "    ",
-        ));
-        let mut settings = self.wrap(
-            [
-                format!("네이버 메일함 {}개", saved.folders.len()),
-                format!("Gmail 라벨 {}", saved.label),
-            ],
-            "     ",
-        );
-        settings.extend(self.wrap(["Gmail 휴지통", saved.trash.short_label()], "   "));
+                "네이버 메일함 {}곳에서 지난 확인 이후 도착한 메일을 Gmail로 가져옵니다.",
+                saved.folders.len()
+            ),
+        ];
+        let names = saved.folders.join(", ");
+        if !names.is_empty() && measure_text_width(&names) + 2 <= self.width {
+            plan.push(format!("({names})"));
+        }
+        plan.push(match &saved.label {
+            Some(label) => format!(
+                "가져온 메일에는 Gmail에서 {} 라벨을 붙입니다.",
+                style(format!("‘{label}’")).bold()
+            ),
+            None => "가져온 메일은 별도 라벨 없이 Gmail 받은편지함에 표시합니다.".into(),
+        });
+        plan.push(saved.trash.description().into());
+        [previous, plan]
+    }
+
+    fn resume(
+        &self,
+        lines: &mut Vec<String>,
+        saved: &ResumeOverview,
+        focus: usize,
+        page: &mut usize,
+    ) -> usize {
         if self.height >= 16 {
             lines.push(self.rule(true));
         }
-        let title = vec![style(self.clip("연동 재개")).cyan().bold().to_string()];
         let hints = [
             "↑↓ 이동",
-            if counts.held > 0 {
+            if saved.history.counts.held > 0 {
                 "→ 설정·제외 사유"
             } else {
                 "→ 설정 상세"
@@ -530,16 +572,52 @@ impl Layout {
             ["Enter 바로 시작", "Enter 설정 열기", "Enter 닫기"][focus],
             "Esc/Q 취소",
         ];
+        // Keep the three actions and keys on screen while longer explanations can be paged.
         let room = self
             .height
-            .saturating_sub(lines.len() + self.hints(&hints).len() + 6);
-        lines.extend(self.sections(vec![title, status, settings], room));
+            .saturating_sub(lines.len() + self.hints(&hints).len() + 6)
+            .max(1);
+        let mut pages = Vec::new();
+        let mut body = Vec::new();
+        for (section, paragraphs) in self.resume_paragraphs(saved).into_iter().enumerate() {
+            for (index, paragraph) in paragraphs.into_iter().enumerate() {
+                let wrapped = self.wrap(paragraph.split_whitespace(), " ");
+                let section_break = section > 0 && index == 0;
+                if !body.is_empty()
+                    && body.len() + usize::from(section_break) + wrapped.len() > room
+                {
+                    pages.push(std::mem::take(&mut body));
+                } else if section_break && !body.is_empty() {
+                    body.push(String::new());
+                }
+                for line in wrapped {
+                    if body.len() == room {
+                        pages.push(std::mem::take(&mut body));
+                    }
+                    body.push(line);
+                }
+            }
+        }
+        pages.push(body);
+        *page = (*page).min(pages.len() - 1);
+        let title = style("연동 재개").cyan().bold().to_string();
+        if pages.len() > 1 {
+            let nav = format!("설명 {}/{}  [이전 ]다음", *page + 1, pages.len());
+            lines.push(self.columns(&title, &nav));
+        } else {
+            lines.push(title);
+        }
+        if pages[*page].len() < room {
+            lines.push(String::new());
+        }
+        lines.extend_from_slice(&pages[*page]);
         self.options(lines, 3, focus, &hints, |i| {
             (
                 ["이어서 시작", "설정 다시 선택", "취소"][i].into(),
                 String::new(),
             )
         });
+        pages.len()
     }
 
     fn resume_details(&self, saved: &ResumeOverview) -> Vec<String> {
@@ -550,7 +628,7 @@ impl Layout {
         let mut fields = vec![
             ("네이버 메일함", folders.as_str()),
             ("첫 가져오기 범위", &saved.range),
-            ("Gmail 라벨", &saved.label),
+            ("Gmail 라벨", saved.label.as_deref().unwrap_or("사용 안 함")),
         ];
         if let Some(read) = saved.existing_read {
             fields.push((
@@ -562,13 +640,13 @@ impl Layout {
                 },
             ));
         }
-        fields.push(("Gmail 휴지통 → 네이버", saved.trash.label()));
+        fields.push(("Gmail에서 버린 메일", saved.trash.description()));
         let mut lines = Vec::new();
         for (name, value) in fields {
             self.saved_field(&mut lines, name, value);
             lines.push(String::new());
         }
-        let counts = saved.counts;
+        let counts = saved.history.counts;
         let total = counts.completed + counts.retrying + counts.held + counts.waiting;
         lines.push(
             style(format!("지난 처리 결과 · 전체 {total}통"))
@@ -582,7 +660,7 @@ impl Layout {
                 "자동 제외된 메일은 재개해도 다시 가져오지 않습니다.".split_whitespace(),
                 " ",
             ));
-            for (reason, n) in &saved.reasons {
+            for (reason, n) in &saved.history.reasons {
                 lines.extend(self.wrap(format!("{n}통 · {reason}").split_whitespace(), " "));
             }
         }
@@ -1138,6 +1216,7 @@ impl<'a, W: Write> Screen<'a, W> {
         }
         let last = count - 1;
         let mut review_field = ReviewField::Buttons;
+        let mut resume_page = 0;
         let initial_notice = notice;
         loop {
             let layout = Layout::terminal();
@@ -1147,6 +1226,7 @@ impl<'a, W: Write> Screen<'a, W> {
                 layout.header(completed)
             };
             let header_len = lines.len();
+            let mut resume_pages = 1;
             if !notice.is_empty() {
                 lines.extend(
                     layout
@@ -1156,7 +1236,9 @@ impl<'a, W: Write> Screen<'a, W> {
                 );
             }
             match page {
-                Page::Resume(saved) => layout.resume(&mut lines, saved, focus),
+                Page::Resume(saved) => {
+                    resume_pages = layout.resume(&mut lines, saved, focus, &mut resume_page);
+                }
                 Page::Folders { counts, checks } => {
                     let selected = checks.iter().filter(|v| **v).count();
                     lines.extend(layout.wrap(folder_totals(counts, checks), "  ·  "));
@@ -1374,6 +1456,12 @@ impl<'a, W: Write> Screen<'a, W> {
                 Key::Char('t' | 'T') if matches!(page, Page::Review { .. }) => {
                     return Ok(Choice::Focused(4));
                 }
+                Key::PageDown | Key::Char(']') if resume_pages > 1 => {
+                    resume_page = (resume_page + 1).min(resume_pages - 1);
+                }
+                Key::PageUp | Key::Char('[') if resume_pages > 1 => {
+                    resume_page = resume_page.saturating_sub(1);
+                }
                 Key::PageDown | Key::PageUp | Key::Char(']' | '[')
                     if matches!(page, Page::Review { .. } | Page::Resume(_)) =>
                 {
@@ -1470,40 +1558,63 @@ mod tests {
     }
 
     #[test]
-    fn resume_starts_with_a_summary_and_all_saved_values_remain_reachable() {
+    fn resume_explains_past_results_and_future_actions_at_both_terminal_sizes() {
         let long_name = "연동할메일".repeat(10);
         let mut saved = ResumeOverview {
             folders: vec![long_name.clone()],
             auto_folders: false,
             range: "최근 3일".into(),
-            label: "Personal".into(),
+            label: Some("Personal".into()),
             existing_read: Some(true),
             trash: crate::trash::Policy::Keep,
-            counts: QueueProgress {
-                held: 2,
+            history: QueueHistory {
+                counts: crate::state::QueueProgress {
+                    completed: 76,
+                    held: 131,
+                    ..Default::default()
+                },
+                reasons: [(
+                    "Gmail 스팸함이나 휴지통에서 같은 메일 ID를 찾았습니다.".into(),
+                    131,
+                )]
+                .into(),
                 ..Default::default()
             },
-            reasons: [("Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견".into(), 2)].into(),
         };
         for (width, height) in [(34, 13), (76, 24)] {
             let layout = Layout { width, height };
-            let mut frame = layout.brand();
-            layout.resume(&mut frame, &saved, 1);
-            assert!(
-                frame.len() < height && frame.iter().all(|l| measure_text_width(l) <= width),
-                "{frame:?}"
-            );
-            let text = frame.join("\n");
-            assert!(
-                text.contains("› 설정 다시 선택")
-                    && text.contains("→ 설정·제외 사유")
-                    && text.contains("대기 중인 메일이 없습니다")
-            );
-            assert!(
-                text.contains("Personal")
-                    && !text.contains("같은 메일 ID")
-                    && !text.contains(&long_name)
-            );
+            let mut summary = String::new();
+            for i in 0.. {
+                let mut frame = layout.brand();
+                let mut current = i;
+                let pages = layout.resume(&mut frame, &saved, 1, &mut current);
+                assert!(
+                    frame.len() < height && frame.iter().all(|l| measure_text_width(l) <= width),
+                    "{frame:?}"
+                );
+                assert!(frame.iter().any(|l| l.contains("› 설정 다시 선택")));
+                assert!(frame.iter().any(|l| l.contains("연동 재개")));
+                summary.push_str(&console::strip_ansi_codes(&frame.join(" ")));
+                summary.push(' ');
+                if i + 1 == pages {
+                    assert_eq!(pages == 1, width == 76);
+                    break;
+                }
+            }
+            let summary = summary.split_whitespace().collect::<Vec<_>>().join(" ");
+            for phrase in [
+                "76통을 Gmail과 연결했습니다",
+                "131통은 건너뛰었습니다",
+                "자동으로 다시 가져오지 않습니다",
+                "같은 메일 ID를 찾았습니다",
+                "이어서 처리할 메일은 없습니다",
+                "지난 확인 이후 도착한 메일",
+                "‘Personal’ 라벨을 붙입니다",
+                "읽음 상태도 유지합니다",
+            ] {
+                assert!(summary.contains(phrase), "{phrase}: {summary}");
+            }
+            assert!(!summary.contains(&long_name));
             let detail = layout.resume_details(&saved);
             let mut combined = String::new();
             for i in 0.. {
@@ -1529,20 +1640,27 @@ mod tests {
             assert!(
                 combined.contains(&long_name)
                     && combined.contains("Personal")
-                    && combined.contains("같은메일ID발견"),
+                    && combined.contains("같은메일ID를찾았습니다"),
                 "{combined}"
             );
         }
-        saved.counts.retrying = 1;
+        saved.history.counts.retrying = 1;
+        saved.history.trash_done = 2;
+        saved.history.reasons = [("첫 번째 사유".into(), 100), ("다른 사유".into(), 31)].into();
         let layout = Layout {
             width: 76,
             height: 24,
         };
         let mut frame = layout.brand();
-        layout.resume(&mut frame, &saved, 0);
+        layout.resume(&mut frame, &saved, 0, &mut 0);
         assert!(
-            frame.join(" ").contains("재확인 필요 1통")
-                && !frame.join(" ").contains("대기 중인 메일이 없습니다")
+            frame
+                .join(" ")
+                .contains("마치지 못한 1통은 다시 확인합니다")
+                && frame.join(" ").contains("74통을 Gmail과 연결했습니다")
+                && frame.join(" ").contains("네이버 원본 2통을 처리했습니다")
+                && frame.join(" ").contains("그중 100통")
+                && !frame.join(" ").contains("이어서 처리할 메일은 없습니다")
         );
     }
 

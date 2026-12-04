@@ -455,7 +455,6 @@ pub fn choose_reconfigure(
         None => "저장된 기록 없음".into(),
     };
     let label = state.copy_label(config)?;
-    let (counts, reasons) = state.queue_progress_with_reasons(&folders)?;
     let saved = ResumeOverview {
         folders: folders
             .iter()
@@ -463,17 +462,12 @@ pub fn choose_reconfigure(
             .collect(),
         auto_folders: auto,
         range,
-        label: if label.is_empty() {
-            "사용 안 함".into()
-        } else {
-            label
-        },
+        label: (!label.is_empty()).then_some(label),
         existing_read: (config.gmail_transport == GmailTransport::Imap)
             .then(|| state.sync_existing_read())
             .transpose()?,
         trash: Policy::saved(state)?,
-        counts,
-        reasons,
+        history: state.queue_history(&folders)?,
     };
     let mut screen = Screen::new(out);
     let choice = screen.pick(read, &[], &mut Page::Resume(&saved), 0, "")?;
