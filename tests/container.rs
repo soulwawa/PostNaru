@@ -20,6 +20,7 @@ fn config() -> postnaru::config::Config {
         max_message_bytes: 25000000,
         initial_import: Default::default(),
         sync_existing_read: false,
+        trash: Default::default(),
     }
 }
 

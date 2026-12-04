@@ -2,10 +2,12 @@ use crate::{
     config::{Config, DEFAULT_GMAIL_LABEL, GmailTransport, InitialImport},
     engine,
     error::{Error, Result},
+    gmail::Destination,
     menu::{Choice, Page, ReviewRow, Screen, invalid_label_hint},
     now,
     source::Source,
     state::State,
+    trash::{self, Policy},
 };
 use console::Key;
 use std::{
@@ -203,10 +205,167 @@ fn choose_label(
     }
 }
 
+fn trash_choice(
+    read: &mut impl FnMut() -> io::Result<Key>,
+    screen: &mut Screen<'_, impl Write>,
+    completed: &[&str],
+    title: &str,
+    description: &str,
+    options: &[&str],
+    initial: usize,
+) -> Result<Option<usize>> {
+    let mut notice = "";
+    loop {
+        match screen.pick(
+            read,
+            completed,
+            &mut Page::TrashOptions {
+                title,
+                description,
+                options,
+            },
+            initial,
+            notice,
+        )? {
+            Choice::Back => return Ok(None),
+            Choice::Focused(i) => return Ok(Some(i)),
+            Choice::Typed(text) => {
+                if let Some(i) = text
+                    .parse::<usize>()
+                    .ok()
+                    .and_then(|i| i.checked_sub(1))
+                    .filter(|i| *i < options.len())
+                {
+                    return Ok(Some(i));
+                }
+                notice = "목록에 있는 번호를 선택하세요.";
+            }
+        }
+    }
+}
+
+async fn choose_trash<S: Source, D: Destination>(
+    source: &mut S,
+    dest: &mut D,
+    selected: &mut Config,
+    history: Option<&State>,
+    read: &mut impl FnMut() -> io::Result<Key>,
+    screen: &mut Screen<'_, impl Write>,
+    completed: &[&str],
+) -> Result<()> {
+    let mut draft = selected.clone();
+    draft.trash.approved = None;
+    let labels = Policy::ALL.map(Policy::label);
+    loop {
+        let initial = Policy::ALL
+            .iter()
+            .position(|p| *p == draft.trash.policy)
+            .unwrap_or(0);
+        let Some(i) = trash_choice(
+            read,
+            screen,
+            completed,
+            "Gmail 휴지통에 넣은 메일",
+            "같은 네이버 원본을 어떻게 처리할까요?",
+            &labels,
+            initial,
+        )?
+        else {
+            return Ok(());
+        };
+        draft.trash.policy = Policy::ALL[i];
+        if draft.trash.policy == Policy::Keep {
+            break;
+        }
+        let mut hint = if draft.trash.policy == Policy::Move {
+            "네이버 원본을 휴지통으로 옮깁니다. 이후에는 네이버의 휴지통 보관 기간이 적용됩니다."
+                .to_owned()
+        } else {
+            "원본은 네이버의 원래 메일함에 둡니다.".to_owned()
+        };
+        loop {
+            match trash_choice(
+                read,
+                screen,
+                completed,
+                "적용 범위",
+                &hint,
+                &["앞으로 버리는 메일만", "기존 휴지통 메일도 미리보기"],
+                0,
+            )? {
+                None => break,
+                Some(0) => {
+                    selected.trash = draft.trash;
+                    return Ok(());
+                }
+                _ => (),
+            }
+            screen.status(completed, "Gmail 휴지통과 네이버 원본을 대조하고 있습니다…")?;
+            let result = trash::preview(source, dest, &draft, history, |i, n| {
+                screen.status(completed, &format!("기존 휴지통 메일 대조 · {i}/{n}통"))
+            })
+            .await;
+            let targets = match result {
+                Ok(targets) => targets,
+                Err(e) if !e.fatal() => {
+                    hint = format!("미리보기를 마치지 못했습니다. {}", e.progress_message());
+                    continue;
+                }
+                Err(e) => return Err(e),
+            };
+            let n = targets.len();
+            let title = format!("기존 메일 변경 예상 · {n}통");
+            let action = if draft.trash.policy == Policy::Move {
+                "네이버 휴지통으로 이동"
+            } else {
+                "네이버에서 읽음으로 표시"
+            };
+            let description = format!(
+                "{action} · 두 계정에서 확인된 메일만 포함합니다. 마지막 화면에서 시작해야 반영됩니다."
+            );
+            if n == 0 {
+                if trash_choice(
+                    read,
+                    screen,
+                    completed,
+                    &title,
+                    &description,
+                    &["앞으로 버리는 메일만 적용", "범위 다시 선택"],
+                    0,
+                )? == Some(0)
+                {
+                    selected.trash = draft.trash;
+                    return Ok(());
+                }
+                continue;
+            }
+            let apply = format!("기존 {n}통에도 적용");
+            match trash_choice(
+                read,
+                screen,
+                completed,
+                &title,
+                &description,
+                &["앞으로 버리는 메일만 적용", &apply],
+                0,
+            )? {
+                Some(1) => draft.trash.approved = Some(targets),
+                Some(0) => (),
+                _ => continue,
+            }
+            selected.trash = draft.trash;
+            return Ok(());
+        }
+    }
+    selected.trash = draft.trash;
+    Ok(())
+}
+
 enum ReviewAction {
     Start,
     BackToRange,
     BackToFolders,
+    Trash,
 }
 
 fn confirm_start(
@@ -233,6 +392,7 @@ fn confirm_start(
                 counts.iter().map(|r| r.planned).sum(),
             )?,
             Choice::Focused(2) => return Ok(ReviewAction::Start),
+            Choice::Focused(4) => return Ok(ReviewAction::Trash),
             Choice::Back | Choice::Focused(3) => return Ok(ReviewAction::BackToRange),
             Choice::Focused(_) => return Err(Error("onboarding-cancelled")),
             Choice::Typed(value) => match value.to_ascii_lowercase().as_str() {
@@ -274,19 +434,21 @@ pub fn choose_reconfigure(
     }
 }
 
-pub async fn first_start<S: Source>(
+pub async fn first_start<S: Source, D: Destination>(
     source: &mut S,
+    dest: &mut D,
     config: &Config,
     read: &mut impl FnMut() -> io::Result<Key>,
     out: &mut impl Write,
 ) -> Result<()> {
     let history = State::setup_history(&config.state_dir, config)?;
-    configure(source, config, history.as_ref(), read, out).await
+    configure(source, dest, config, history.as_ref(), read, out).await
 }
 
 /// Only the final, explicit confirmation opens a writer and replaces the saved plan.
-pub async fn configure<S: Source>(
+pub async fn configure<S: Source, D: Destination>(
     source: &mut S,
+    dest: &mut D,
     config: &Config,
     history: Option<&State>,
     read: &mut impl FnMut() -> io::Result<Key>,
@@ -303,6 +465,7 @@ pub async fn configure<S: Source>(
         _ => None,
     };
     if let Some(state) = saved_settings {
+        selected.trash.policy = Policy::saved(state)?;
         selected.sync_existing_read = state.sync_existing_read()?;
         selected.gmail_label_override = Some(state.copy_label(config)?);
         if let Some(saved) = state.get("onboarding_import")? {
@@ -354,6 +517,7 @@ pub async fn configure<S: Source>(
                 continue 'folders;
             };
             selected.initial_import = mode;
+            selected.trash.approved = None;
             let range = mode.description()?;
             let mut notice = "";
             loop {
@@ -371,7 +535,9 @@ pub async fn configure<S: Source>(
                     .map(|row| ReviewRow {
                         name: config.display_folder(&row.name),
                         in_range: row.in_range,
-                        planned: row.selected,
+                        planned: row
+                            .selected
+                            .saturating_sub(selected.trash.redirected_from_import(&row.name)),
                         retries: row.retry_uids.len(),
                         completed: row.completed,
                         held: row.held,
@@ -392,12 +558,32 @@ pub async fn configure<S: Source>(
                     ReviewAction::BackToRange => continue 'range,
                     ReviewAction::BackToFolders => continue 'folders,
                     ReviewAction::Start => (),
+                    ReviewAction::Trash => {
+                        choose_trash(
+                            source,
+                            dest,
+                            &mut selected,
+                            history,
+                            read,
+                            &mut screen,
+                            &completed,
+                        )
+                        .await?;
+                        notice = "";
+                        continue;
+                    }
                 }
-                let planned: usize = counts.iter().map(|row| row.planned).sum();
+                let planned = counts.iter().map(|row| row.planned).sum::<usize>()
+                    + selected.trash.approved_count();
                 screen.status(
                     &completed,
                     &format!("처리할 메일 {planned}통과 선택한 설정을 다시 확인하고 있습니다…"),
                 )?;
+                let baseline = if selected.trash.policy == Policy::Keep {
+                    Default::default()
+                } else {
+                    dest.trash_ids(None).await?
+                };
                 let state = if saved_settings.is_some() {
                     State::open(&config.state_dir, config, false)?
                 } else {
@@ -409,11 +595,18 @@ pub async fn configure<S: Source>(
                     &selected,
                     now(),
                     Some(&preview),
+                    &baseline,
                 )
                 .await
                 {
                     Err(Error("initial-preview-changed")) => {
+                        selected.trash.approved = None;
                         notice = "메일함이 바뀌었습니다. 새 예상 통수를 확인해 주세요.";
+                    }
+                    Err(Error("trash-preview-changed")) => {
+                        selected.trash.approved = None;
+                        notice =
+                            "휴지통 대상이 바뀌었습니다. 기존 메일에 적용하려면 다시 미리보세요.";
                     }
                     result => return result,
                 }

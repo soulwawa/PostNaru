@@ -19,6 +19,8 @@ pub struct Report {
     pub linked: usize,
     pub recovered: usize,
     pub read_events: usize,
+    #[serde(skip_serializing_if = "is_zero")]
+    pub moved_to_trash: usize,
     pub held: usize,
     #[serde(skip)]
     pub held_in_spam_or_trash: usize,
@@ -30,6 +32,9 @@ pub struct Report {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub account_error: Option<&'static str>,
 }
+fn is_zero(n: &usize) -> bool {
+    *n == 0
+}
 
 impl Report {
     pub(crate) fn mail_actions(&self) -> Vec<String> {
@@ -38,6 +43,7 @@ impl Report {
             ("기존 Gmail 메일과 연결", self.linked),
             ("이전에 보낸 메일의 Gmail 도착 확인", self.recovered),
             ("네이버에 읽음 반영", self.read_events),
+            ("네이버 휴지통으로 이동", self.moved_to_trash),
         ]
         .into_iter()
         .filter(|(_, n)| *n > 0)
@@ -296,7 +302,35 @@ pub async fn activate<S: Source>(
     config: &Config,
     now: i64,
 ) -> Result<()> {
-    activate_with_preview(state, source, config, now, None).await
+    activate_with_preview(state, source, config, now, None, &HashSet::new()).await
+}
+
+pub(crate) async fn new_trash_candidates<S: Source>(
+    source: &mut S,
+    config: &Config,
+    history: Option<&State>,
+) -> Result<Vec<(String, u32, u32, i64)>> {
+    let mut candidates = Vec::new();
+    if config.initial_import != InitialImport::NewOnly {
+        let mut rows = boundaries(source, config, history).await?;
+        scan_initial(
+            source,
+            &mut rows,
+            config.initial_import,
+            crate::now(),
+            |row, uid, date| {
+                let choice = history.map_or(Ok(InitialCopy::New), |s| {
+                    s.initial_copy(&row.name, row.snapshot.epoch, uid, date, false)
+                })?;
+                if choice == InitialCopy::New {
+                    candidates.push((row.name.clone(), row.snapshot.epoch, uid, date));
+                }
+                Ok(choice)
+            },
+        )
+        .await?;
+    }
+    Ok(candidates)
 }
 
 pub(crate) async fn activate_with_preview<S: Source>(
@@ -305,6 +339,7 @@ pub(crate) async fn activate_with_preview<S: Source>(
     config: &Config,
     now: i64,
     approved: Option<&[FolderPreview]>,
+    trash_baseline: &HashSet<String>,
 ) -> Result<()> {
     let tx = state.db.unchecked_transaction()?;
     let active = state.get("active")?;
@@ -390,6 +425,7 @@ pub(crate) async fn activate_with_preview<S: Source>(
             .map_err(|_| Error("initial-import-invalid"))?;
         state.set("onboarding_import", &mode)?;
         state.save_folder_selection(&config.folders)?;
+        crate::trash::save(state, config, trash_baseline, now)?;
         state.set(
             "sync_existing_read",
             if config.can_sync_existing_read() && config.sync_existing_read {
@@ -452,6 +488,7 @@ pub enum Work {
     Mail,
     GmailRead,
     NaverRead,
+    NaverTrash,
 }
 
 pub enum CycleUpdate<'a> {
@@ -684,6 +721,7 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
         }
     }
 
+    let configured_trash = crate::trash::Policy::saved(state)?;
     for job in state.jobs("stage='done'", now)? {
         if report.account_error.is_some() {
             break;
@@ -700,7 +738,7 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
             .await
         {
             Ok(Some(message)) if Some(&message.id) == job.gmail_id.as_ref() => {
-                state.observe(&job, message.seen, message.trash, now)?
+                state.observe(&job, &message, configured_trash, now)?
             }
             Ok(Some(_)) => return Err(Error("gmail-id-mismatch")),
             Ok(None) => state.stage(job.id, "gone", None)?,
@@ -719,12 +757,19 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
 
     let mut stmt = state
         .db
-        .prepare("SELECT id,copy_id FROM events WHERE stage='pending' ORDER BY id")?;
+        .prepare("SELECT e.id,e.copy_id,e.action FROM events e JOIN copies c ON c.id=e.copy_id WHERE e.stage='pending' AND (e.action='read' OR c.retry_at<=?) ORDER BY e.id")?;
     let events = stmt
-        .query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)))?
+        .query_map([now], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, i64>(1)?,
+                r.get::<_, String>(2)?,
+            ))
+        })?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     drop(stmt);
-    for (event_id, copy_id) in events {
+    let mut trash_checked = 0;
+    for (event_id, copy_id, action) in events {
         if report.account_error.is_some() {
             break;
         }
@@ -735,7 +780,13 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
             continue;
         }
         let folder = state.folder(&job.folder)?.ok_or(Error("state-corrupt"))?;
-        if folder.blocked || job.stage != "done" {
+        let trash_policy = if action == "read" {
+            None
+        } else {
+            Some(crate::trash::Policy::parse(&action)?)
+        };
+        let historic = job.stage == "trash_pending" && trash_policy.is_some();
+        if folder.blocked || (job.stage != "done" && !historic) {
             state.db.execute(
                 "UPDATE events SET stage='held',error='mapping-unavailable' WHERE id=?",
                 [event_id],
@@ -746,36 +797,112 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
             continue;
         }
         let internal_date = job.internal_date.ok_or(Error("state-corrupt"))?;
-        progress(state, CycleUpdate::Working(Work::NaverRead))?;
+        if let Some(policy) = trash_policy {
+            if trash_checked >= max_copies {
+                continue;
+            }
+            trash_checked += 1;
+            progress(state, CycleUpdate::Working(Work::NaverTrash))?;
+            let eligible = if policy == configured_trash {
+                crate::trash::eligible(source, dest, &job, policy).await
+            } else {
+                Ok(false)
+            };
+            match eligible {
+                Ok(true) => (),
+                Ok(false)
+                | Err(Error(
+                    "uidvalidity-changed"
+                    | "source-content-changed"
+                    | "source-missing"
+                    | "message-too-large",
+                )) => {
+                    let tx = state.db.unchecked_transaction()?;
+                    tx.execute("UPDATE events SET stage='skipped' WHERE id=?", [event_id])?;
+                    if historic {
+                        state.stage(job.id, "held", Some("trash-no-longer-eligible"))?;
+                    }
+                    tx.commit()?;
+                    continue;
+                }
+                Err(e) => {
+                    state.retry(&job, e, current_time())?;
+                    report.incomplete_checks += 1;
+                    progress(state, CycleUpdate::Queue(&names, Some(e)))?;
+                    if e.blocks_account() {
+                        report.account_error = Some(e.0);
+                    }
+                    continue;
+                }
+            }
+        } else {
+            progress(state, CycleUpdate::Working(Work::NaverRead))?;
+        }
         // Anything after this commit may have reached IMAP; never replay on restart.
         state
             .db
             .execute("UPDATE events SET stage='in_flight' WHERE id=?", [event_id])?;
-        match source
-            .add_seen(&job.folder, job.epoch, job.uid, &job.digest, internal_date)
-            .await
-        {
+        let moving = trash_policy == Some(crate::trash::Policy::Move);
+        let write = if moving {
+            source
+                .move_to_trash(&job.folder, job.epoch, job.uid, &job.digest, internal_date)
+                .await
+        } else {
+            source
+                .add_seen(&job.folder, job.epoch, job.uid, &job.digest, internal_date)
+                .await
+        };
+        match write {
             Ok(()) => {
-                state.db.execute(
+                let tx = state.db.unchecked_transaction()?;
+                tx.execute(
                     "UPDATE events SET stage='done',error=NULL WHERE id=?",
                     [event_id],
                 )?;
-                report.read_events += 1;
+                if historic || moving {
+                    state.stage(job.id, "trash_done", None)?;
+                }
+                tx.commit()?;
+                if moving {
+                    report.moved_to_trash += 1;
+                } else {
+                    report.read_events += 1;
+                }
             }
             Err(e) => {
-                let e = e.timeout_at("naver-read-timeout");
+                let e = e.timeout_at(if moving {
+                    "naver-trash-timeout"
+                } else {
+                    "naver-read-timeout"
+                });
                 let stage = if matches!(
                     e.0,
-                    "uidvalidity-changed" | "source-missing" | "source-content-changed"
+                    "uidvalidity-changed"
+                        | "source-missing"
+                        | "source-content-changed"
+                        | "naver-trash-unavailable"
                 ) {
                     "held"
                 } else {
                     "uncertain"
                 };
-                state.db.execute(
+                let tx = state.db.unchecked_transaction()?;
+                tx.execute(
                     "UPDATE events SET stage=?,error=? WHERE id=?",
                     params![stage, e.0, event_id],
                 )?;
+                if trash_policy.is_some() {
+                    state.stage(
+                        job.id,
+                        "held",
+                        Some(if stage == "uncertain" {
+                            "trash-write-uncertain"
+                        } else {
+                            e.0
+                        }),
+                    )?;
+                }
+                tx.commit()?;
                 report.incomplete_checks += 1;
                 progress(state, CycleUpdate::Queue(&names, Some(e)))?;
                 if e.blocks_account() {
@@ -789,7 +916,7 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
         "WITH scope(name) AS (SELECT value FROM json_each(?1))
          SELECT (SELECT count(*) FROM copies WHERE folder IN (SELECT name FROM scope)
                  AND (stage IN ('held','in_flight','marker_only','retry_requested','linking','label_pending') OR error IS NOT NULL)
-                 AND NOT (stage='held' AND error IS 'existing-mail-in-spam-or-trash'))
+                 AND NOT (stage='held' AND (error IS 'existing-mail-in-spam-or-trash' OR error IS 'trash-no-longer-eligible')))
               + (SELECT count(*) FROM events JOIN copies ON copies.id=events.copy_id
                  WHERE copies.folder IN (SELECT name FROM scope) AND events.stage IN ('uncertain','held'))",
         [scope], |r| r.get(0))?;
@@ -897,7 +1024,7 @@ async fn copy<S: Source, D: Destination>(
             .await
             .map_err(|e| e.timeout_at("gmail-original-search-timeout"))?
     {
-        if found.trash {
+        if found.discarded() {
             return Err(Error("existing-mail-in-spam-or-trash"));
         }
         if !found
@@ -1000,7 +1127,7 @@ async fn recover<D: Destination>(state: &State, dest: &mut D, job: &Job) -> Resu
         return Err(Error("copy-content-unverified"));
     }
     if message.missing_label {
-        if job.stage == "marker_only" || message.trash {
+        if job.stage == "marker_only" || message.discarded() {
             return Err(Error("copy-label-unverified"));
         }
         let name = label.as_deref().ok_or(Error("state-corrupt"))?;

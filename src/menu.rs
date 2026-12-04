@@ -93,6 +93,7 @@ enum ReviewField {
     Buttons,
     Label(LabelField),
     ExistingRead,
+    Trash,
 }
 
 impl LabelField {
@@ -183,6 +184,11 @@ pub(crate) enum Page<'a> {
     Label {
         planned: usize,
     },
+    TrashOptions {
+        title: &'a str,
+        description: &'a str,
+        options: &'a [&'a str],
+    },
 }
 
 pub(crate) struct Layout {
@@ -268,9 +274,13 @@ impl Layout {
             lines.push(self.columns(&title, value));
         }
         let stage = completed.len();
-        lines.push(self.rule(true));
+        let compact_review = stage == 2 && self.height < 16;
+        if !compact_review {
+            lines.push(self.rule(true));
+        }
         lines.push(self.clip(&format!(
-            "{}  {}",
+            "{}{}  {}",
+            if compact_review { "━ " } else { "" },
             style(format!("{}/3", stage + 1)).cyan().bold(),
             style(STEPS[stage]).bold()
         )));
@@ -423,7 +433,11 @@ impl Layout {
         let discarded: usize = counts.iter().map(|r| r.discarded).sum();
         let linking: usize = counts.iter().map(|r| r.linking).sum();
         let excluded = in_range + outside - total;
-        let sum = self.columns(" 이번에 처리할 메일 합계", &format!("{total}통 "));
+        let trash_count = config.trash.approved_count();
+        let sum = self.columns(
+            " 이번에 처리할 메일 합계",
+            &format!("{}통 ", total + trash_count),
+        );
         lines.push(style(sum).black().on_cyan().bold().to_string());
         let compact = self.height < 18 && completed + held > 0;
         let mut breakdown = Vec::new();
@@ -453,6 +467,12 @@ impl Layout {
         if outside > 0 {
             breakdown.push(format!("범위 밖 연결 마무리 {outside}통 포함"));
         }
+        if trash_count > 0 {
+            breakdown = vec![
+                format!("Gmail 가져오기·연결 {total}통"),
+                format!("기존 휴지통 처리 {trash_count}통"),
+            ];
+        }
         lines.extend(self.wrap(breakdown, if compact { " · " } else { "  ·  " }));
         if linking > 0 && self.height >= 18 {
             lines.push(self.clip(&format!("기존 Gmail 메일과 연결 마무리 {linking}통 포함")));
@@ -478,7 +498,11 @@ impl Layout {
                     "메일함",
                     "범위 대상",
                     "이력 제외",
-                    "처리 예정",
+                    if trash_count > 0 {
+                        "Gmail 연동"
+                    } else {
+                        "처리 예정"
+                    },
                     excluded > 0,
                 ))
                 .dim()
@@ -512,12 +536,15 @@ impl Layout {
             ReviewField::ExistingRead => {
                 self.hints(&["← 끄기", "→ 켜기", "↓ 라벨", "Esc 버튼", "Q 취소"])
             }
+            ReviewField::Trash => self.hints(&["Enter 휴지통 설정", "↓ 다음 항목", "Esc 버튼"]),
             ReviewField::Buttons => self.hints(&["←→ 버튼", "Enter 결정", "Esc 뒤로", "Q 취소"]),
         };
         let note = if retries > 0 {
             "Gmail 검색에 누락된 메일은 중복될 수 있습니다."
+        } else if trash_count > 0 {
+            "시작하면 미리보기에서 선택한 네이버 원본에도 적용합니다."
         } else if held > 0 {
-            "자동 제외된 메일은 다시 가져오지 않고 네이버 읽음도 반영하지 않습니다."
+            "기존 휴지통 메일을 처리하려면 Gmail 휴지통에서 미리보기를 선택하세요."
         } else if excluded > 0 {
             "이미 처리한 메일은 다시 가져오지 않습니다."
         } else {
@@ -532,7 +559,7 @@ impl Layout {
                 lines.len()
                     + buttons.len()
                     + keys.len()
-                    + 2
+                    + 3
                     + usize::from(show_rule)
                     + usize::from(show_note)
                     + usize::from(read_option),
@@ -573,6 +600,22 @@ impl Layout {
         if show_rule {
             lines.push(self.rule(false));
         }
+        let trash_focus = matches!(field, ReviewField::Trash);
+        let cursor = if trash_focus { "›" } else { " " };
+        let value = config.trash.policy.short_label();
+        let key = if trash_focus { "[Enter]" } else { "[T 설정]" };
+        let scope = config.trash.approved.as_ref().map_or_else(
+            || key.to_string(),
+            |targets| {
+                if self.width >= 48 {
+                    format!("기존 {}통 적용  {key}", targets.len())
+                } else {
+                    format!("기존 {}통 적용", targets.len())
+                }
+            },
+        );
+        let trash_line = self.columns(&format!("{cursor} Gmail 휴지통   {value}"), &scope);
+        lines.push(self.focus(trash_line, trash_focus));
         if read_option {
             let focused = matches!(field, ReviewField::ExistingRead);
             let cursor = if focused { "›" } else { " " };
@@ -722,6 +765,7 @@ impl<'a, W: Write> Screen<'a, W> {
             Page::Range { .. } => RANGES.len() + 1,
             Page::Review { .. } => ACTIONS.len() + 1,
             Page::Label { .. } => LABEL_OPTIONS.len(),
+            Page::TrashOptions { options, .. } => options.len(),
         };
         if focus >= count {
             return Err(Error("onboarding-no-options"));
@@ -754,7 +798,11 @@ impl<'a, W: Write> Screen<'a, W> {
                         |i| {
                             (
                                 ["이어서 시작", "설정 다시 선택", "취소"][i].into(),
-                                String::new(),
+                                if i == 1 {
+                                    "메일함·라벨·휴지통".into()
+                                } else {
+                                    String::new()
+                                },
                             )
                         },
                     );
@@ -849,6 +897,21 @@ impl<'a, W: Write> Screen<'a, W> {
                         },
                     );
                 }
+                Page::TrashOptions {
+                    title,
+                    description,
+                    options,
+                } => {
+                    lines.push(style(layout.clip(title)).bold().to_string());
+                    lines.extend(layout.wrap(description.split_whitespace(), " "));
+                    layout.options(
+                        &mut lines,
+                        count,
+                        focus,
+                        &["↑↓ 이동", "Enter 선택", "Esc 뒤로", "Q 취소"],
+                        |i| (options[i].to_string(), String::new()),
+                    );
+                }
             }
             self.show(&layout, &lines, false)?;
             notice = initial_notice;
@@ -859,7 +922,6 @@ impl<'a, W: Write> Screen<'a, W> {
                 match key {
                     Key::Escape => review_field = ReviewField::Buttons,
                     Key::Enter if field.cursor.is_none() => return Ok(Choice::Focused(0)),
-                    Key::ArrowUp if !config.can_sync_existing_read() => (),
                     Key::Enter | Key::ArrowDown | Key::ArrowUp => {
                         if field.cursor.is_some() {
                             let name = field.text.trim();
@@ -874,7 +936,11 @@ impl<'a, W: Write> Screen<'a, W> {
                             focus = 1; // Applying a name returns to Cancel.
                         }
                         review_field = if key == Key::ArrowUp {
-                            ReviewField::ExistingRead
+                            if config.can_sync_existing_read() {
+                                ReviewField::ExistingRead
+                            } else {
+                                ReviewField::Trash
+                            }
                         } else {
                             ReviewField::Buttons
                         };
@@ -888,9 +954,28 @@ impl<'a, W: Write> Screen<'a, W> {
             {
                 match key {
                     Key::ArrowLeft => config.sync_existing_read = false,
+                    Key::ArrowUp => review_field = ReviewField::Trash,
                     Key::ArrowRight => config.sync_existing_read = true,
                     Key::Enter | Key::Char(' ') => {
                         config.sync_existing_read = !config.sync_existing_read
+                    }
+                    Key::ArrowDown => {
+                        review_field =
+                            ReviewField::Label(LabelField::new(config.copy_label().unwrap_or("")))
+                    }
+                    Key::Escape => review_field = ReviewField::Buttons,
+                    Key::Char('q' | 'Q') => return Err(Error("onboarding-cancelled")),
+                    _ => (),
+                }
+                continue;
+            }
+            if let Page::Review { config, .. } = &*page
+                && matches!(review_field, ReviewField::Trash)
+            {
+                match key {
+                    Key::Enter | Key::Char(' ' | 't' | 'T') => return Ok(Choice::Focused(4)),
+                    Key::ArrowDown if config.can_sync_existing_read() => {
+                        review_field = ReviewField::ExistingRead
                     }
                     Key::ArrowDown => {
                         review_field =
@@ -932,6 +1017,9 @@ impl<'a, W: Write> Screen<'a, W> {
                 Key::Char('l' | 'L') if matches!(page, Page::Review { .. }) => {
                     return Ok(Choice::Focused(0));
                 }
+                Key::Char('t' | 'T') if matches!(page, Page::Review { .. }) => {
+                    return Ok(Choice::Focused(4));
+                }
                 Key::PageDown | Key::Char(']') if matches!(page, Page::Review { .. }) => {
                     offset = offset.saturating_add(page_size)
                 }
@@ -957,6 +1045,7 @@ impl<'a, W: Write> Screen<'a, W> {
                         ),
                         Page::Label { planned } => format!("직접 입력 · 가져올 메일 {planned}통"),
                         Page::Range { .. } => "직접 입력".to_owned(),
+                        Page::TrashOptions { .. } => "휴지통 설정 번호".to_owned(),
                     };
                     if let Some(text) = self.line(
                         read,

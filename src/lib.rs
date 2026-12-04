@@ -11,6 +11,7 @@ pub mod onboarding;
 pub mod progress;
 pub mod source;
 pub mod state;
+pub mod trash;
 
 use sha2::{Digest, Sha256};
 

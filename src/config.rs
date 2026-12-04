@@ -120,6 +120,8 @@ pub struct Config {
     pub initial_import: InitialImport,
     #[serde(skip)]
     pub sync_existing_read: bool,
+    #[serde(skip)]
+    pub trash: crate::trash::Settings,
 }
 
 pub const DEFAULT_GMAIL_LABEL: &str = "PostNaru";

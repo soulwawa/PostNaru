@@ -253,12 +253,20 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                 let mut out = std::io::stdout().lock();
                 let mut read = || term.read_key_raw();
                 if let Some(saved) = &edit {
-                    onboarding::configure(&mut source, &config, Some(saved), &mut read, &mut out)
-                        .await?;
+                    onboarding::configure(
+                        &mut source,
+                        &mut dest,
+                        &config,
+                        Some(saved),
+                        &mut read,
+                        &mut out,
+                    )
+                    .await?;
                 } else {
-                    onboarding::first_start(&mut source, &config, &mut read, &mut out).await?;
+                    onboarding::first_start(&mut source, &mut dest, &config, &mut read, &mut out)
+                        .await?;
                 }
-                println!("선택한 메일함, 시작점과 Gmail 라벨을 저장했습니다.");
+                println!("선택한 메일함, 시작점, Gmail 라벨과 휴지통 설정을 저장했습니다.");
             } else {
                 let state = State::for_activation(&config.state_dir, &config)?;
                 engine::activate(&state, &mut source, &config, now()).await?;

@@ -349,6 +349,7 @@ impl Frame {
             Work::Mail => "네이버 메일 가져오기",
             Work::GmailRead => "Gmail 읽음 상태 확인",
             Work::NaverRead => "네이버 읽음 반영",
+            Work::NaverTrash => "네이버 휴지통 처리",
         };
         let when = match age {
             0 => "방금".to_owned(),

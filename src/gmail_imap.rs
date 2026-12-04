@@ -6,14 +6,12 @@ use crate::{
         original_message_id, owned,
     },
     hash,
-    source::{connect, imap_error, timed},
+    source::{checked_command, connect, imap_error, search_uids, timed},
     state::Job,
 };
 use async_imap::{
     Session,
-    imap_proto::{
-        AttributeValue, Capability, MailboxDatum, MessageSection, Response, SectionPath, Status,
-    },
+    imap_proto::{AttributeValue, Capability, MailboxDatum, MessageSection, Response, SectionPath},
     types::{Name, NameAttribute},
 };
 use futures_util::TryStreamExt;
@@ -109,24 +107,32 @@ async fn names<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
 async fn folders<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
 ) -> Result<Vec<(String, NameAttribute<'static>)>> {
-    let names = names(s).await?;
-    [
-        NameAttribute::All,
-        NameAttribute::Junk,
-        NameAttribute::Trash,
-    ]
-    .into_iter()
-    .map(|attribute| {
-        let found: Vec<_> = names
-            .iter()
-            .filter(|n| n.attributes().contains(&attribute))
-            .collect();
-        if found.len() != 1 || found[0].attributes().contains(&NameAttribute::NoSelect) {
-            return Err(Error("gmail-imap-special-folders-missing"));
+    let mut special = [
+        (NameAttribute::All, None),
+        (NameAttribute::Junk, None),
+        (NameAttribute::Trash, None),
+    ];
+    checked_command(s, r#"LIST "" *"#, |row| {
+        if let Response::MailboxData(MailboxDatum::List(entry)) = row {
+            for (kind, name) in &mut special {
+                if entry.name_attributes.contains(kind) {
+                    if name.is_some() || entry.name_attributes.contains(&NameAttribute::NoSelect) {
+                        return Err(Error("gmail-imap-special-folders-missing"));
+                    }
+                    *name = Some(entry.name.to_string());
+                }
+            }
         }
-        Ok((found[0].name().to_owned(), attribute))
+        Ok(())
     })
-    .collect()
+    .await?;
+    special
+        .into_iter()
+        .map(|(kind, name)| {
+            name.map(|n| (n, kind))
+                .ok_or(Error("gmail-imap-special-folders-missing"))
+        })
+        .collect()
 }
 
 async fn ensure_label<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -137,6 +143,89 @@ async fn ensure_label<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         s.create(label).await.map_err(imap_error)?;
     }
     Ok(label.into())
+}
+
+async fn open_trash<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+) -> Result<()> {
+    let name = folders(s)
+        .await?
+        .into_iter()
+        .find(|(_, kind)| *kind == NameAttribute::Trash)
+        .ok_or(Error("gmail-imap-special-folders-missing"))?
+        .0;
+    s.examine(&name).await.map_err(imap_error)?;
+    Ok(())
+}
+
+async fn trash_ids<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    message_id: Option<&str>,
+) -> Result<HashSet<String>> {
+    let criteria = match message_id {
+        Some(id) if id.len() > 998 || id.chars().any(char::is_control) => {
+            return Err(Error("invalid-message-id"));
+        }
+        Some(id) => format!(
+            "HEADER Message-ID \"{}\"",
+            id.replace('\\', "\\\\").replace('"', "\\\"")
+        ),
+        None => "ALL".into(),
+    };
+    if message_id.is_some() {
+        // A discarded copy is ambiguous when the same Message-ID is still in All Mail or Spam.
+        for (name, kind) in folders(s).await? {
+            s.examine(&name).await.map_err(imap_error)?;
+            if kind == NameAttribute::Trash {
+                break;
+            }
+            if !search_uids(s, &criteria, usize::MAX).await?.is_empty() {
+                return Ok(HashSet::new());
+            }
+        }
+    } else {
+        open_trash(s).await?;
+    }
+    let uids = search_uids(s, &criteria, usize::MAX).await?;
+    let mut ids = HashSet::new();
+    for batch in uids.chunks(200) {
+        let wanted = batch
+            .iter()
+            .map(u32::to_string)
+            .collect::<Vec<_>>()
+            .join(",");
+        let mut missing: HashSet<_> = batch.iter().copied().collect();
+        checked_command(s, &format!("UID FETCH {wanted} (UID X-GM-MSGID)"), |row| {
+            if let Response::Fetch(_, attrs) = row {
+                let uid = attrs.iter().find_map(|a| {
+                    if let AttributeValue::Uid(n) = a {
+                        Some(*n)
+                    } else {
+                        None
+                    }
+                });
+                let id = attrs.iter().find_map(|a| {
+                    if let AttributeValue::GmailMsgId(n) = a {
+                        Some(*n)
+                    } else {
+                        None
+                    }
+                });
+                if let (Some(uid), Some(id)) = (uid, id)
+                    && missing.remove(&uid)
+                    && (id == 0 || !ids.insert(format!("{id:x}")))
+                {
+                    return Err(Error("gmail-id-mismatch"));
+                }
+            }
+            Ok(())
+        })
+        .await?;
+        if !missing.is_empty() {
+            return Err(Error("reconciliation-incomplete"));
+        }
+    }
+    Ok(ids)
 }
 
 async fn user_label_exists<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -253,9 +342,8 @@ async fn fetch_fields<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
                     id: format!("{number:x}"),
                     missing_label: false,
                     seen: flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")),
-                    trash: in_trash
-                        || flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted"))
-                        || labels.iter().any(|l| l.eq_ignore_ascii_case("\\Trash")),
+                    deleted: flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")),
+                    trash: in_trash || labels.iter().any(|l| l.eq_ignore_ascii_case("\\Trash")),
                     raw,
                 },
                 labels: labels.iter().map(ToString::to_string).collect(),
@@ -382,7 +470,7 @@ async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     let mut matched = None;
     for uid in uids {
         if let Some(fetched) = fetch_uid(s, uid, true, max, false).await?
-            && !fetched.message.trash
+            && !fetched.message.discarded()
             && fetched
                 .message
                 .raw
@@ -428,66 +516,10 @@ async fn add_verified_label<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     if verified.message.id != fetched.message.id {
         return Err(Error("gmail-id-mismatch"));
     }
-    if verified.message.trash || !verified.labels.iter().any(|l| l == label) {
+    if verified.message.discarded() || !verified.labels.iter().any(|l| l == label) {
         return Err(Error("copy-label-unverified"));
     }
     Ok(verified.message.id)
-}
-
-async fn search_uids<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
-    s: &mut Session<S>,
-    criteria: &str,
-    limit: usize,
-) -> Result<Vec<u32>> {
-    let mut uids = Vec::new();
-    let mut searched = false;
-    checked_command(s, &format!("UID SEARCH {criteria}"), |row| {
-        if let Response::MailboxData(MailboxDatum::Search(batch)) = row {
-            searched = true;
-            if uids.len() + batch.len() > limit || batch.contains(&0) {
-                return Err(Error("reconciliation-too-large"));
-            }
-            uids.extend_from_slice(batch);
-        }
-        Ok(())
-    })
-    .await?;
-    if !searched {
-        return Err(Error("reconciliation-incomplete"));
-    }
-    Ok(uids)
-}
-
-// A partial reply cannot authorize a write. Wait for this command's tagged OK.
-async fn checked_command<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
-    s: &mut Session<S>,
-    command: &str,
-    mut collect: impl FnMut(&Response<'_>) -> Result<()>,
-) -> Result<()> {
-    let tag = s.run_command(command).await.map_err(imap_error)?;
-    loop {
-        let response = s
-            .read_response()
-            .await
-            .map_err(|_| Error("network"))?
-            .ok_or(Error("network"))?;
-        match response.parsed() {
-            Response::Done {
-                tag: done, status, ..
-            } if done == &tag => {
-                return if *status == Status::Ok {
-                    Ok(())
-                } else {
-                    Err(Error("imap-rejected"))
-                };
-            }
-            Response::Data {
-                status: Status::Bye,
-                ..
-            } => return Err(Error("network")),
-            row => collect(row)?,
-        }
-    }
 }
 
 async fn marked_uids<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -570,7 +602,7 @@ async fn recover<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
                     return Err(Error("copy-content-unverified"));
                 }
                 // Finish the read-only scan before reserving any target for a label write.
-                fetched.message.missing_label = !fetched.message.trash
+                fetched.message.missing_label = !fetched.message.discarded()
                     && label.is_some_and(|name| !fetched.labels.iter().any(|l| l == name));
                 if ids.insert(fetched.message.id.clone()) {
                     found.push(fetched.message);
@@ -618,7 +650,7 @@ async fn complete_copy_label<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     {
         return Err(Error("copy-content-unverified"));
     }
-    if found.message.trash
+    if found.message.discarded()
         || found
             .labels
             .iter()
@@ -631,7 +663,7 @@ async fn complete_copy_label<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
 }
 
 fn verify_original(fetched: &Fetched, source: &[u8]) -> Result<()> {
-    if fetched.message.trash
+    if fetched.message.discarded()
         || fetched
             .labels
             .iter()
@@ -736,6 +768,31 @@ async fn label_original<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
 }
 
 impl Destination for GmailImap {
+    async fn trash_ids(&mut self, message_id: Option<&str>) -> Result<HashSet<String>> {
+        timed(async { trash_ids(&mut self.connect().await?, message_id).await }).await
+    }
+    async fn trash_message(&mut self, id: &str) -> Result<Option<Message>> {
+        let n = id_number(id)?;
+        timed(async {
+            let mut s = self.connect().await?;
+            open_trash(&mut s).await?;
+            let uids = search_uids(&mut s, &format!("X-GM-MSGID {n}"), 2).await?;
+            match uids.as_slice() {
+                [] => Ok(None),
+                [uid] => {
+                    let mail =
+                        fetch_uid(&mut s, *uid, true, self.max_bytes + MAX_TRACE_BYTES, true)
+                            .await?;
+                    if mail.as_ref().is_some_and(|m| m.message.id != id) {
+                        return Err(Error("gmail-id-mismatch"));
+                    }
+                    Ok(mail.map(|m| m.message))
+                }
+                _ => Err(Error("gmail-imap-ambiguous-uid")),
+            }
+        })
+        .await
+    }
     async fn identity(&mut self) -> Result<String> {
         timed(async {
             let mut s = self.connect().await?;
@@ -1299,6 +1356,62 @@ mod tests {
             drop(s);
             task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn trash_inventory_requires_a_complete_listing_and_an_id_for_each_uid() {
+        let listing = || step("LIST \"\" *", LIST);
+        let selected = || step("EXAMINE \"[Gmail]/Trash\"", SELECT);
+        let search = || step("UID SEARCH ALL", b"* SEARCH 7 8\r\n");
+        let fetch = "UID FETCH 7,8 (UID X-GM-MSGID)";
+        let mut rejected = listing();
+        rejected.status = Some("NO");
+        for (script, expected) in [
+            (
+                vec![
+                    listing(),
+                    selected(),
+                    search(),
+                    step(
+                        fetch,
+                        b"* 1 FETCH (UID 7 X-GM-MSGID 32)\r\n* 2 FETCH (UID 8 X-GM-MSGID 33)\r\n",
+                    ),
+                ],
+                Ok(HashSet::from(["20".to_owned(), "21".to_owned()])),
+            ),
+            (
+                vec![
+                    listing(),
+                    selected(),
+                    search(),
+                    step(fetch, b"* 1 FETCH (UID 7 X-GM-MSGID 32)\r\n"),
+                ],
+                Err(Error("reconciliation-incomplete")),
+            ),
+            (vec![rejected], Err(Error("imap-rejected"))),
+        ] {
+            let (mut s, task) = session(script).await;
+            assert_eq!(trash_ids(&mut s, None).await, expected);
+            drop(s);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn a_header_match_in_spam_cannot_authorize_a_naver_trash_action() {
+        let header = "<mail@example.invalid>";
+        let search = format!("UID SEARCH HEADER Message-ID \"{header}\"");
+        let (mut s, task) = session(vec![
+            step("LIST \"\" *", LIST),
+            step("EXAMINE \"[Gmail]/All Mail\"", SELECT),
+            step(&search, b"* SEARCH\r\n"),
+            step("EXAMINE \"[Gmail]/Spam\"", SELECT),
+            step(&search, b"* SEARCH 9\r\n"),
+        ])
+        .await;
+        assert!(trash_ids(&mut s, Some(header)).await.unwrap().is_empty());
+        drop(s);
+        task.await.unwrap();
     }
 
     #[tokio::test]

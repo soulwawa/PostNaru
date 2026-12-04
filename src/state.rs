@@ -140,16 +140,18 @@ impl State {
               last_seen INTEGER NOT NULL DEFAULT 0, created INTEGER NOT NULL,
               internal_date INTEGER, attempts INTEGER NOT NULL DEFAULT 0,
               retry_at INTEGER NOT NULL DEFAULT 0, error TEXT, gmail_label TEXT,
+              trash_state INTEGER NOT NULL DEFAULT 0,
               UNIQUE(folder,epoch,uid));
             CREATE TABLE events(id INTEGER PRIMARY KEY, copy_id INTEGER NOT NULL REFERENCES copies(id),
-              stage TEXT NOT NULL DEFAULT 'pending', created INTEGER NOT NULL, error TEXT);
+              stage TEXT NOT NULL DEFAULT 'pending', created INTEGER NOT NULL, error TEXT,
+              action TEXT NOT NULL DEFAULT 'read');
             CREATE INDEX copies_retry ON copies(stage,retry_at);
             CREATE INDEX copies_identity ON copies(digest,internal_date);
             CREATE INDEX events_pending ON events(stage);")?;
         for (k, v) in [
             ("identity", identity.as_str()),
             ("binding", config.binding().as_str()),
-            ("schema", "2"),
+            ("schema", "3"),
             ("active", "0"),
         ] {
             state.set(k, v)?;
@@ -203,8 +205,9 @@ impl State {
             return Ok(());
         };
         let tx = state.db.transaction()?;
+        Self::cancel_trash_in(&tx)?;
         tx.execute(
-            "DELETE FROM meta WHERE key IN ('onboarding_folders','onboarding_import','smart_folders','gmail_label','sync_existing_read')",
+            "DELETE FROM meta WHERE key IN ('onboarding_folders','onboarding_import','smart_folders','gmail_label','sync_existing_read','trash_policy')",
             [],
         )?;
         tx.execute("UPDATE meta SET value='setup' WHERE key='active'", [])?;
@@ -274,7 +277,8 @@ impl State {
             return Err(Error("state-identity-mismatch"));
         }
         let saved = state.get("binding")?.ok_or(Error("state-corrupt"))?;
-        match state.get("schema")?.as_deref() {
+        let schema = state.get("schema")?;
+        match schema.as_deref() {
             Some("1") => {
                 let label = config
                     .legacy_label(&saved)
@@ -289,9 +293,16 @@ impl State {
                     state.set("schema", "2")?;
                 }
             }
-            Some("2") if saved == config.binding() => (),
-            Some("2") => return Err(Error("account-or-transport-changed")),
+            Some("2" | "3") if saved == config.binding() => (),
+            Some("2" | "3") => return Err(Error("account-or-transport-changed")),
             _ => return Err(Error("state-corrupt")),
+        }
+        if !readonly && schema.as_deref() != Some("3") {
+            tx.execute_batch(
+                "ALTER TABLE copies ADD COLUMN trash_state INTEGER NOT NULL DEFAULT 0;
+                              ALTER TABLE events ADD COLUMN action TEXT NOT NULL DEFAULT 'read'",
+            )?;
+            state.set("schema", "3")?;
         }
         if matches!(
             mode,
@@ -375,7 +386,8 @@ impl State {
             {
                 None | Some(("pending" | "prepared", _)) => InitialCopy::New,
                 Some(("linking" | "label_pending", _)) => InitialCopy::Linking,
-                Some(("done" | "gone", _)) => InitialCopy::Completed,
+                Some(("done" | "gone" | "trash_done", _)) => InitialCopy::Completed,
+                Some(("trash_pending", _)) => InitialCopy::Held,
                 Some(("held", _)) => InitialCopy::Held,
                 Some(("discarded", _)) => InitialCopy::Discarded,
                 Some(("in_flight" | "marker_only" | "retry_requested", true))
@@ -415,7 +427,7 @@ impl State {
         while let Some(row) = rows.next()? {
             let n = row.get::<_, i64>(3)? as usize;
             match row.get::<_, String>(0)?.as_str() {
-                "done" | "gone" => counts.completed += n,
+                "done" | "gone" | "trash_done" => counts.completed += n,
                 "held" => {
                     counts.held += n;
                     let code = row.get::<_, Option<String>>(2)?;
@@ -425,8 +437,10 @@ impl State {
                 "in_flight" | "marker_only" | "retry_requested" | "label_pending" => {
                     counts.retrying += n
                 }
-                "pending" | "prepared" | "linking" if row.get(1)? => counts.retrying += n,
-                "pending" | "prepared" | "linking" => counts.waiting += n,
+                "pending" | "prepared" | "linking" | "trash_pending" if row.get(1)? => {
+                    counts.retrying += n
+                }
+                "pending" | "prepared" | "linking" | "trash_pending" => counts.waiting += n,
                 _ => return Err(Error("state-corrupt")),
             }
         }
@@ -667,24 +681,61 @@ impl State {
         }
         Ok(())
     }
-    pub fn observe(&mut self, job: &Job, seen: bool, trash: bool, now: i64) -> Result<()> {
+    pub(crate) fn observe(
+        &mut self,
+        job: &Job,
+        mail: &crate::gmail::Message,
+        policy: crate::trash::Policy,
+        now: i64,
+    ) -> Result<()> {
         let tx = self.db.transaction()?;
-        if !trash && !job.last_seen && seen {
+        if !mail.discarded() && !job.last_seen && mail.seen {
             tx.execute(
                 "INSERT INTO events(copy_id,created) VALUES(?,?)",
                 params![job.id, now],
             )?;
         }
+        if mail.trash && policy.applies(mail.seen) {
+            // Remember an existing or previously handled visit. A move back out re-arms the next visit.
+            let armed = tx.execute(
+                "UPDATE copies SET trash_state=1 WHERE id=? AND trash_state=0",
+                [job.id],
+            )?;
+            if armed == 1 {
+                tx.execute(
+                    "INSERT INTO events(copy_id,created,action) VALUES(?,?,?)",
+                    params![job.id, now, policy.key()],
+                )?;
+            }
+        } else if !mail.trash && policy != crate::trash::Policy::Keep {
+            tx.execute(
+                "UPDATE copies SET trash_state=0 WHERE id=? AND trash_state<>0",
+                [job.id],
+            )?;
+            tx.execute("UPDATE events SET stage='skipped' WHERE copy_id=? AND action<>'read' AND stage='pending'", [job.id])?;
+        }
         tx.execute(
             "UPDATE copies SET last_seen=?,attempts=0,retry_at=0,error=NULL WHERE id=?",
-            params![seen, job.id],
+            params![mail.seen, job.id],
         )?;
         tx.commit()?;
         Ok(())
     }
     pub fn recover_events(&self) -> Result<()> {
-        self.db.execute("UPDATE events SET stage='uncertain',error='read-write-outcome-unknown' WHERE stage='in_flight'", [])?;
+        self.db.execute("UPDATE events SET stage='uncertain',error=CASE WHEN action='read' THEN 'read-write-outcome-unknown' ELSE 'trash-write-uncertain' END WHERE stage='in_flight'", [])?;
+        self.db.execute("UPDATE copies SET stage='held',error='trash-write-uncertain' WHERE stage IN ('done','trash_pending') AND id IN (SELECT copy_id FROM events WHERE stage='uncertain' AND action<>'read')", [])?;
         Ok(())
+    }
+    fn cancel_trash_in(db: &Connection) -> Result<()> {
+        db.execute("UPDATE copies SET stage='held',error='trash-no-longer-eligible' WHERE stage='trash_pending' AND id IN (SELECT copy_id FROM events WHERE action<>'read' AND stage='pending')", [])?;
+        db.execute(
+            "UPDATE events SET stage='skipped' WHERE action<>'read' AND stage='pending'",
+            [],
+        )?;
+        Ok(())
+    }
+    pub(crate) fn cancel_pending_trash(&self) -> Result<()> {
+        Self::cancel_trash_in(&self.db)
     }
     pub fn status(&self, running: bool) -> Result<Status> {
         let mut stages = self

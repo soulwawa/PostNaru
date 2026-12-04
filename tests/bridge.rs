@@ -7,7 +7,10 @@ use postnaru::{
     source::{Mail, Snapshot, Source},
     state::{self, Job, State},
 };
-use std::{collections::BTreeMap, path::PathBuf};
+use std::{
+    collections::{BTreeMap, HashSet},
+    path::PathBuf,
+};
 
 const MIME: &[u8] = include_bytes!("fixtures/korean-multipart.eml");
 const START: i64 = 1_800_000_000;
@@ -44,6 +47,28 @@ impl FakeSource {
     }
 }
 impl Source for FakeSource {
+    async fn move_to_trash(
+        &mut self,
+        folder: &str,
+        epoch: u32,
+        uid: u32,
+        digest: &str,
+        date: i64,
+    ) -> Result<()> {
+        self.check(folder, epoch)?;
+        let key = (folder.to_owned(), uid);
+        let mail = self.mail.get(&key).ok_or(Error("source-missing"))?;
+        if hash(&mail.raw) != digest || mail.internal_date != date {
+            return Err(Error("source-content-changed"));
+        }
+        let mail = self.mail.remove(&key).unwrap();
+        self.add("Trash", mail);
+        if self.lost_store {
+            self.lost_store = false;
+            return Err(Error("network"));
+        }
+        Ok(())
+    }
     async fn smart_folders(&mut self) -> Result<Vec<String>> {
         Ok(SMART_FOLDERS
             .map(mailbox_name)
@@ -151,17 +176,41 @@ struct FakeGmail {
     original_search_error: Option<Error>,
     originals: BTreeMap<Vec<u8>, String>,
     linked_labels: BTreeMap<String, String>,
+    inventories: usize,
+    restore_on_inventory: Option<(usize, String)>,
 }
 impl FakeGmail {
     fn existing(&mut self, id: &str, source: &[u8], seen: bool) {
         self.originals.insert(source.to_vec(), id.to_owned());
         self.mail.insert(id.into(), Message {
-            id: id.into(), seen, trash: false, missing_label: false,
+            id: id.into(), seen, trash: false, deleted: false, missing_label: false,
             raw: Some([b"Delivered-To: older@example.invalid\r\nX-Forwarded-Encrypted: trace\r\nReceived: trace\r\n".as_slice(), source].concat()),
         });
     }
 }
 impl Destination for FakeGmail {
+    async fn trash_ids(&mut self, header: Option<&str>) -> Result<HashSet<String>> {
+        if header.is_none() {
+            self.inventories += 1;
+            if let Some((count, id)) = &self.restore_on_inventory
+                && *count == self.inventories
+            {
+                self.mail.get_mut(id).unwrap().trash = false;
+            }
+        }
+        Ok(self
+            .mail
+            .values()
+            .filter(|m| {
+                header.map_or(m.trash, |h| {
+                    m.raw
+                        .as_ref()
+                        .is_some_and(|raw| raw.windows(h.len()).any(|w| w == h.as_bytes()))
+                })
+            })
+            .map(|m| m.id.clone())
+            .collect())
+    }
     async fn identity(&mut self) -> Result<String> {
         Ok(if self.identity.is_empty() {
             "synthetic@gmail.com".into()
@@ -192,6 +241,7 @@ impl Destination for FakeGmail {
                 id: id.clone(),
                 seen,
                 trash: false,
+                deleted: false,
                 missing_label: false,
                 raw: Some(raw.to_vec()),
             },
@@ -317,6 +367,7 @@ impl Rig {
             max_message_bytes: 25_000_000,
             initial_import: Default::default(),
             sync_existing_read: false,
+            trash: Default::default(),
         };
         state::prepare_dir(&config.state_dir).unwrap();
         let state = State::create(&config.state_dir, &config).unwrap();
@@ -351,6 +402,7 @@ impl Rig {
         let result = if edit_saved {
             postnaru::onboarding::configure(
                 &mut self.source,
+                &mut self.gmail,
                 &self.config,
                 Some(&self.state),
                 &mut read,
@@ -360,6 +412,7 @@ impl Rig {
         } else {
             postnaru::onboarding::first_start(
                 &mut self.source,
+                &mut self.gmail,
                 &self.config,
                 &mut read,
                 &mut screen,
@@ -686,6 +739,7 @@ async fn explicit_retry_requires_a_complete_empty_lookup_and_is_consumed_before_
                 id: id.into(),
                 seen: false,
                 trash: false,
+                deleted: false,
                 missing_label: false,
                 raw: Some(marked(MIME, &job.operation).unwrap()),
             },
@@ -1415,6 +1469,242 @@ async fn reconfiguration_counts_reserved_links_once_and_finishes_them_even_outsi
     assert!(r.source.writes.is_empty());
 }
 
+fn existing_trash_mail(r: &mut Rig, n: usize, seen: bool) -> String {
+    let mut original = mail(false, postnaru::now() - 300);
+    original.raw =
+        format!("Message-ID: <case-{n}@example.invalid>\r\n\r\nMail {n}\r\n").into_bytes();
+    let id = format!("old{n}");
+    r.gmail.existing(&id, &original.raw, seen);
+    r.gmail.mail.get_mut(&id).unwrap().trash = true;
+    r.source.add("INBOX", original);
+    id
+}
+
+#[tokio::test]
+async fn existing_131_require_preview_explicit_batch_consent_and_final_start() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    r.config.max_copies_per_cycle = 150;
+    for n in 0..131 {
+        existing_trash_mail(&mut r, n, true);
+    }
+    let now = postnaru::now();
+    r.activate(now).await.unwrap();
+    assert_eq!(r.cycle(now + 1).await.unwrap().held, 131);
+    // A stopped installation from before trash policies must stay read-only until Start.
+    r.state
+        .db
+        .execute_batch(
+            "ALTER TABLE copies DROP COLUMN trash_state; ALTER TABLE events DROP COLUMN action;
+        UPDATE meta SET value='2' WHERE key='schema'",
+        )
+        .unwrap();
+    let (cancel, _) = r.wizard("\n\nt3\n↓\n↓\nq", true).await;
+    assert_eq!(cancel, Err(Error("onboarding-cancelled")));
+    assert_eq!(r.state.get("schema").unwrap().as_deref(), Some("2"));
+    assert_eq!(r.count("events", "1=1"), 0);
+    // Opting into future reads leaves every existing exclusion in place, also after restart.
+    r.wizard("\n\nt3\n\n→\n", true).await.0.unwrap();
+    r.reopen();
+    assert_eq!(r.state.get("schema").unwrap().as_deref(), Some("3"));
+    assert_eq!(
+        r.state.get("trash_policy").unwrap().as_deref(),
+        Some("trash-read")
+    );
+    r.cycle(now + 2).await.unwrap();
+    assert_eq!(r.count("copies", "stage='held'"), 131);
+    assert_eq!(r.count("events", "action<>'read'"), 0);
+    // The forecast is read-only. Even an explicit batch choice can still be cancelled.
+    let (cancel, screen) = r.wizard("\n\nt3\n↓\n↓\nq", true).await;
+    assert_eq!(cancel, Err(Error("onboarding-cancelled")));
+    assert!(screen.contains("기존 메일 변경 예상 · 131통"));
+    assert!(screen.contains("기존 131통에도 적용"));
+    assert!(screen.contains("이번에 처리할 메일 합계 131통"));
+    assert!(screen.contains("Gmail 가져오기·연결 0통"));
+    assert_eq!(r.count("events", "1=1"), 0);
+    // Just pressing Enter on the forecast selects future-only.
+    r.wizard("\n\nt3\n↓\n\n→\n", true).await.0.unwrap();
+    assert_eq!(r.count("events", "1=1"), 0);
+    r.wizard("\n\nt3\n↓\n↓\n→\n", true).await.0.unwrap();
+    assert_eq!(
+        r.count("events", "stage='pending' AND action='trash-read'"),
+        131
+    );
+    assert!(r.source.writes.is_empty());
+    // A restored copy drops out, and a replacement message with a reused UID is never touched.
+    r.gmail.mail.get_mut("old0").unwrap().trash = false;
+    r.source
+        .mail
+        .get_mut(&("INBOX".into(), 2))
+        .unwrap()
+        .raw
+        .push(b'!');
+    r.reopen();
+    assert_eq!(r.cycle(now + 3).await.unwrap().read_events, 129);
+    assert_eq!(r.count("copies", "stage='trash_done'"), 129);
+    assert_eq!(r.source.writes.len(), 129);
+    assert!(!r.source.mail[&("INBOX".into(), 1)].seen);
+    assert!(!r.source.mail[&("INBOX".into(), 2)].seen);
+    assert_eq!(r.cycle(now + 60).await.unwrap().read_events, 0);
+    assert_eq!(r.gmail.inserts, 0);
+    assert!(r.gmail.linked_labels.is_empty());
+}
+
+#[tokio::test]
+async fn future_trash_policy_distinguishes_keep_conditional_read_read_and_move() {
+    for (choice, key) in [
+        (1, "keep"),
+        (2, "trash-if-read"),
+        (3, "trash-read"),
+        (4, "trash-move"),
+    ] {
+        let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+        let answer = if choice == 1 {
+            "\n\n→\n".into()
+        } else {
+            format!("\n\nt{choice}\n\n→\n")
+        };
+        r.first_start(&answer).await.0.unwrap();
+        let now = r.state.folder("INBOX").unwrap().unwrap().activated;
+        r.source.add("INBOX", mail(false, now + 1));
+        assert_eq!(r.cycle(now + 2).await.unwrap().copied, 1);
+        // A deletion flag in another Gmail folder is not entry into Trash.
+        r.gmail.mail.get_mut("new1").unwrap().deleted = true;
+        assert_eq!(r.cycle(now + 3).await.unwrap().read_events, 0);
+        assert_eq!(r.count("events", "action<>'read'"), 0);
+        r.gmail.mail.get_mut("new1").unwrap().deleted = false;
+        r.gmail.mail.get_mut("new1").unwrap().trash = true;
+        r.reopen();
+        assert_eq!(r.state.get("trash_policy").unwrap().as_deref(), Some(key));
+        let report = r.cycle(now + 4).await.unwrap();
+        assert_eq!(report.read_events, usize::from(choice == 3));
+        assert_eq!(report.moved_to_trash, usize::from(choice == 4));
+        r.gmail.mail.get_mut("new1").unwrap().seen = true;
+        assert_eq!(
+            r.cycle(now + 5).await.unwrap().read_events,
+            usize::from(choice == 2)
+        );
+        if choice == 4 {
+            assert!(!r.source.mail.contains_key(&("INBOX".into(), 1)));
+            assert!(!r.source.mail[&("Trash".into(), 1)].seen);
+        } else {
+            let original = r.source.mail.get_mut(&("INBOX".into(), 1)).unwrap();
+            assert_eq!(original.seen, choice != 1);
+            original.seen = false;
+        }
+        assert_eq!(r.cycle(now + 6).await.unwrap().read_events, 0);
+        assert!(r.gmail.mail["new1"].trash);
+    }
+}
+
+#[tokio::test]
+async fn future_only_baselines_existing_linked_trash_and_rearms_after_restore() {
+    let mut r = Rig::new().await;
+    r.source.add("INBOX", mail(false, START + 1));
+    r.cycle(START + 2).await.unwrap();
+    r.gmail.mail.get_mut("new1").unwrap().trash = true;
+    r.wizard("\n\n↑↑\n3\n\n→\n", true).await.0.unwrap();
+    r.reopen();
+    assert_eq!(r.cycle(START + 3).await.unwrap().read_events, 0);
+    r.gmail.mail.get_mut("new1").unwrap().trash = false;
+    r.cycle(START + 4).await.unwrap();
+    r.gmail.mail.get_mut("new1").unwrap().trash = true;
+    assert_eq!(r.cycle(START + 5).await.unwrap().read_events, 1);
+}
+
+#[tokio::test]
+async fn first_install_trash_forecast_excludes_unread_gmail_mismatches_duplicates_and_other_folders()
+ {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    for n in 0..5 {
+        existing_trash_mail(&mut r, n, n != 1);
+    }
+    r.gmail
+        .mail
+        .get_mut("old2")
+        .unwrap()
+        .raw
+        .as_mut()
+        .unwrap()
+        .push(b'!');
+    let other = r.source.mail[&("INBOX".into(), 4)].raw.clone();
+    r.gmail.existing("same-id-outside-trash", &other, true);
+    r.gmail.mail.get_mut("old4").unwrap().trash = false;
+    let (result, screen) = r.first_start("\n\nt2\n↓\n↓\n→\n").await;
+    result.unwrap();
+    assert!(screen.contains("기존 메일 변경 예상 · 1통"));
+    assert!(screen.contains("Gmail 가져오기·연결 4통"));
+    assert!(screen.contains("이번에 처리할 메일 합계 5통"));
+    assert_eq!(
+        r.count("events", "action='trash-if-read' AND stage='pending'"),
+        1
+    );
+    r.cycle(postnaru::now() + 1).await.unwrap();
+    assert_eq!(r.source.writes, [("INBOX".into(), 1)]);
+}
+
+#[tokio::test]
+async fn restoring_an_approved_item_before_start_requires_a_new_forecast() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    let id = existing_trash_mail(&mut r, 1, false);
+    r.gmail.restore_on_inventory = Some((2, id));
+    let (result, screen) = r.first_start("\n\nt4\n↓\n↓\n→\nq").await;
+    assert_eq!(result, Err(Error("onboarding-cancelled")));
+    assert!(screen.contains("기존 메일 변경 예상 · 1통"));
+    assert!(screen.contains("휴지통 대상이 바뀌었습니다"));
+    assert_eq!(r.state.get("active").unwrap().as_deref(), Some("0"));
+    assert_eq!(r.count("copies", "1=1"), 0);
+    assert_eq!(r.count("events", "1=1"), 0);
+    assert!(r.source.mail.contains_key(&("INBOX".into(), 1)));
+}
+
+#[tokio::test]
+async fn an_explicit_old_read_can_be_followed_by_a_separately_approved_move() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    existing_trash_mail(&mut r, 1, false);
+    r.first_start("\n\nt3\n↓\n↓\n→\n").await.0.unwrap();
+    let now = postnaru::now();
+    assert_eq!(r.cycle(now + 1).await.unwrap().read_events, 1);
+    let (result, screen) = r.wizard("\n\nt4\n↓\n↓\n→\n", true).await;
+    result.unwrap();
+    assert!(screen.contains("기존 메일 변경 예상 · 1통"));
+    assert_eq!(r.cycle(now + 2).await.unwrap().moved_to_trash, 1);
+    assert!(r.source.mail[&("Trash".into(), 1)].seen);
+}
+
+#[tokio::test]
+async fn uncertain_move_is_never_replayed_after_restart_or_reconfiguration() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    existing_trash_mail(&mut r, 1, false);
+    r.first_start("\n\nt4\n↓\n↓\n→\n").await.0.unwrap();
+    r.source.lost_store = true;
+    let now = postnaru::now();
+    assert_eq!(r.cycle(now + 1).await.unwrap().moved_to_trash, 0);
+    assert_eq!(
+        r.count("events", "stage='uncertain' AND action='trash-move'"),
+        1
+    );
+    assert_eq!(
+        r.count("copies", "stage='held' AND error='trash-write-uncertain'"),
+        1
+    );
+    r.reopen();
+    assert_eq!(r.cycle(now + 120).await.unwrap().moved_to_trash, 0);
+    let (result, screen) = r.wizard("\n\nt4\n↓\n\n→\n", true).await;
+    result.unwrap();
+    assert!(screen.contains("기존 메일 변경 예상 · 0통"));
+    assert_eq!(r.count("events", "action='trash-move'"), 1);
+    assert_eq!(
+        r.source.mail.keys().filter(|(f, _)| f == "Trash").count(),
+        1
+    );
+    assert_eq!(r.gmail.inserts, 0);
+}
+
 #[tokio::test]
 async fn discarded_original_holds_only_its_receipt_even_after_an_explicit_retry() {
     let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
@@ -2021,6 +2311,12 @@ async fn v1_upgrade_keeps_completed_mail_and_the_original_label_of_uncertain_ins
         .unwrap();
     let legacy =
         hash(b"naver-imap\0synthetic@naver.com\0gmail-api\0synthetic@gmail.com\0Old-Label");
+    r.state
+        .db
+        .execute_batch(
+            "ALTER TABLE copies DROP COLUMN trash_state; ALTER TABLE events DROP COLUMN action",
+        )
+        .unwrap();
     r.state.set("schema", "1").unwrap();
     r.state.set("binding", &legacy).unwrap();
     r.config.gmail_label_override = Some(String::new());
@@ -2056,7 +2352,7 @@ async fn v1_upgrade_keeps_completed_mail_and_the_original_label_of_uncertain_ins
     r.state.db.execute("DROP TRIGGER fail_upgrade", []).unwrap();
 
     r.reopen();
-    assert_eq!(r.state.get("schema").unwrap().as_deref(), Some("2"));
+    assert_eq!(r.state.get("schema").unwrap().as_deref(), Some("3"));
     assert_eq!(r.state.folder("INBOX").unwrap().unwrap().activated, START);
     r.gmail.mail.get_mut("new1").unwrap().seen = true;
     let report = r.cycle(START + 100).await.unwrap();
@@ -2137,6 +2433,7 @@ async fn zero_or_multiple_recovery_matches_never_resend_or_adopt() {
                 id: id.into(),
                 seen: false,
                 trash: false,
+                deleted: false,
                 missing_label: false,
                 raw: Some(raw.clone()),
             },

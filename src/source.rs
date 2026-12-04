@@ -27,6 +27,9 @@ pub struct Mail {
 }
 
 pub trait Source {
+    async fn move_to_trash(&mut self, _: &str, _: u32, _: u32, _: &str, _: i64) -> Result<()> {
+        Err(Error("naver-trash-unavailable"))
+    }
     async fn smart_folders(&mut self) -> Result<Vec<String>> {
         Err(Error("smart-folders-unsupported"))
     }
@@ -137,6 +140,62 @@ pub(crate) fn imap_error(e: async_imap::error::Error) -> Error {
     }
 }
 
+// A partial reply cannot authorize a write. Wait for this command's tagged OK.
+pub(crate) async fn checked_command<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    command: &str,
+    mut collect: impl FnMut(&Response<'_>) -> Result<()>,
+) -> Result<()> {
+    let tag = s.run_command(command).await.map_err(imap_error)?;
+    loop {
+        let response = s
+            .read_response()
+            .await
+            .map_err(|_| Error("network"))?
+            .ok_or(Error("network"))?;
+        match response.parsed() {
+            Response::Done {
+                tag: done, status, ..
+            } if done == &tag => {
+                return if *status == Status::Ok {
+                    Ok(())
+                } else {
+                    Err(Error("imap-rejected"))
+                };
+            }
+            Response::Data {
+                status: Status::Bye,
+                ..
+            } => return Err(Error("network")),
+            row => collect(row)?,
+        }
+    }
+}
+
+pub(crate) async fn search_uids<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    criteria: &str,
+    limit: usize,
+) -> Result<Vec<u32>> {
+    let mut uids = Vec::new();
+    let mut searched = false;
+    checked_command(s, &format!("UID SEARCH {criteria}"), |row| {
+        if let Response::MailboxData(MailboxDatum::Search(batch)) = row {
+            searched = true;
+            if uids.len() + batch.len() > limit || batch.contains(&0) {
+                return Err(Error("reconciliation-too-large"));
+            }
+            uids.extend_from_slice(batch);
+        }
+        Ok(())
+    })
+    .await?;
+    if !searched {
+        return Err(Error("reconciliation-incomplete"));
+    }
+    Ok(uids)
+}
+
 fn snapshot(m: Mailbox) -> Result<Snapshot> {
     match (m.uid_validity, m.uid_next) {
         // Naver reports zero; preserve it, without treating missing UIDVALIDITY as zero.
@@ -149,19 +208,29 @@ fn snapshot(m: Mailbox) -> Result<Snapshot> {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Access {
+    Examine,
+    AddSeen,
+    Move,
+}
+
 async fn select<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
     folder: &str,
     epoch: u32,
-    writable: bool,
+    access: Access,
 ) -> Result<Snapshot> {
-    let m = if writable {
+    let m = if access != Access::Examine {
         s.select(folder).await
     } else {
         s.examine(folder).await
     }
     .map_err(imap_error)?;
-    if writable && !m.permanent_flags.is_empty() && !m.permanent_flags.contains(&Flag::Seen) {
+    if access == Access::AddSeen
+        && !m.permanent_flags.is_empty()
+        && !m.permanent_flags.contains(&Flag::Seen)
+    {
         return Err(Error("seen-not-permanent"));
     }
     let selected = snapshot(m)?;
@@ -228,7 +297,7 @@ async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     boundary: Snapshot,
     mut visit: impl FnMut(u32, i64, bool) -> Result<()>,
 ) -> Result<u32> {
-    let current = timed(select(session, folder, boundary.epoch, false)).await?;
+    let current = timed(select(session, folder, boundary.epoch, Access::Examine)).await?;
     if current.next_uid < boundary.next_uid {
         return Err(Error("uidnext-regressed"));
     }
@@ -346,6 +415,21 @@ async fn fetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     }))
 }
 
+async fn verified_source<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    uid: u32,
+    digest: &str,
+    internal_date: i64,
+    max: usize,
+) -> Result<Mail> {
+    let mail = fetch(s, uid, max).await?.ok_or(Error("source-missing"))?;
+    // shortcut: identical UID/content/date reuse with an unchanged epoch is undetectable; use a provider-stable ID if available.
+    if hash(&mail.raw) != digest || mail.internal_date != internal_date {
+        return Err(Error("source-content-changed"));
+    }
+    Ok(mail)
+}
+
 async fn verified_seen<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
     folder: &str,
@@ -355,13 +439,11 @@ async fn verified_seen<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     internal_date: i64,
     max: usize,
 ) -> Result<()> {
-    select(s, folder, epoch, true).await?;
-    let mail = fetch(s, uid, max).await?.ok_or(Error("source-missing"))?;
-    // shortcut: identical UID/content/date reuse with an unchanged epoch is undetectable; use a provider-stable ID if available.
-    if hash(&mail.raw) != digest || mail.internal_date != internal_date {
-        return Err(Error("source-content-changed"));
-    }
-    if !mail.seen {
+    select(s, folder, epoch, Access::AddSeen).await?;
+    if !verified_source(s, uid, digest, internal_date, max)
+        .await?
+        .seen
+    {
         // UID, content and receive time were checked on this connection; never reconnect here.
         s.run_command_and_check_ok(format!("UID STORE {uid} +FLAGS.SILENT (\\Seen)"))
             .await
@@ -370,7 +452,97 @@ async fn verified_seen<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     Ok(())
 }
 
+async fn verified_move<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    folder: &str,
+    epoch: u32,
+    uid: u32,
+    digest: &str,
+    internal_date: i64,
+    max: usize,
+) -> Result<()> {
+    if !s.capabilities().await.map_err(imap_error)?.has_str("MOVE") {
+        return Err(Error("naver-trash-unavailable"));
+    }
+    let mut targets = Vec::new();
+    checked_command(s, r#"LIST "" "*""#, |row| {
+        if let Response::MailboxData(MailboxDatum::List(entry)) = row
+            && entry.name_attributes.contains(&NameAttribute::Trash)
+        {
+            if entry.name_attributes.contains(&NameAttribute::NoSelect) {
+                return Err(Error("naver-trash-unavailable"));
+            }
+            targets.push(entry.name.to_string());
+        }
+        Ok(())
+    })
+    .await?;
+    let [target] = targets.as_slice() else {
+        return Err(Error("naver-trash-unavailable"));
+    };
+    if target == folder {
+        return Err(Error("naver-trash-unavailable"));
+    }
+    let before = snapshot(s.examine(target).await.map_err(imap_error)?)?;
+    select(s, folder, epoch, Access::Move).await?;
+    verified_source(s, uid, digest, internal_date, max).await?;
+    s.uid_mv(uid.to_string(), target)
+        .await
+        .map_err(imap_error)?;
+    // A tagged OK can also mean the source UID vanished. Verify the new destination receipt.
+    let after = snapshot(s.examine(target).await.map_err(imap_error)?)?;
+    if before.epoch != after.epoch || before.next_uid >= after.next_uid {
+        return Err(Error("trash-write-uncertain"));
+    }
+    let last = after.next_uid - 1;
+    let uids = search_uids(s, &format!("UID {}:{last}", before.next_uid), usize::MAX).await?;
+    let mut matches = 0;
+    for n in uids
+        .into_iter()
+        .filter(|n| (before.next_uid..=last).contains(n))
+    {
+        if fetch(s, n, max)
+            .await?
+            .is_some_and(|m| m.internal_date == internal_date && hash(&m.raw) == digest)
+        {
+            matches += 1;
+        }
+    }
+    if matches != 1 {
+        return Err(Error("trash-write-uncertain"));
+    }
+    select(s, folder, epoch, Access::Examine)
+        .await
+        .map_err(|_| Error("trash-write-uncertain"))?;
+    if !search_uids(s, &format!("UID {uid}"), 1).await?.is_empty() {
+        return Err(Error("trash-write-uncertain"));
+    }
+    Ok(())
+}
+
 impl Source for Naver {
+    async fn move_to_trash(
+        &mut self,
+        folder: &str,
+        epoch: u32,
+        uid: u32,
+        digest: &str,
+        internal_date: i64,
+    ) -> Result<()> {
+        timed(async {
+            verified_move(
+                &mut self.connect().await?,
+                folder,
+                epoch,
+                uid,
+                digest,
+                internal_date,
+                self.max_bytes,
+            )
+            .await
+        })
+        .await
+    }
     async fn smart_folders(&mut self) -> Result<Vec<String>> {
         timed(async { list_smart_folders(&mut self.connect().await?).await }).await
     }
@@ -405,7 +577,7 @@ impl Source for Naver {
     async fn uids(&mut self, folder: &str, epoch: u32, start: u32, end: u32) -> Result<Vec<u32>> {
         timed(async {
             let mut s = self.connect().await?;
-            select(&mut s, folder, epoch, false).await?;
+            select(&mut s, folder, epoch, Access::Examine).await?;
             let mut uids: Vec<_> = s
                 .uid_search(format!("UID {start}:{end}"))
                 .await
@@ -421,7 +593,7 @@ impl Source for Naver {
     async fn fetch(&mut self, folder: &str, epoch: u32, uid: u32) -> Result<Option<Mail>> {
         timed(async {
             let mut s = self.connect().await?;
-            select(&mut s, folder, epoch, false).await?;
+            select(&mut s, folder, epoch, Access::Examine).await?;
             fetch(&mut s, uid, self.max_bytes).await
         })
         .await
@@ -630,7 +802,9 @@ mod tests {
             script.extend(fetches(raw, "\\Flagged"));
             script.push(("UID STORE 7 +FLAGS.SILENT (\\Seen)".into(), vec![]));
             let (mut s, task) = session(script).await;
-            select(&mut s, "INBOX", epoch, false).await.unwrap();
+            select(&mut s, "INBOX", epoch, Access::Examine)
+                .await
+                .unwrap();
             let mail = fetch(&mut s, 7, 25_000_000).await.unwrap().unwrap();
             assert_eq!(mail.raw, raw);
             assert!(!mail.seen);
@@ -646,6 +820,104 @@ mod tests {
             )
             .await
             .unwrap();
+            drop(s);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn move_verifies_the_same_uid_and_a_new_receipt_in_the_special_trash() {
+        let raw = include_bytes!("../tests/fixtures/korean-multipart.eml");
+        let caps = (
+            "CAPABILITY".into(),
+            b"* CAPABILITY IMAP4rev1 MOVE SPECIAL-USE\r\n".to_vec(),
+        );
+        let list = (
+            r#"LIST "" "*""#.to_owned(),
+            b"* LIST () \"/\" \"Trash\"\r\n* LIST (\\Trash) \"/\" \"Deleted Mail\"\r\n".to_vec(),
+        );
+        let trash = |next| {
+            (
+                r#"EXAMINE "Deleted Mail""#.to_owned(),
+                format!("* OK [UIDVALIDITY 0] epoch\r\n* OK [UIDNEXT {next}] next\r\n")
+                    .into_bytes(),
+            )
+        };
+        for after in [7, 8] {
+            let mut script = vec![
+                login(),
+                caps.clone(),
+                list.clone(),
+                trash(7),
+                selection("SELECT", 0),
+            ];
+            script.extend(fetches(raw, ""));
+            script.push((r#"UID MOVE 7 "Deleted Mail""#.into(), vec![]));
+            script.push(trash(after));
+            if after == 8 {
+                script.push(("UID SEARCH UID 7:7".into(), b"* SEARCH 7\r\n".to_vec()));
+                script.extend(fetches(raw, ""));
+                script.push(selection("EXAMINE", 0));
+                script.push(("UID SEARCH UID 7".into(), b"* SEARCH\r\n".to_vec()));
+            }
+            let (mut s, task) = session(script).await;
+            let result =
+                verified_move(&mut s, "INBOX", 0, 7, &hash(raw), INTERNAL_DATE, 25_000_000).await;
+            assert_eq!(
+                result,
+                if after == 8 {
+                    Ok(())
+                } else {
+                    Err(Error("trash-write-uncertain"))
+                }
+            );
+            drop(s);
+            task.await.unwrap();
+        }
+        let mut script = vec![login(), caps, list, trash(7), selection("SELECT", 0)];
+        script.extend(fetches(raw, ""));
+        let (mut s, task) = session(script).await;
+        assert_eq!(
+            verified_move(
+                &mut s,
+                "INBOX",
+                0,
+                7,
+                &hash(raw),
+                INTERNAL_DATE + 1,
+                25_000_000
+            )
+            .await,
+            Err(Error("source-content-changed"))
+        );
+        drop(s);
+        task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn no_move_capability_or_no_unambiguous_trash_issues_no_move() {
+        let caps = |extensions: &str| {
+            (
+                "CAPABILITY".into(),
+                format!("* CAPABILITY IMAP4rev1 {extensions}\r\n").into_bytes(),
+            )
+        };
+        for script in [
+            vec![login(), caps("UIDPLUS")],
+            vec![
+                login(),
+                caps("MOVE"),
+                (
+                    r#"LIST "" "*""#.into(),
+                    b"* LIST (\\Trash) \"/\" TrashA\r\n* LIST (\\Trash) \"/\" TrashB\r\n".to_vec(),
+                ),
+            ],
+        ] {
+            let (mut s, task) = session(script).await;
+            assert_eq!(
+                verified_move(&mut s, "INBOX", 0, 7, "unused", INTERNAL_DATE, 10).await,
+                Err(Error("naver-trash-unavailable"))
+            );
             drop(s);
             task.await.unwrap();
         }

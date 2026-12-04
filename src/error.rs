@@ -99,6 +99,15 @@ impl Error {
             }
             "gmail-read-timeout" => "Gmail 응답이 늦어 메일을 읽었는지 확인하지 못했습니다.",
             "naver-fetch-timeout" => "네이버 응답이 늦어 메일 원문을 가져오지 못했습니다.",
+            "naver-trash-unavailable" => {
+                "네이버의 휴지통 또는 안전한 메일 이동 기능을 확인하지 못했습니다."
+            }
+            "naver-trash-timeout" | "trash-write-uncertain" => {
+                "네이버에서 휴지통 처리 결과를 확인하지 못했습니다. 원본 상태를 확인해 주세요."
+            }
+            "trash-no-longer-eligible" => {
+                "미리보기 이후 메일 상태나 적용 범위가 달라 해당 메일을 건너뛰었습니다."
+            }
             "naver-read-timeout" => {
                 "네이버가 읽음 처리 요청에 제시간에 응답하지 않았습니다. 해당 메일의 읽음 상태를 확인해 주세요."
             }
@@ -160,6 +169,9 @@ pub(crate) const UNKNOWN_EXCLUSION: &str = "저장된 기록에서 사유를 확
 pub(crate) fn exclusion_reason(code: Option<&str>) -> &'static str {
     match code {
         Some("existing-mail-in-spam-or-trash") => "Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견",
+        Some("trash-no-longer-eligible") => "휴지통 미리보기의 적용 조건이 바뀜",
+        Some("trash-write-uncertain") => "네이버 휴지통 처리 결과를 확인할 수 없음",
+        Some("naver-trash-unavailable") => "네이버 휴지통 이동 기능을 확인할 수 없음",
         Some("existing-original-mismatch") => "같은 메일 ID의 Gmail 메일과 네이버 원문이 다름",
         Some("existing-multiple-matches") => "Gmail에 같은 메일 ID가 여러 통 있음",
         Some("existing-already-linked") => "Gmail 메일이 다른 네이버 원본과 이미 연결됨",

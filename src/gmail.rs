@@ -11,7 +11,7 @@ use base64::{
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::{collections::HashSet, time::Duration};
 
 pub const SCOPES: [&str; 3] = [
     "https://www.googleapis.com/auth/gmail.insert",
@@ -33,12 +33,24 @@ pub struct Message {
     pub id: String,
     pub seen: bool,
     pub trash: bool,
+    pub deleted: bool,
     /// Set by IMAP reconciliation when the saved delivery label is still missing.
     pub missing_label: bool,
     pub raw: Option<Vec<u8>>,
 }
 
+impl Message {
+    pub(crate) fn discarded(&self) -> bool {
+        self.trash || self.deleted
+    }
+}
+
 pub trait Destination {
+    /// List Trash IDs, or search for a unique header match without overlooking other folders.
+    async fn trash_ids(&mut self, message_id: Option<&str>) -> Result<HashSet<String>>;
+    async fn trash_message(&mut self, id: &str) -> Result<Option<Message>> {
+        Ok(self.get(id, true).await?.filter(|m| m.trash && m.id == id))
+    }
     async fn identity(&mut self) -> Result<String>;
     async fn label(&mut self, name: &str) -> Result<String>;
     async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String>;
@@ -77,6 +89,18 @@ impl Backend {
 }
 
 impl Destination for Backend {
+    async fn trash_ids(&mut self, message_id: Option<&str>) -> Result<HashSet<String>> {
+        match self {
+            Self::Api(g) => g.trash_ids(message_id).await,
+            Self::Imap(g) => g.trash_ids(message_id).await,
+        }
+    }
+    async fn trash_message(&mut self, id: &str) -> Result<Option<Message>> {
+        match self {
+            Self::Api(g) => g.trash_message(id).await,
+            Self::Imap(g) => g.trash_message(id).await,
+        }
+    }
     async fn identity(&mut self) -> Result<String> {
         match self {
             Self::Api(g) => g.identity().await,
@@ -403,6 +427,7 @@ impl Gmail {
                 .into(),
             seen: !labels.iter().any(|x| x == "UNREAD"),
             trash: labels.iter().any(|x| x == "TRASH"),
+            deleted: false,
             missing_label: false,
             raw: value["raw"]
                 .as_str()
@@ -418,6 +443,48 @@ impl Gmail {
 }
 
 impl Destination for Gmail {
+    async fn trash_ids(&mut self, message_id: Option<&str>) -> Result<HashSet<String>> {
+        let mut ids = HashSet::new();
+        let mut pages = HashSet::new();
+        let mut query = vec![
+            ("includeSpamTrash", "true".into()),
+            ("maxResults", "500".into()),
+        ];
+        if let Some(id) = message_id {
+            query.push(("q", format!("rfc822msgid:{id}")));
+        } else {
+            query.push(("labelIds", "TRASH".into()));
+        }
+        loop {
+            let list = self.request(Method::GET, "/messages", &query, None).await?;
+            if let Some(messages) = list["messages"].as_array() {
+                for item in messages {
+                    ids.insert(
+                        item["id"]
+                            .as_str()
+                            .ok_or(Error("invalid-api-response"))?
+                            .to_owned(),
+                    );
+                }
+            } else if list.get("messages").is_some()
+                || list["resultSizeEstimate"].as_u64() != Some(0)
+            {
+                return Err(Error("invalid-api-response"));
+            }
+            let Some(token) = list.get("nextPageToken") else {
+                return Ok(ids);
+            };
+            let next = token
+                .as_str()
+                .filter(|s| !s.is_empty())
+                .ok_or(Error("invalid-api-pagination"))?;
+            if !pages.insert(next.to_owned()) {
+                return Err(Error("invalid-api-pagination"));
+            }
+            query.retain(|(key, _)| *key != "pageToken");
+            query.push(("pageToken", next.to_owned()));
+        }
+    }
     async fn identity(&mut self) -> Result<String> {
         self.request(Method::GET, "/profile", &[], None).await?["emailAddress"]
             .as_str()
@@ -782,6 +849,42 @@ mod tests {
         let requests = task.await.unwrap();
         assert!(requests[1].line.contains("includeSpamTrash=true"));
         assert!(requests[3].line.contains("pageToken=page2"));
+    }
+
+    #[tokio::test]
+    async fn trash_inventory_and_header_search_use_complete_read_only_api_queries() {
+        let (mut gmail, task) = server(vec![
+            token(),
+            ok(json!({"messages":[{"id":"a"}],"nextPageToken":"next"})),
+            ok(json!({"messages":[{"id":"b"}]})),
+            ok(json!({"messages":[{"id":"a"},{"id":"other"}]})),
+        ])
+        .await;
+        assert_eq!(
+            gmail.trash_ids(None).await.unwrap(),
+            HashSet::from(["a".into(), "b".into()])
+        );
+        assert_eq!(
+            gmail
+                .trash_ids(Some("<m@example.invalid>"))
+                .await
+                .unwrap()
+                .len(),
+            2
+        );
+        let requests = task.await.unwrap();
+        assert!(
+            requests[1..]
+                .iter()
+                .all(|r| r.line.starts_with("GET ") && r.line.contains("includeSpamTrash=true"))
+        );
+        assert!(
+            requests[1].line.contains("labelIds=TRASH")
+                && requests[2].line.contains("pageToken=next")
+        );
+        assert!(
+            requests[3].line.contains("rfc822msgid") && !requests[3].line.contains("labelIds=")
+        );
     }
 
     #[tokio::test]
