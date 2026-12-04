@@ -94,17 +94,35 @@ pub(crate) struct Target {
     from_import: bool,
 }
 
+#[derive(Clone, Copy)]
+pub(crate) struct PreviewProgress {
+    pub task: &'static str,
+    /// Finished candidates and the total to compare. The total is unknown during discovery.
+    pub counts: Option<(usize, usize)>,
+}
+
+impl PreviewProgress {
+    pub const START: Self = Self {
+        task: "Gmail 휴지통 목록 조회",
+        counts: None,
+    };
+}
+
 pub(crate) async fn preview<S: Source, D: Destination>(
     source: &mut S,
     dest: &mut D,
     config: &Config,
     history: Option<&State>,
-    mut progress: impl FnMut(usize, usize) -> Result<()>,
+    mut progress: impl FnMut(PreviewProgress),
 ) -> Result<Vec<Target>> {
     let inventory = dest.trash_ids(None).await?;
     if inventory.is_empty() || config.trash.policy == Policy::Keep {
         return Ok(Vec::new());
     }
+    progress(PreviewProgress {
+        task: "네이버 대조 대상 조회",
+        counts: None,
+    });
     let mut candidates = BTreeMap::new();
     if let Some(state) = history {
         let known = "(stage IN ('done','trash_done','trash_pending')
@@ -136,7 +154,13 @@ pub(crate) async fn preview<S: Source, D: Destination>(
     let total = candidates.len();
     let mut unique = BTreeMap::<String, Option<Target>>::new();
     for (index, ((folder, epoch, uid), (date, job))) in candidates.into_iter().enumerate() {
-        progress(index, total)?;
+        let mut checking = |task| {
+            progress(PreviewProgress {
+                task,
+                counts: Some((index, total)),
+            })
+        };
+        checking("네이버 원문 조회");
         let mail = match source.fetch(&folder, epoch, uid).await {
             Ok(Some(mail)) => mail,
             Ok(None)
@@ -158,6 +182,7 @@ pub(crate) async fn preview<S: Source, D: Destination>(
             let Some(header) = original_message_id(&mail.raw) else {
                 continue;
             };
+            checking("Gmail에서 같은 메일 검색");
             let ids = dest.trash_ids(Some(header)).await?;
             if ids.len() != 1 {
                 continue;
@@ -178,6 +203,7 @@ pub(crate) async fn preview<S: Source, D: Destination>(
                 continue;
             }
         }
+        checking("Gmail 휴지통 원문 조회");
         let found = match dest.trash_message(&gmail_id).await {
             Ok(Some(found)) => found,
             Ok(None) | Err(Error("message-too-large")) => continue,
@@ -210,7 +236,10 @@ pub(crate) async fn preview<S: Source, D: Destination>(
             .and_modify(|slot| *slot = None)
             .or_insert(target);
     }
-    progress(total, total)?;
+    progress(PreviewProgress {
+        task: "대조 완료",
+        counts: Some((total, total)),
+    });
     Ok(unique.into_values().flatten().collect())
 }
 

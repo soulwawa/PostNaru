@@ -1,9 +1,13 @@
 use crate::{
     config::{Config, GmailTransport},
     error::{Error, Result},
+    trash::PreviewProgress,
 };
 use console::{Alignment, Key, Term, measure_text_width, pad_str, style, truncate_str};
-use std::io::{self, Write};
+use std::{
+    io::{self, Write},
+    time::Duration,
+};
 
 pub(crate) enum Choice {
     Focused(usize),
@@ -45,6 +49,7 @@ const RANGES: [&str; 5] = [
 ];
 const ACTIONS: [&str; 3] = ["취소", "이 설정으로 시작", "이전 단계"];
 const LABEL_OPTIONS: [&str; 4] = ["기본값 사용", "이름 변경", "라벨 끄기", "돌아가기"];
+pub(crate) const PREVIEW_REFRESH: Duration = Duration::from_millis(250);
 
 type Counts<'a> = &'a [(&'a str, usize)];
 
@@ -194,6 +199,44 @@ pub(crate) enum Page<'a> {
 pub(crate) struct Layout {
     pub(crate) width: usize,
     pub(crate) height: usize,
+}
+
+pub(crate) fn segment(index: usize, width: usize) -> String {
+    let mark = ["█", "▓", "▒", "░"][index].repeat(width);
+    match index {
+        0 => style(mark).cyan(),
+        1 => style(mark).blue(),
+        2 => style(mark).yellow(),
+        _ => style(mark).dim(),
+    }
+    .to_string()
+}
+
+pub(crate) fn bar(values: &[usize; 4], width: usize) -> String {
+    let total: u128 = values.iter().map(|&n| n as u128).sum();
+    if total == 0 {
+        return style("─".repeat(width)).dim().to_string();
+    }
+    // Reserve a cell for each non-empty group when it fits, even for a single mail.
+    let groups = values.iter().filter(|&&n| n > 0).count();
+    let mut remaining_groups = groups;
+    let mut sum = 0;
+    let mut used = 0;
+    let mut marks = String::new();
+    for (i, &n) in values.iter().enumerate() {
+        if n == 0 {
+            continue;
+        }
+        remaining_groups -= 1;
+        sum += n as u128;
+        let mut end = ((sum * width as u128 + total / 2) / total) as usize;
+        if width >= groups {
+            end = end.clamp(used + 1, width - remaining_groups);
+        }
+        marks.push_str(&segment(i, end - used));
+        used = end;
+    }
+    marks
 }
 
 impl Layout {
@@ -396,6 +439,69 @@ impl Layout {
         }
         lines.push(self.rule(false));
         lines.extend(keys);
+    }
+
+    fn preview_lines(
+        &self,
+        completed: &[&str],
+        progress: PreviewProgress,
+        elapsed: Duration,
+        waiting: Duration,
+    ) -> Vec<String> {
+        let seconds = elapsed.as_secs();
+        let clock = format!("경과 {:02}:{:02}", seconds / 60, seconds % 60);
+        let mut panel =
+            vec![self.columns(&style("기존 휴지통 미리보기").bold().to_string(), &clock)];
+        let mut task = progress.task.to_owned();
+        if let Some((done, total)) = progress.counts.filter(|(_, all)| *all > 0) {
+            let percent = (done as u128 * 100) / total as u128;
+            panel.push(self.columns(
+                &format!("대조 완료 {done}/{total}통"),
+                &format!("{percent}%"),
+            ));
+            panel.push(bar(&[done, 0, 0, total - done], self.width));
+            if self.width >= 48 && done < total {
+                task = format!("{}번째 메일 · {task}", done + 1);
+            }
+        } else {
+            panel.push(self.clip("대조할 메일 수 확인 중"));
+        }
+        if self.height >= 18 {
+            panel.push(String::new());
+        }
+        let frames = ["●··", "·●·", "··●", "·●·"];
+        let frame = frames
+            [(elapsed.as_millis() / PREVIEW_REFRESH.as_millis() % frames.len() as u128) as usize];
+        let task = format!("{} {task}", style(frame).cyan().bold());
+        let wait = match waiting.as_secs() {
+            0 => String::new(),
+            secs @ 1..=9 => style(format!("응답 대기 {secs}초")).dim().to_string(),
+            secs => style(format!("응답 대기 {secs}초")).yellow().to_string(),
+        };
+        if measure_text_width(&task) + measure_text_width(&wait) + 2 <= self.width {
+            panel.push(self.columns(&task, &wait));
+        } else {
+            panel.push(self.clip(&task));
+            if !wait.is_empty() {
+                panel.push(self.clip(&wait));
+            }
+        }
+        if self.height >= 14 {
+            panel.push(self.rule(false));
+        }
+        let footer = self.columns(
+            "메일 변경 없음",
+            &format!("{} 설정 종료", style("Ctrl+C").bold()),
+        );
+        let room = self.height.saturating_sub(1);
+        panel.truncate(room.saturating_sub(1));
+        panel.push(footer);
+        let mut lines = self.header(completed);
+        if lines.len() + panel.len() > room {
+            lines.clear();
+        }
+        lines.extend(panel);
+        lines
     }
 
     fn review_columns(
@@ -651,6 +757,7 @@ pub(crate) struct Screen<'a, W: Write> {
     out: &'a mut W,
     drawn: usize,
     cursor_visible: bool,
+    preview: Option<((usize, usize), Vec<String>)>,
 }
 
 impl<'a, W: Write> Screen<'a, W> {
@@ -659,10 +766,12 @@ impl<'a, W: Write> Screen<'a, W> {
             out,
             drawn: 0,
             cursor_visible: true,
+            preview: None,
         }
     }
 
     fn show(&mut self, layout: &Layout, lines: &[String], cursor_visible: bool) -> Result<()> {
+        self.preview = None;
         let up = self.drawn.min(layout.height.saturating_sub(1));
         let mut frame = if up > 0 {
             format!("\r\x1b[{up}A\x1b[J")
@@ -693,6 +802,40 @@ impl<'a, W: Write> Screen<'a, W> {
         let mut lines = layout.header(completed);
         lines.push(layout.clip(message));
         self.show(&layout, &lines, true)
+    }
+
+    pub(crate) fn preview_progress(
+        &mut self,
+        completed: &[&str],
+        progress: PreviewProgress,
+        elapsed: Duration,
+        waiting: Duration,
+    ) -> Result<()> {
+        let layout = Layout::terminal();
+        let lines = layout.preview_lines(completed, progress, elapsed, waiting);
+        let size = (layout.width, layout.height);
+        if let Some((previous_size, previous)) = &self.preview
+            && *previous_size == size
+            && previous.len() == lines.len()
+            && lines.len() < layout.height
+        {
+            // Keep the count and bar on screen while only the clock and activity change.
+            let mut edits = String::new();
+            for (index, (old, line)) in previous.iter().zip(&lines).enumerate() {
+                if old != line {
+                    let up = lines.len() - index;
+                    edits.push_str(&format!("\x1b[{up}A\r  {line}\x1b[K\r\x1b[{up}B"));
+                }
+            }
+            if !edits.is_empty() {
+                self.out.write_all(edits.as_bytes())?;
+                self.out.flush()?;
+            }
+        } else {
+            self.show(&layout, &lines, false)?;
+        }
+        self.preview = Some((size, lines));
+        Ok(())
     }
 
     pub(crate) fn clear(&mut self) -> Result<()> {
@@ -1113,6 +1256,46 @@ mod tests {
                     assert!(header[title].contains(results[i]));
                 }
             }
+        }
+    }
+
+    #[test]
+    fn trash_preview_shows_activity_before_a_total_and_keeps_the_completed_count_during_waits() {
+        let completed = ["5개 선택", "현재 안 읽은 메일"];
+        for (width, height) in [(76, 24), (35, 15), (30, 10)] {
+            let layout = Layout { width, height };
+            let seconds = Duration::from_secs;
+            let prep =
+                layout.preview_lines(&completed, PreviewProgress::START, seconds(0), seconds(0));
+            assert!(prep.iter().any(|l| l.contains("대조할 메일 수 확인 중")));
+            assert!(!prep.iter().any(|l| l.contains('%')));
+            let progress = PreviewProgress {
+                task: "네이버 원문 조회",
+                counts: Some((2, 131)),
+            };
+            let a = layout.preview_lines(&completed, progress, seconds(11), seconds(1));
+            let b = layout.preview_lines(
+                &completed,
+                progress,
+                Duration::from_millis(12_250),
+                seconds(2),
+            );
+            for frame in [&a, &b] {
+                let text = frame.join("\n");
+                assert!(text.contains("대조 완료 2/131통") && text.contains("1%"));
+                assert!(text.contains("네이버 원문 조회") && text.contains("Ctrl+C"));
+                assert!(
+                    frame.len() < height && frame.iter().all(|l| measure_text_width(l) <= width)
+                );
+            }
+            assert_eq!(
+                a.iter().find(|l| l.contains('░')),
+                b.iter().find(|l| l.contains('░'))
+            );
+            assert!(a.iter().any(|l| l.contains("●··")));
+            assert!(b.iter().any(|l| l.contains("·●·")));
+            assert!(a.iter().any(|l| l.contains("응답 대기 1초")));
+            assert!(b.iter().any(|l| l.contains("응답 대기 2초")));
         }
     }
 

@@ -178,6 +178,7 @@ struct FakeGmail {
     linked_labels: BTreeMap<String, String>,
     inventories: usize,
     restore_on_inventory: Option<(usize, String)>,
+    timeout_trash_header: Option<String>,
 }
 impl FakeGmail {
     fn existing(&mut self, id: &str, source: &[u8], seen: bool) {
@@ -190,6 +191,10 @@ impl FakeGmail {
 }
 impl Destination for FakeGmail {
     async fn trash_ids(&mut self, header: Option<&str>) -> Result<HashSet<String>> {
+        if header.is_some() && header == self.timeout_trash_header.as_deref() {
+            tokio::time::sleep(std::time::Duration::from_millis(1600)).await;
+            return Err(Error("network-timeout"));
+        }
         if header.is_none() {
             self.inventories += 1;
             if let Some((count, id)) = &self.restore_on_inventory
@@ -1478,6 +1483,27 @@ fn existing_trash_mail(r: &mut Rig, n: usize, seen: bool) -> String {
     r.gmail.mail.get_mut(&id).unwrap().trash = true;
     r.source.add("INBOX", original);
     id
+}
+
+#[tokio::test(start_paused = true)]
+async fn slow_trash_lookup_refreshes_the_screen_without_counting_an_unfinished_mail() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    for n in 1..=3 {
+        existing_trash_mail(&mut r, n, true);
+    }
+    r.gmail.timeout_trash_header = Some("<case-3@example.invalid>".into());
+    let (result, screen) = r.first_start("\n\nt3\n↓\nq").await;
+    assert_eq!(result, Err(Error("onboarding-cancelled")));
+    assert_eq!(screen.matches("대조 완료 2/3통").count(), 1);
+    assert!(screen.contains("경과 00:01"));
+    assert!(screen.contains("3번째 메일 · Gmail에서 같은 메일 검색 응답 대기 1초"));
+    assert!(screen.contains("미리보기 중단 · 2/3통 대조 완료"));
+    assert!(!screen.contains("대조 완료 3/3통"));
+    assert!(!screen.contains("기존 메일 변경 예상"));
+    assert_eq!(r.count("events", "1=1"), 0);
+    assert!(r.source.writes.is_empty());
+    assert_eq!(r.gmail.inserts, 0);
 }
 
 #[tokio::test]

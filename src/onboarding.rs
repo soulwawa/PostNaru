@@ -3,17 +3,19 @@ use crate::{
     engine,
     error::{Error, Result},
     gmail::Destination,
-    menu::{Choice, Page, ReviewRow, Screen, invalid_label_hint},
+    menu::{Choice, PREVIEW_REFRESH, Page, ReviewRow, Screen, invalid_label_hint},
     now,
     source::Source,
     state::State,
-    trash::{self, Policy},
+    trash::{self, Policy, PreviewProgress},
 };
 use console::Key;
 use std::{
+    cell::Cell,
     collections::BTreeSet,
     io::{self, Write},
 };
+use tokio::time::{self, Instant, MissedTickBehavior};
 
 fn choose_folders(
     read: &mut impl FnMut() -> io::Result<Key>,
@@ -300,29 +302,56 @@ async fn choose_trash<S: Source, D: Destination>(
                 }
                 _ => (),
             }
-            screen.status(completed, "Gmail 휴지통과 네이버 원본을 대조하고 있습니다…")?;
-            let result = trash::preview(source, dest, &draft, history, |i, n| {
-                screen.status(completed, &format!("기존 휴지통 메일 대조 · {i}/{n}통"))
-            })
-            .await;
+            let started = Instant::now();
+            let latest = Cell::new((PreviewProgress::START, started));
+            let result = {
+                let scan = trash::preview(source, dest, &draft, history, |progress| {
+                    latest.set((progress, Instant::now()));
+                });
+                tokio::pin!(scan);
+                let mut tick = time::interval(PREVIEW_REFRESH);
+                tick.set_missed_tick_behavior(MissedTickBehavior::Skip);
+                loop {
+                    tokio::select! {
+                        biased;
+                        result = &mut scan => break result,
+                        _ = tick.tick() => {
+                            let (progress, since) = latest.get();
+                            screen.preview_progress(completed, progress, started.elapsed(), since.elapsed())?;
+                        }
+                    }
+                }
+            };
+            let (last, _) = latest.get();
             let targets = match result {
                 Ok(targets) => targets,
                 Err(e) if !e.fatal() => {
-                    hint = format!("미리보기를 마치지 못했습니다. {}", e.progress_message());
+                    let count = last
+                        .counts
+                        .map(|(done, total)| format!(" · {done}/{total}통 대조 완료"))
+                        .unwrap_or_default();
+                    hint = format!(
+                        "{} 중 미리보기 중단{count}. {}",
+                        last.task,
+                        e.progress_message()
+                    );
                     continue;
                 }
                 Err(e) => return Err(e),
             };
             let n = targets.len();
             let title = format!("기존 메일 변경 예상 · {n}통");
+            let checked = last.counts.map_or(0, |(done, _)| done);
             let action = if draft.trash.policy == Policy::Move {
-                "네이버 휴지통으로 이동"
+                "휴지통으로 옮깁니다"
             } else {
-                "네이버에서 읽음으로 표시"
+                "읽음으로 표시합니다"
             };
-            let description = format!(
-                "{action} · 두 계정에서 확인된 메일만 포함합니다. 마지막 화면에서 시작해야 반영됩니다."
-            );
+            let description = if n == 0 {
+                format!("{checked}통을 대조했습니다. 선택한 조건으로 바뀔 네이버 메일이 없습니다.")
+            } else {
+                format!("{checked}통을 대조했습니다. 시작을 확정하면 네이버 원본 {n}통을 {action}.")
+            };
             if n == 0 {
                 if trash_choice(
                     read,

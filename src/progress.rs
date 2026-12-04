@@ -1,7 +1,7 @@
 use crate::{
     engine::{Report, Work},
     error::{Error, Result, UNKNOWN_EXCLUSION},
-    menu::{Layout, terminal_key},
+    menu::{Layout, bar, segment, terminal_key},
     now,
     state::QueueProgress,
 };
@@ -642,44 +642,6 @@ fn with_toolbar(layout: &Layout, mut lines: Vec<String>, footer: Vec<String>) ->
     }
     lines.extend(footer.into_iter().take(layout.height));
     lines
-}
-
-fn segment(index: usize, width: usize) -> String {
-    let mark = ["█", "▓", "▒", "░"][index].repeat(width);
-    match index {
-        0 => style(mark).cyan(),
-        1 => style(mark).blue(),
-        2 => style(mark).yellow(),
-        _ => style(mark).dim(),
-    }
-    .to_string()
-}
-
-fn bar(values: &[usize; 4], width: usize) -> String {
-    let total: u128 = values.iter().map(|&n| n as u128).sum();
-    if total == 0 {
-        return style("─".repeat(width)).dim().to_string();
-    }
-    // Reserve a cell for each non-empty group when it fits, even for a single mail.
-    let groups = values.iter().filter(|&&n| n > 0).count();
-    let mut remaining_groups = groups;
-    let mut sum = 0;
-    let mut used = 0;
-    let mut marks = String::new();
-    for (i, &n) in values.iter().enumerate() {
-        if n == 0 {
-            continue;
-        }
-        remaining_groups -= 1;
-        sum += n as u128;
-        let mut end = ((sum * width as u128 + total / 2) / total) as usize;
-        if width >= groups {
-            end = end.clamp(used + 1, width - remaining_groups);
-        }
-        marks.push_str(&segment(i, end - used));
-        used = end;
-    }
-    marks
 }
 
 pub struct Feed {

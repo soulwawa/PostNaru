@@ -252,20 +252,39 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                 term.clear_last_lines(1)?;
                 let mut out = std::io::stdout().lock();
                 let mut read = || term.read_key_raw();
-                if let Some(saved) = &edit {
-                    onboarding::configure(
-                        &mut source,
-                        &mut dest,
-                        &config,
-                        Some(saved),
-                        &mut read,
-                        &mut out,
-                    )
-                    .await?;
-                } else {
-                    onboarding::first_start(&mut source, &mut dest, &config, &mut read, &mut out)
-                        .await?;
-                }
+                let wizard = async {
+                    match &edit {
+                        Some(saved) => {
+                            onboarding::configure(
+                                &mut source,
+                                &mut dest,
+                                &config,
+                                Some(saved),
+                                &mut read,
+                                &mut out,
+                            )
+                            .await
+                        }
+                        None => {
+                            onboarding::first_start(
+                                &mut source,
+                                &mut dest,
+                                &config,
+                                &mut read,
+                                &mut out,
+                            )
+                            .await
+                        }
+                    }
+                };
+                tokio::select! {
+                    biased;
+                    signal = tokio::signal::ctrl_c() => {
+                        signal?;
+                        return Err(Error("onboarding-cancelled"));
+                    }
+                    result = wizard => result?,
+                };
                 println!("선택한 메일함, 시작점, Gmail 라벨과 휴지통 설정을 저장했습니다.");
             } else {
                 let state = State::for_activation(&config.state_dir, &config)?;
