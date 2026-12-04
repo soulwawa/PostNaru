@@ -255,6 +255,7 @@ async fn choose_trash<S: Source, D: Destination>(
     screen: &mut Screen<'_, impl Write>,
     completed: &[&str],
 ) -> Result<()> {
+    const FUTURE_ONLY: &str = "앞으로 휴지통으로 옮길 메일만";
     let mut draft = selected.clone();
     draft.trash.approved = None;
     let labels = Policy::ALL.map(Policy::label);
@@ -267,8 +268,8 @@ async fn choose_trash<S: Source, D: Destination>(
             read,
             screen,
             completed,
-            "Gmail 휴지통에 넣은 메일",
-            "같은 네이버 원본을 어떻게 처리할까요?",
+            "Gmail 휴지통으로 옮긴 메일",
+            "네이버 원본을 어떻게 처리할까요? 마지막에 ‘이 설정으로 시작’을 누르면 선택이 저장됩니다.",
             &labels,
             initial,
         )?
@@ -290,9 +291,9 @@ async fn choose_trash<S: Source, D: Destination>(
                 read,
                 screen,
                 completed,
-                "적용 범위",
+                "Gmail 휴지통 적용 범위",
                 &hint,
-                &["앞으로 버리는 메일만", "기존 휴지통 메일도 미리보기"],
+                &[FUTURE_ONLY, "기존 휴지통 메일도 미리보기"],
                 0,
             )? {
                 None => break,
@@ -359,7 +360,7 @@ async fn choose_trash<S: Source, D: Destination>(
                     completed,
                     &title,
                     &description,
-                    &["앞으로 버리는 메일만 적용", "범위 다시 선택"],
+                    &[FUTURE_ONLY, "범위 다시 선택"],
                     0,
                 )? == Some(0)
                 {
@@ -375,7 +376,7 @@ async fn choose_trash<S: Source, D: Destination>(
                 completed,
                 &title,
                 &description,
-                &["앞으로 버리는 메일만 적용", &apply],
+                &[FUTURE_ONLY, &apply],
                 0,
             )? {
                 Some(1) => draft.trash.approved = Some(targets),
@@ -466,7 +467,7 @@ pub fn choose_reconfigure(
         existing_read: (config.gmail_transport == GmailTransport::Imap)
             .then(|| state.sync_existing_read())
             .transpose()?,
-        trash: Policy::saved(state)?,
+        trash: Policy::saved_choice(state)?,
         history: state.queue_history(&folders)?,
     };
     let mut screen = Screen::new(out);

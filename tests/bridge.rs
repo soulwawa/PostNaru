@@ -900,10 +900,17 @@ async fn resume_menu_displays_effective_stored_choices_and_only_their_receipts()
         "{text}"
     );
     assert!(text.contains("첫 가져오기 범위 저장된 기록 없음"));
-    assert!(
-        text.contains("Gmail에서 버려도 네이버 원본은 원래 메일함에 두고 읽음 상태도 유지합니다.")
-    );
+    let keep = "Gmail 휴지통으로 옮기면 네이버 원본의 위치와 읽음 상태는 그대로입니다.";
+    let fallback = "저장된 휴지통 설정이 없어 기본값을 사용합니다.";
+    assert!(text.contains(keep) && text.contains(fallback));
+    assert!(text.contains("Gmail 휴지통 (기본값)"));
+    assert!(r.state.get("trash_policy").unwrap().is_none());
     assert!(text.contains("전체 2통"));
+
+    r.state.set("trash_policy", "keep").unwrap();
+    let (_, text) = menu(vec![Key::ArrowRight, Key::ArrowLeft, Key::Escape]);
+    assert!(text.contains(keep) && text.contains("Gmail 휴지통 (저장됨)"));
+    assert!(!text.contains(fallback));
 
     r.state.set("onboarding_folders", r#"["SNS"]"#).unwrap();
     r.state.set("onboarding_import", r#"{"count":17}"#).unwrap();
@@ -923,7 +930,8 @@ async fn resume_menu_displays_effective_stored_choices_and_only_their_receipts()
         "첫 가져오기 범위 최근 17통",
         "Gmail 라벨 MyMail",
         "이미 읽은 Gmail 메일 연결할 때 네이버에도 읽음 표시",
-        "Gmail에서 버리면 해당 네이버 원본도 네이버 휴지통으로 옮깁니다.",
+        "Gmail 휴지통으로 옮기면 네이버 원본도 네이버 휴지통으로 옮깁니다.",
+        "Gmail 휴지통 (저장됨)",
         "전체 1통",
         "자동 처리 제외 1통 · 처리 대기 0통",
         "1통 · Gmail 스팸함이나 휴지통에서 같은 메일 ID를 찾았습니다.",
@@ -933,6 +941,7 @@ async fn resume_menu_displays_effective_stored_choices_and_only_their_receipts()
         assert!(text.contains(expected), "{expected}: {text}");
     }
     assert!(!text.contains("받은메일함") && !text.contains("최근 90일"));
+    assert!(!text.contains(keep) && !text.contains(fallback));
     r.state.set_copy_label(&r.config, "").unwrap();
     let (result, text) = menu(vec![Key::Escape]);
     assert_eq!(result, Err(Error("onboarding-cancelled")));
@@ -1619,9 +1628,10 @@ async fn existing_131_require_preview_explicit_batch_consent_and_final_start() {
         UPDATE meta SET value='2' WHERE key='schema'",
         )
         .unwrap();
-    let (cancel, _) = r.wizard("\n\nt3\n↓\n↓\nq", true).await;
+    let (cancel, _) = r.wizard("\n\nt4\n↓\n↓\nq", true).await;
     assert_eq!(cancel, Err(Error("onboarding-cancelled")));
     assert_eq!(r.state.get("schema").unwrap().as_deref(), Some("2"));
+    assert!(r.state.get("trash_policy").unwrap().is_none());
     assert_eq!(r.count("events", "1=1"), 0);
     // Opting into future reads leaves every existing exclusion in place, also after restart.
     r.wizard("\n\nt3\n\n→\n", true).await.0.unwrap();
@@ -1635,8 +1645,12 @@ async fn existing_131_require_preview_explicit_batch_consent_and_final_start() {
     assert_eq!(r.count("copies", "stage='held'"), 131);
     assert_eq!(r.count("events", "action<>'read'"), 0);
     // The forecast is read-only. Even an explicit batch choice can still be cancelled.
-    let (cancel, screen) = r.wizard("\n\nt3\n↓\n↓\nq", true).await;
+    let (cancel, screen) = r.wizard("\n\nt4\n↓\n↓\nq", true).await;
     assert_eq!(cancel, Err(Error("onboarding-cancelled")));
+    assert_eq!(
+        r.state.get("trash_policy").unwrap().as_deref(),
+        Some("trash-read")
+    );
     assert!(screen.contains("기존 메일 변경 예상 · 131통"));
     assert!(screen.contains("기존 131통에도 적용"));
     assert!(screen.contains("이번에 처리할 메일 합계 131통"));

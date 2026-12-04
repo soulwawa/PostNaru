@@ -25,7 +25,7 @@ impl Policy {
         match self {
             Self::Keep => "그대로 두기 (기본)",
             Self::IfRead => "Gmail에서 읽었을 때만 읽음으로 표시",
-            Self::MarkRead => "버리면 읽음으로 표시",
+            Self::MarkRead => "네이버에서 항상 읽음으로 표시",
             Self::Move => "네이버도 휴지통으로 이동",
         }
     }
@@ -47,16 +47,14 @@ impl Policy {
     }
     pub(crate) fn description(self) -> &'static str {
         match self {
-            Self::Keep => {
-                "Gmail에서 버려도 네이버 원본은 원래 메일함에 두고 읽음 상태도 유지합니다."
-            }
+            Self::Keep => "Gmail 휴지통으로 옮기면 네이버 원본의 위치와 읽음 상태는 그대로입니다.",
             Self::IfRead => {
-                "Gmail에서 버린 메일을 읽었을 때만 네이버 원본에도 읽음으로 표시합니다."
+                "Gmail 휴지통의 메일이 읽음 상태일 때만 네이버 원본을 읽음으로 표시합니다."
             }
             Self::MarkRead => {
-                "Gmail에서 버리면 읽었는지와 관계없이 네이버 원본에 읽음으로 표시합니다."
+                "Gmail 휴지통으로 옮기면 읽음 여부와 관계없이 네이버 원본을 읽음으로 표시합니다."
             }
-            Self::Move => "Gmail에서 버리면 해당 네이버 원본도 네이버 휴지통으로 옮깁니다.",
+            Self::Move => "Gmail 휴지통으로 옮기면 네이버 원본도 네이버 휴지통으로 옮깁니다.",
         }
     }
     pub(crate) fn parse(key: &str) -> Result<Self> {
@@ -65,8 +63,15 @@ impl Policy {
             .find(|p| p.key() == key)
             .ok_or(Error("state-corrupt"))
     }
+    pub(crate) fn saved_choice(state: &State) -> Result<Option<Self>> {
+        state
+            .get("trash_policy")?
+            .as_deref()
+            .map(Self::parse)
+            .transpose()
+    }
     pub(crate) fn saved(state: &State) -> Result<Self> {
-        Self::parse(state.get("trash_policy")?.as_deref().unwrap_or("keep"))
+        Ok(Self::saved_choice(state)?.unwrap_or_default())
     }
     pub(crate) fn applies(self, gmail_seen: bool) -> bool {
         match self {

@@ -177,7 +177,7 @@ pub(crate) struct ResumeOverview {
     pub range: String,
     pub label: Option<String>,
     pub existing_read: Option<bool>,
-    pub trash: crate::trash::Policy,
+    pub trash: Option<crate::trash::Policy>,
     pub history: QueueHistory,
 }
 
@@ -548,7 +548,10 @@ impl Layout {
             ),
             None => "가져온 메일은 별도 라벨 없이 Gmail 받은편지함에 표시합니다.".into(),
         });
-        plan.push(saved.trash.description().into());
+        plan.push(saved.trash.unwrap_or_default().description().into());
+        if saved.trash.is_none() {
+            plan.push("↳ 저장된 휴지통 설정이 없어 기본값을 사용합니다.".into());
+        }
         [previous, plan]
     }
 
@@ -640,7 +643,12 @@ impl Layout {
                 },
             ));
         }
-        fields.push(("Gmail에서 버린 메일", saved.trash.description()));
+        let trash_field = if saved.trash.is_some() {
+            "Gmail 휴지통 (저장됨)"
+        } else {
+            "Gmail 휴지통 (기본값)"
+        };
+        fields.push((trash_field, saved.trash.unwrap_or_default().description()));
         let mut lines = Vec::new();
         for (name, value) in fields {
             self.saved_field(&mut lines, name, value);
@@ -1566,7 +1574,7 @@ mod tests {
             range: "최근 3일".into(),
             label: Some("Personal".into()),
             existing_read: Some(true),
-            trash: crate::trash::Policy::Keep,
+            trash: None,
             history: QueueHistory {
                 counts: crate::state::QueueProgress {
                     completed: 76,
@@ -1610,7 +1618,8 @@ mod tests {
                 "이어서 처리할 메일은 없습니다",
                 "지난 확인 이후 도착한 메일",
                 "‘Personal’ 라벨을 붙입니다",
-                "읽음 상태도 유지합니다",
+                "읽음 상태는 그대로입니다",
+                "저장된 휴지통 설정이 없어",
             ] {
                 assert!(summary.contains(phrase), "{phrase}: {summary}");
             }
