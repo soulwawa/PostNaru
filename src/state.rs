@@ -1,5 +1,5 @@
 use crate::{
-    config::{Config, private_write_new},
+    config::{Config, InitialImport, private_write_new},
     error::{Error, Result, exclusion_reason},
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
@@ -459,6 +459,11 @@ impl State {
     pub(crate) fn save_folder_selection(&self, names: &[String]) -> Result<()> {
         let names = serde_json::to_string(names).map_err(|_| Error("state-corrupt"))?;
         self.set("onboarding_folders", &names)
+    }
+    pub(crate) fn saved_import(&self) -> Result<Option<InitialImport>> {
+        self.get("onboarding_import")?
+            .map(|s| serde_json::from_str(&s).map_err(|_| Error("state-corrupt")))
+            .transpose()
     }
     pub(crate) fn start_folder(
         &self,

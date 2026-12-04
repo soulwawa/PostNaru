@@ -3,7 +3,7 @@ use crate::{
     engine,
     error::{Error, Result},
     gmail::Destination,
-    menu::{Choice, PREVIEW_REFRESH, Page, ReviewRow, Screen, invalid_label_hint},
+    menu::{Choice, PREVIEW_REFRESH, Page, ResumeOverview, ReviewRow, Screen, invalid_label_hint},
     now,
     source::Source,
     state::State,
@@ -441,20 +441,60 @@ pub fn choose_reconfigure(
     read: &mut impl FnMut() -> io::Result<Key>,
     out: &mut impl Write,
 ) -> Result<bool> {
-    let folders = state
-        .confirmed_folders()?
-        .unwrap_or_else(|| config.folders.clone());
-    let progress = state.queue_progress(&folders)?.to_string();
+    let confirmed = state.confirmed_folders()?;
+    let auto = confirmed.is_none()
+        && config.smart_folders
+        && state.get("smart_folders")?.as_deref() == Some("1");
+    let folders = match confirmed {
+        Some(names) => names,
+        None => engine::known_folders(state, config)?,
+    };
+    let names: Vec<_> = folders
+        .iter()
+        .map(|name| config.display_folder(name))
+        .collect();
+    let mut scope = format!("{}개 · {}", names.len(), names.join(" · "));
+    if auto {
+        scope.push_str(" (스마트 메일함 자동 확인)");
+    }
+    let range = match state.saved_import()? {
+        Some(InitialImport::Unread) => "설정 당시 안 읽은 메일".into(),
+        Some(range) => range.description()?,
+        None => "저장된 기록 없음".into(),
+    };
+    let label = state.copy_label(config)?;
+    let mut settings = vec![
+        ("네이버 메일함", scope),
+        ("첫 가져오기 범위", range),
+        (
+            "Gmail 라벨",
+            if label.is_empty() {
+                "사용 안 함".into()
+            } else {
+                label
+            },
+        ),
+    ];
+    if config.gmail_transport == GmailTransport::Imap {
+        let read = if state.sync_existing_read()? {
+            "연결할 때 네이버에도 읽음 표시"
+        } else {
+            "연결할 때 네이버 읽음 상태 유지"
+        };
+        settings.push(("기존 Gmail 읽음", read.into()));
+    }
+    settings.push((
+        "Gmail 휴지통 → 네이버",
+        Policy::saved(state)?.label().into(),
+    ));
+    let (counts, reasons) = state.queue_progress_with_reasons(&folders)?;
+    let saved = ResumeOverview {
+        settings,
+        counts,
+        reasons,
+    };
     let mut screen = Screen::new(out);
-    let choice = screen.pick(
-        read,
-        &[],
-        &mut Page::Resume {
-            progress: &progress,
-        },
-        0,
-        "",
-    )?;
+    let choice = screen.pick(read, &[], &mut Page::Resume(&saved), 0, "")?;
     screen.clear()?;
     match choice {
         Choice::Focused(0) => Ok(false),
@@ -497,9 +537,8 @@ pub async fn configure<S: Source, D: Destination>(
         selected.trash.policy = Policy::saved(state)?;
         selected.sync_existing_read = state.sync_existing_read()?;
         selected.gmail_label_override = Some(state.copy_label(config)?);
-        if let Some(saved) = state.get("onboarding_import")? {
-            selected.initial_import =
-                serde_json::from_str(&saved).map_err(|_| Error("state-corrupt"))?;
+        if let Some(saved) = state.saved_import()? {
+            selected.initial_import = saved;
         }
         if let Some(saved) = state.confirmed_folders()? {
             for name in &saved {

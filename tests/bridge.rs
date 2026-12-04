@@ -861,6 +861,78 @@ async fn unchanged_retry_count_still_requires_the_same_uids_and_original_content
 }
 
 #[tokio::test]
+async fn resume_menu_displays_effective_stored_choices_and_only_their_receipts() {
+    use console::Key;
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.smart_folders = true;
+    r.source.add("SNS", mail(false, START));
+    r.activate(START + 1).await.unwrap();
+    r.state
+        .enqueue_initial("SNS", 1, 1, START, START + 1)
+        .unwrap();
+    r.state.db.execute("UPDATE copies SET stage='held',error='existing-mail-in-spam-or-trash' WHERE folder='SNS'", []).unwrap();
+    r.state
+        .enqueue_initial("INBOX", 1, 1, START, START + 1)
+        .unwrap();
+    r.config.initial_import = InitialImport::Days(90);
+    let menu = |keys: Vec<Key>| {
+        let state = State::open(&r.config.state_dir, &r.config, true).unwrap();
+        let mut keys = keys.into_iter();
+        let mut out = Vec::new();
+        let result = postnaru::onboarding::choose_reconfigure(
+            &state,
+            &r.config,
+            &mut || Ok(keys.next().expect("unexpected menu read")),
+            &mut out,
+        );
+        let screen = String::from_utf8(out).unwrap();
+        let screen = console::strip_ansi_codes(&screen)
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ");
+        (result, screen)
+    };
+    // Pre-wizard installs may have tracked smart folders but never recorded a first-import range.
+    let (result, text) = menu(vec![Key::Enter]);
+    assert_eq!(result, Ok(false));
+    assert!(
+        text.contains("받은메일함 · SNS (스마트 메일함 자동 확인)"),
+        "{text}"
+    );
+    assert!(text.contains("첫 가져오기 범위 저장된 기록 없음"));
+    assert!(text.contains("Gmail 휴지통 → 네이버 그대로 두기 (기본)"));
+    assert!(text.contains("전체 2통"));
+
+    r.state.set("onboarding_folders", r#"["SNS"]"#).unwrap();
+    r.state.set("onboarding_import", r#"{"count":17}"#).unwrap();
+    r.state.set_copy_label(&r.config, "MyMail").unwrap();
+    r.state.set("sync_existing_read", "1").unwrap();
+    r.state.set("trash_policy", "trash-move").unwrap();
+    let (result, text) = menu(vec![Key::ArrowDown, Key::Enter]);
+    assert_eq!(result, Ok(true));
+    for expected in [
+        "네이버 메일함 1개 · SNS",
+        "첫 가져오기 범위 최근 17통",
+        "Gmail 라벨 MyMail",
+        "기존 Gmail 읽음 연결할 때 네이버에도 읽음 표시",
+        "Gmail 휴지통 → 네이버 네이버도 휴지통으로 이동",
+        "전체 1통",
+        "자동 처리 제외 1통 · 처리 대기 0통",
+        "1통 · Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견",
+        "지금 설정으로 바로 연동",
+        "예상 통수 확인 후 시작 결정",
+    ] {
+        assert!(text.contains(expected), "{expected}: {text}");
+    }
+    assert!(!text.contains("받은메일함") && !text.contains("최근 90일"));
+    r.state.set_copy_label(&r.config, "").unwrap();
+    let (result, text) = menu(vec![Key::Escape]);
+    assert_eq!(result, Err(Error("onboarding-cancelled")));
+    assert!(text.contains("Gmail 라벨 사용 안 함"));
+    assert_eq!(r.count("copies", "stage='held'"), 1);
+}
+
+#[tokio::test]
 async fn arrows_choose_mailboxes_edit_the_range_and_require_enter_to_start() {
     let mut r = Rig::inactive();
     r.config.smart_folders = true;

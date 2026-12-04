@@ -1,10 +1,12 @@
 use crate::{
     config::{Config, GmailTransport},
     error::{Error, Result},
+    state::QueueProgress,
     trash::PreviewProgress,
 };
 use console::{Alignment, Key, Term, measure_text_width, pad_str, style, truncate_str};
 use std::{
+    collections::BTreeMap,
     io::{self, Write},
     time::Duration,
 };
@@ -170,10 +172,14 @@ impl LabelField {
     }
 }
 
+pub(crate) struct ResumeOverview {
+    pub settings: Vec<(&'static str, String)>,
+    pub counts: QueueProgress,
+    pub reasons: BTreeMap<String, usize>,
+}
+
 pub(crate) enum Page<'a> {
-    Resume {
-        progress: &'a str,
-    },
+    Resume(&'a ResumeOverview),
     Folders {
         counts: Counts<'a>,
         checks: &'a mut [bool],
@@ -241,7 +247,15 @@ pub(crate) fn bar(values: &[usize; 4], width: usize) -> String {
 
 impl Layout {
     pub(crate) fn terminal() -> Self {
-        let (rows, cols) = Term::stdout().size_checked().unwrap_or((24, 80));
+        let (rows, cols) = Term::stdout()
+            .size_checked()
+            .or_else(|| {
+                let size = std::env::var("POSTNARU_TERM_SIZE").ok()?;
+                let mut dims = size.split_whitespace();
+                Some((dims.next()?.parse().ok()?, dims.next()?.parse().ok()?))
+                    .filter(|&(rows, cols)| rows > 0 && cols > 0)
+            })
+            .unwrap_or((24, 80));
         Self {
             width: usize::from(cols).saturating_sub(3).min(76),
             height: usize::from(rows),
@@ -439,6 +453,113 @@ impl Layout {
         }
         lines.push(self.rule(false));
         lines.extend(keys);
+    }
+
+    fn saved_field(&self, lines: &mut Vec<String>, name: &str, mut value: &str) {
+        let indent = if self.width >= 48 { 24 } else { 2 };
+        let mut prefix = if self.width >= 48 {
+            style(pad_str(name, indent, Alignment::Left, None))
+                .dim()
+                .to_string()
+        } else {
+            lines.push(style(self.clip(name)).dim().to_string());
+            "  ".into()
+        };
+        let continuation = " ".repeat(indent);
+        let width = self.width.saturating_sub(indent).max(2);
+        loop {
+            let fit = truncate_str(value, width, "");
+            if fit.len() == value.len() {
+                lines.push(self.clip(&format!("{prefix}{value}")));
+                break;
+            }
+            let end = fit.rfind(' ').filter(|&i| i > 0).unwrap_or(fit.len());
+            lines.push(self.clip(&format!("{prefix}{}", &value[..end])));
+            value = value[end..].trim_start();
+            prefix.clone_from(&continuation);
+        }
+    }
+
+    fn resume(
+        &self,
+        lines: &mut Vec<String>,
+        saved: &ResumeOverview,
+        focus: usize,
+        offset: &mut usize,
+    ) -> usize {
+        if self.height >= 16 {
+            lines.push(self.rule(true));
+        }
+        lines.push(style(self.clip("저장된 연동 설정")).bold().to_string());
+        let mut details = Vec::new();
+        for (name, value) in &saved.settings {
+            self.saved_field(&mut details, name, value);
+        }
+        let counts = saved.counts;
+        let total = counts.completed + counts.retrying + counts.held + counts.waiting;
+        details.push(self.rule(false));
+        details.push(self.columns(
+            &style("지난 처리 결과").bold().to_string(),
+            &format!("전체 {total}통"),
+        ));
+        details.extend(self.wrap(counts.to_string().split(" · "), " · "));
+        if counts.held > 0 {
+            details.extend(
+                self.wrap(
+                    "자동 제외 사유 · 이어서 시작해도 다시 가져오지 않습니다.".split_whitespace(),
+                    " ",
+                )
+                .into_iter()
+                .map(|s| style(s).yellow().to_string()),
+            );
+            for (reason, n) in &saved.reasons {
+                details.extend(self.wrap(format!("{n}통 · {reason}").split_whitespace(), " "));
+            }
+        }
+
+        let mut footer = Vec::new();
+        if self.height >= 16 {
+            footer.push(self.rule(false));
+        }
+        let actions = [
+            ("이어서 시작", "지금 설정으로 바로 연동", "바로 연동"),
+            ("설정 다시 선택", "예상 통수 확인 후 시작 결정", "미리보기"),
+            ("취소", "연동 없이 닫기", "닫기"),
+        ];
+        self.options(
+            &mut footer,
+            actions.len(),
+            focus,
+            &["↑↓ 이동", "Enter 선택", "Esc/Q 취소"],
+            |i| {
+                let (action, effect, short) = actions[i];
+                (
+                    action.into(),
+                    if self.width >= 48 { effect } else { short }.into(),
+                )
+            },
+        );
+        let room = self.height.saturating_sub(lines.len() + footer.len() + 1);
+        let pages = details.len() > room;
+        let size = room.saturating_sub(usize::from(pages)).max(1);
+        // Keep the actions visible while long folder lists and small terminals page the details.
+        let last_page = (details.len() - 1) / size;
+        let page = (*offset / size).min(last_page);
+        *offset = page * size;
+        lines.extend(details.into_iter().skip(*offset).take(size));
+        if pages {
+            lines.push(
+                style(self.clip(&format!(
+                    "정보 {}/{}   [ 이전   ] 다음",
+                    page + 1,
+                    last_page + 1
+                )))
+                .cyan()
+                .to_string(),
+            );
+        }
+        lines.extend(footer);
+        size
     }
 
     fn preview_lines(
@@ -903,7 +1024,7 @@ impl<'a, W: Write> Screen<'a, W> {
         mut notice: &str,
     ) -> Result<Choice> {
         let count = match page {
-            Page::Resume { .. } => 3,
+            Page::Resume(_) => 3,
             Page::Folders { counts, .. } => counts.len(),
             Page::Range { .. } => RANGES.len() + 1,
             Page::Review { .. } => ACTIONS.len() + 1,
@@ -919,7 +1040,7 @@ impl<'a, W: Write> Screen<'a, W> {
         let initial_notice = notice;
         loop {
             let layout = Layout::terminal();
-            let mut lines = if matches!(page, Page::Resume { .. }) {
+            let mut lines = if matches!(page, Page::Resume(_)) {
                 layout.brand()
             } else {
                 layout.header(completed)
@@ -929,26 +1050,8 @@ impl<'a, W: Write> Screen<'a, W> {
             }
             let mut page_size = 1;
             match page {
-                Page::Resume { progress } => {
-                    lines.push(layout.rule(true));
-                    lines.push(style("저장된 연동 설정").bold().to_string());
-                    lines.extend(layout.wrap(progress.split(" · "), " · "));
-                    layout.options(
-                        &mut lines,
-                        count,
-                        focus,
-                        &["↑↓ 이동", "Enter 결정", "Esc/Q 취소"],
-                        |i| {
-                            (
-                                ["이어서 시작", "설정 다시 선택", "취소"][i].into(),
-                                if i == 1 {
-                                    "메일함·라벨·휴지통".into()
-                                } else {
-                                    String::new()
-                                },
-                            )
-                        },
-                    );
+                Page::Resume(saved) => {
+                    page_size = layout.resume(&mut lines, saved, focus, &mut offset)
                 }
                 Page::Folders { counts, checks } => {
                     let selected = checks.iter().filter(|v| **v).count();
@@ -1163,10 +1266,14 @@ impl<'a, W: Write> Screen<'a, W> {
                 Key::Char('t' | 'T') if matches!(page, Page::Review { .. }) => {
                     return Ok(Choice::Focused(4));
                 }
-                Key::PageDown | Key::Char(']') if matches!(page, Page::Review { .. }) => {
+                Key::PageDown | Key::Char(']')
+                    if matches!(page, Page::Review { .. } | Page::Resume(_)) =>
+                {
                     offset = offset.saturating_add(page_size)
                 }
-                Key::PageUp | Key::Char('[') if matches!(page, Page::Review { .. }) => {
+                Key::PageUp | Key::Char('[')
+                    if matches!(page, Page::Review { .. } | Page::Resume(_)) =>
+                {
                     offset = offset.saturating_sub(page_size)
                 }
                 Key::Enter => {
@@ -1178,7 +1285,7 @@ impl<'a, W: Write> Screen<'a, W> {
                 }
                 Key::Char(c) if !c.is_control() && !c.is_whitespace() => {
                     let prompt = match page {
-                        Page::Resume { .. } => continue,
+                        Page::Resume(_) => continue,
                         Page::Folders { counts, checks } => {
                             format!("직접 입력 · {}", folder_totals(counts, checks).join(" · "))
                         }
@@ -1257,6 +1364,50 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn saved_settings_page_preserves_long_names_and_keeps_actions_visible_on_a_small_terminal() {
+        let layout = Layout {
+            width: 34,
+            height: 13,
+        };
+        let long_name = "연동할메일".repeat(10);
+        let saved = ResumeOverview {
+            settings: vec![
+                ("네이버 메일함", long_name.clone()),
+                ("Gmail 라벨", "Personal".into()),
+            ],
+            counts: QueueProgress {
+                held: 2,
+                ..Default::default()
+            },
+            reasons: [("Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견".into(), 2)].into(),
+        };
+        let mut offset = 0;
+        let mut all = String::new();
+        loop {
+            let mut frame = layout.brand();
+            let size = layout.resume(&mut frame, &saved, 1, &mut offset);
+            assert!(
+                frame.len() < layout.height
+                    && frame.iter().all(|l| measure_text_width(l) <= layout.width)
+            );
+            let text = frame.join("\n");
+            assert!(text.contains("› 설정 다시 선택") && text.contains("Esc/Q"));
+            let marker = frame.iter().position(|l| l.contains("[ 이전")).unwrap();
+            all.push_str(&frame[1..marker].join("").replace(' ', ""));
+            let current = offset;
+            offset += size;
+            let mut next = layout.brand();
+            layout.resume(&mut next, &saved, 1, &mut offset);
+            if current == offset {
+                break;
+            }
+        }
+        assert!(
+            all.contains(&long_name) && all.contains("Personal") && all.contains("같은메일ID발견")
+        );
     }
 
     #[test]

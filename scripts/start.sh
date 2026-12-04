@@ -19,6 +19,9 @@ if [ -z "$running" ]; then
   set --
   if [ ! -t 0 ] || [ ! -t 1 ]; then
     set -- -T
+  elif terminal_size=$(stty size 2>/dev/null); then
+    # Compose may attach its TTY after the saved settings are already on screen.
+    set -- -e "POSTNARU_TERM_SIZE=$terminal_size"
   fi
   docker compose run "$@" --rm --build --no-deps bridge activate --if-needed --interactive
   POSTNARU_RESTART=unless-stopped docker compose --profile live up -d bridge

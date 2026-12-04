@@ -137,6 +137,19 @@ pub async fn selected_folders<S: Source>(source: &mut S, config: &Config) -> Res
     Ok(names)
 }
 
+/// Configured folders plus smart mailboxes already tracked on older installations.
+pub(crate) fn known_folders(state: &State, config: &Config) -> Result<Vec<String>> {
+    let mut names = config.folders.clone();
+    if config.smart_folders {
+        for name in SMART_FOLDERS.map(mailbox_name) {
+            if !names.contains(&name) && state.folder(&name)?.is_some() {
+                names.push(name);
+            }
+        }
+    }
+    Ok(names)
+}
+
 pub struct FolderPreview {
     pub name: String,
     pub snapshot: Snapshot,
@@ -522,16 +535,7 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
     } else if auto {
         selected_folders(source, config).await?
     } else {
-        let mut names = config.folders.clone();
-        // Upgraded volumes keep their saved scope until an operator explicitly adds a folder.
-        if config.smart_folders {
-            for name in SMART_FOLDERS.map(mailbox_name) {
-                if !names.contains(&name) && state.folder(&name)?.is_some() {
-                    names.push(name);
-                }
-            }
-        }
-        names
+        known_folders(state, config)?
     };
     progress(state, CycleUpdate::Queue(&names, None))?;
     progress(state, CycleUpdate::Working(Work::Account))?;
