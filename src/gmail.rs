@@ -32,6 +32,8 @@ pub struct Credentials {
 pub struct Message {
     pub id: String,
     pub seen: bool,
+    /// Gmail system label from the server, never a message header.
+    pub sent: bool,
     pub trash: bool,
     pub deleted: bool,
     /// Set by IMAP reconciliation when the saved delivery label is still missing.
@@ -40,9 +42,21 @@ pub struct Message {
 }
 
 impl Message {
+    pub(crate) fn matches_source(&self, source: &[u8]) -> bool {
+        self.raw.as_deref().is_some_and(|raw| {
+            matches_original(raw, source) || (self.sent && crate::gmail_sent::matches(raw, source))
+        })
+    }
     pub(crate) fn discarded(&self) -> bool {
         self.trash || self.deleted
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum OriginalLocation {
+    Historical,
+    SentInbox,
+    SentTrash,
 }
 
 pub trait Destination {
@@ -60,7 +74,11 @@ pub trait Destination {
         Err(Error("copy-label-unverified"))
     }
     /// Read-only lookup of an existing, unmarked historical message.
-    async fn find_original(&mut self, _source: &[u8]) -> Result<Option<Message>> {
+    async fn find_original(
+        &mut self,
+        _source: &[u8],
+        _location: OriginalLocation,
+    ) -> Result<Option<Message>> {
         Ok(None)
     }
     /// Recheck the reserved Gmail ID and original before applying its saved label.
@@ -69,6 +87,7 @@ pub trait Destination {
         _id: &str,
         _source: &[u8],
         _label: Option<&str>,
+        _sent_inbox: bool,
     ) -> Result<()> {
         Err(Error("original-link-unsupported"))
     }
@@ -131,10 +150,14 @@ impl Destination for Backend {
             Self::Imap(g) => g.reconcile(job, label).await,
         }
     }
-    async fn find_original(&mut self, source: &[u8]) -> Result<Option<Message>> {
+    async fn find_original(
+        &mut self,
+        source: &[u8],
+        location: OriginalLocation,
+    ) -> Result<Option<Message>> {
         match self {
-            Self::Api(g) => g.find_original(source).await,
-            Self::Imap(g) => g.find_original(source).await,
+            Self::Api(g) => g.find_original(source, location).await,
+            Self::Imap(g) => g.find_original(source, location).await,
         }
     }
     async fn complete_copy_label(&mut self, job: &Job, label: &str) -> Result<()> {
@@ -143,10 +166,16 @@ impl Destination for Backend {
             Self::Imap(g) => g.complete_copy_label(job, label).await,
         }
     }
-    async fn label_original(&mut self, id: &str, source: &[u8], label: Option<&str>) -> Result<()> {
+    async fn label_original(
+        &mut self,
+        id: &str,
+        source: &[u8],
+        label: Option<&str>,
+        sent_inbox: bool,
+    ) -> Result<()> {
         match self {
-            Self::Api(g) => g.label_original(id, source, label).await,
-            Self::Imap(g) => g.label_original(id, source, label).await,
+            Self::Api(g) => g.label_original(id, source, label, sent_inbox).await,
+            Self::Imap(g) => g.label_original(id, source, label, sent_inbox).await,
         }
     }
 }
@@ -245,6 +274,22 @@ pub(crate) fn original_message_id(raw: &[u8]) -> Option<&str> {
 
 pub(crate) const MAX_TRACE_BYTES: usize = 64 * 1024;
 
+pub(crate) const TRACE_FIELDS: &[&[u8]] = &[
+    b"Delivered-To",
+    b"Received",
+    b"X-Received",
+    b"Return-Path",
+    b"Received-SPF",
+    b"Authentication-Results",
+    b"ARC-Seal",
+    b"ARC-Message-Signature",
+    b"ARC-Authentication-Results",
+    b"X-Forwarded-Encrypted",
+    b"X-Forwarded-To",
+    b"X-Forwarded-For",
+    b"X-Google-Smtp-Source",
+];
+
 /// Delivery headers and one prior PostNaru marker may precede the exact Naver bytes.
 pub(crate) fn matches_original(gmail: &[u8], source: &[u8]) -> bool {
     let Some(prefix) = gmail.strip_suffix(source) else {
@@ -253,21 +298,6 @@ pub(crate) fn matches_original(gmail: &[u8], source: &[u8]) -> bool {
     if prefix.is_empty() {
         return true;
     }
-    const TRACE_FIELDS: &[&[u8]] = &[
-        b"Delivered-To",
-        b"Received",
-        b"X-Received",
-        b"Return-Path",
-        b"Received-SPF",
-        b"Authentication-Results",
-        b"ARC-Seal",
-        b"ARC-Message-Signature",
-        b"ARC-Authentication-Results",
-        b"X-Forwarded-Encrypted",
-        b"X-Forwarded-To",
-        b"X-Forwarded-For",
-        b"X-Google-Smtp-Source",
-    ];
     if prefix.len() > MAX_TRACE_BYTES || !prefix.ends_with(b"\r\n") {
         return false;
     }
@@ -445,6 +475,7 @@ impl Gmail {
                 .as_str()
                 .ok_or(Error("invalid-api-response"))?
                 .into(),
+            sent: labels.iter().any(|x| x == "SENT"),
             seen: !labels.iter().any(|x| x == "UNREAD"),
             trash: labels.iter().any(|x| x == "TRASH"),
             deleted: false,

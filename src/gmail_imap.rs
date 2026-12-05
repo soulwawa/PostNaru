@@ -2,7 +2,7 @@ use crate::{
     config::{Config, app_password, valid_imap_label},
     error::{Error, Result},
     gmail::{
-        Destination, MAX_TRACE_BYTES, Message, has_operation, matches_original,
+        Destination, MAX_TRACE_BYTES, Message, OriginalLocation, has_operation,
         original_message_id, owned,
     },
     hash,
@@ -284,7 +284,7 @@ struct Fetched {
 async fn fetch_fields<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
     uid: u32,
-    expected_size: Option<usize>,
+    expected_size: Option<(usize, usize)>,
     in_trash: bool,
 ) -> Result<Option<(Fetched, Option<usize>)>> {
     let field = if expected_size.is_some() {
@@ -326,10 +326,28 @@ async fn fetch_fields<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
             .filter(|n| *n != 0)
             .ok_or(Error("gmail-imap-id-missing"))?;
         let flags = flags.ok_or(Error("imap-missing-flags"))?;
-        let labels = labels.ok_or(Error("gmail-imap-labels-missing"))?;
-        let raw = if let Some(expected) = expected_size {
+        // imap-proto keeps the escaped backslash in Gmail's quoted system labels.
+        let labels: Vec<String> = labels
+            .ok_or(Error("gmail-imap-labels-missing"))?
+            .iter()
+            .map(|l| {
+                let value = l.as_ref();
+                if value.starts_with(r"\\") {
+                    &value[1..]
+                } else {
+                    value
+                }
+                .to_owned()
+            })
+            .collect();
+        let sent = labels.iter().any(|l| l.eq_ignore_ascii_case(r"\Sent"));
+        let raw = if let Some((expected, max)) = expected_size {
             let bytes = body.ok_or(Error("imap-missing-body"))?;
-            if bytes.len() != expected {
+            // Gmail Sent can advertise a smaller RFC822.SIZE than the complete BODY[] literal.
+            if bytes.len() > max {
+                return Err(Error("message-too-large"));
+            }
+            if bytes.len() < expected || (bytes.len() != expected && !sent) {
                 return Err(Error("incomplete-destination-body"));
             }
             Some(bytes.to_vec())
@@ -340,13 +358,14 @@ async fn fetch_fields<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
             Fetched {
                 message: Message {
                     id: format!("{number:x}"),
+                    sent,
                     missing_label: false,
                     seen: flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen")),
                     deleted: flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")),
                     trash: in_trash || labels.iter().any(|l| l.eq_ignore_ascii_case("\\Trash")),
                     raw,
                 },
-                labels: labels.iter().map(ToString::to_string).collect(),
+                labels,
             },
             size,
         ));
@@ -373,7 +392,7 @@ async fn fetch_uid<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     if size > max {
         return Err(Error("message-too-large"));
     }
-    let (fetched, _) = fetch_fields(s, uid, Some(size), in_trash)
+    let (fetched, _) = fetch_fields(s, uid, Some((size, max)), in_trash)
         .await?
         .ok_or(Error("copy-verification-missing"))?;
     if fetched.message.id != metadata.message.id {
@@ -671,12 +690,7 @@ fn verify_original(fetched: &Fetched, source: &[u8]) -> Result<()> {
     {
         return Err(Error("existing-mail-in-spam-or-trash"));
     }
-    if !fetched
-        .message
-        .raw
-        .as_deref()
-        .is_some_and(|raw| matches_original(raw, source))
-    {
+    if !fetched.message.matches_source(source) {
         return Err(Error("existing-original-mismatch"));
     }
     Ok(())
@@ -686,6 +700,7 @@ async fn find_original<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
     source: &[u8],
     message_id: &str,
+    location: OriginalLocation,
 ) -> Result<Option<Message>> {
     let escaped = message_id.replace('\\', "\\\\").replace('"', "\\\"");
     let criteria = format!("HEADER Message-ID \"{escaped}\"");
@@ -698,13 +713,53 @@ async fn find_original<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
             [uid] => *uid,
             _ => return Err(Error("existing-multiple-matches")),
         };
-        if kind != NameAttribute::All {
-            return Err(Error("existing-mail-in-spam-or-trash"));
+        let expected_folder = if location == OriginalLocation::SentTrash {
+            NameAttribute::Trash
+        } else {
+            NameAttribute::All
+        };
+        if kind != expected_folder {
+            return Err(if location == OriginalLocation::Historical {
+                Error("existing-mail-in-spam-or-trash")
+            } else {
+                Error("existing-original-mismatch")
+            });
         }
-        let fetched = fetch_uid(s, uid, true, source.len() + MAX_TRACE_BYTES, false)
-            .await?
-            .ok_or(Error("reconciliation-incomplete"))?;
-        verify_original(&fetched, source)?;
+        if found.is_some() {
+            return Err(Error("existing-multiple-matches"));
+        }
+        let fetched = fetch_uid(
+            s,
+            uid,
+            true,
+            source.len() + MAX_TRACE_BYTES,
+            kind == NameAttribute::Trash,
+        )
+        .await?
+        .ok_or(Error("reconciliation-incomplete"))?;
+        match location {
+            OriginalLocation::Historical => verify_original(&fetched, source)?,
+            OriginalLocation::SentInbox => {
+                if !fetched.message.sent
+                    || !fetched
+                        .labels
+                        .iter()
+                        .any(|l| l.eq_ignore_ascii_case(r"\Inbox"))
+                {
+                    return Err(Error("existing-original-mismatch"));
+                }
+                verify_original(&fetched, source)?;
+            }
+            OriginalLocation::SentTrash => {
+                if !fetched.message.sent
+                    || !fetched.message.trash
+                    || fetched.message.deleted
+                    || !fetched.message.matches_source(source)
+                {
+                    return Err(Error("existing-original-mismatch"));
+                }
+            }
+        }
         found = Some(fetched.message);
     }
     Ok(found)
@@ -715,6 +770,7 @@ async fn label_original<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     id: &str,
     source: &[u8],
     label: Option<&str>,
+    sent_inbox: bool,
 ) -> Result<()> {
     let number = id_number(id)?;
     let mailboxes = folders(s).await?;
@@ -723,10 +779,11 @@ async fn label_original<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         .find(|(_, kind)| *kind == NameAttribute::All)
         .ok_or(Error("gmail-imap-special-folders-missing"))?
         .0;
+    let selected = if sent_inbox { "INBOX" } else { all };
     let mailbox = if label.is_some() {
-        s.select(all).await
+        s.select(selected).await
     } else {
-        s.examine(all).await
+        s.examine(selected).await
     }
     .map_err(imap_error)?;
     if mailbox.uid_validity.is_none() {
@@ -756,6 +813,9 @@ async fn label_original<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         .ok_or(Error("existing-link-unavailable"))?;
     if fetched.message.id != id {
         return Err(Error("gmail-id-mismatch"));
+    }
+    if sent_inbox && !fetched.message.sent {
+        return Err(Error("existing-original-mismatch"));
     }
     verify_original(&fetched, source)?;
     if let Some(name) = label
@@ -841,14 +901,27 @@ impl Destination for GmailImap {
         })
         .await
     }
-    async fn find_original(&mut self, source: &[u8]) -> Result<Option<Message>> {
+    async fn find_original(
+        &mut self,
+        source: &[u8],
+        location: OriginalLocation,
+    ) -> Result<Option<Message>> {
         let Some(id) = original_message_id(source) else {
             return Ok(None);
         };
-        timed(async { find_original(&mut self.connect().await?, source, id).await }).await
+        timed(async { find_original(&mut self.connect().await?, source, id, location).await }).await
     }
-    async fn label_original(&mut self, id: &str, source: &[u8], label: Option<&str>) -> Result<()> {
-        timed(async { label_original(&mut self.connect().await?, id, source, label).await }).await
+    async fn label_original(
+        &mut self,
+        id: &str,
+        source: &[u8],
+        label: Option<&str>,
+        sent_inbox: bool,
+    ) -> Result<()> {
+        timed(async {
+            label_original(&mut self.connect().await?, id, source, label, sent_inbox).await
+        })
+        .await
     }
 }
 
@@ -946,6 +1019,28 @@ mod tests {
             .unwrap();
         (s, task)
     }
+    #[tokio::test]
+    async fn sent_full_literal_may_exceed_the_advertised_size_but_not_the_limit() {
+        for (labels, advertised, limit, expected_error) in [
+            (r"\Sent", 3, 8, None),
+            (r#""\\Sent""#, 3, 8, None),
+            ("", 3, 8, Some("incomplete-destination-body")),
+            (r"\Sent", 6, 8, Some("incomplete-destination-body")),
+            (r"\Sent", 3, 4, Some("message-too-large")),
+        ] {
+            let mut steps = fetches(b"abcde", labels, "", true);
+            let meta = String::from_utf8(steps[0].reply.clone()).unwrap();
+            steps[0].reply = meta
+                .replace("RFC822.SIZE 5", &format!("RFC822.SIZE {advertised}"))
+                .into_bytes();
+            let (mut s, server) = session(steps).await;
+            let result = fetch_uid(&mut s, 7, true, limit, false).await;
+            assert_eq!(result.err().map(|e| e.0), expected_error);
+            drop(s);
+            server.await.unwrap();
+        }
+    }
+
     fn fetches(raw: &[u8], labels: &str, flags: &str, body: bool) -> Vec<Step> {
         let number = id_number(ID).unwrap();
         let mut steps = vec![step(
@@ -1033,14 +1128,16 @@ mod tests {
             }
         }
         let (mut s, task) = session(script).await;
-        let found = find_original(&mut s, MIME, message_id)
+        let found = find_original(&mut s, MIME, message_id, OriginalLocation::Historical)
             .await
             .unwrap()
             .unwrap();
         assert_eq!(found.id, ID);
         assert!(found.seen);
         for label in [Some(LABEL), Some(LABEL), None] {
-            label_original(&mut s, ID, MIME, label).await.unwrap();
+            label_original(&mut s, ID, MIME, label, false)
+                .await
+                .unwrap();
         }
         drop(s);
         task.await.unwrap();
@@ -1060,7 +1157,7 @@ mod tests {
         ];
         let (mut s, task) = session(script).await;
         assert_eq!(
-            label_original(&mut s, ID, MIME, Some(LABEL)).await,
+            label_original(&mut s, ID, MIME, Some(LABEL), false).await,
             Err(Error("existing-mail-in-spam-or-trash"))
         );
         drop(s);
@@ -1110,7 +1207,9 @@ mod tests {
             script.extend(steps);
             let (mut s, task) = session(script).await;
             assert_eq!(
-                find_original(&mut s, MIME, id).await.err(),
+                find_original(&mut s, MIME, id, OriginalLocation::Historical)
+                    .await
+                    .err(),
                 Some(Error(code))
             );
             drop(s);

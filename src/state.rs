@@ -571,8 +571,23 @@ impl State {
         next_uid: u32,
         now: i64,
     ) -> Result<()> {
+        let guard = format!("uidnext-trash-overlap:{}", folder.name);
+        let ceiling = self
+            .get(&guard)?
+            .map(|s| s.parse::<u32>().map_err(|_| Error("state-corrupt")))
+            .transpose()?
+            .unwrap_or(0);
         let tx = self.db.transaction()?;
         for uid in uids {
+            if *uid < ceiling
+                && tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM copies WHERE folder=? AND epoch=? AND uid=?)",
+                    params![folder.name, folder.epoch, uid],
+                    |row| row.get::<_, bool>(0),
+                )?
+            {
+                return Err(Error("source-uid-reused"));
+            }
             tx.execute("INSERT OR IGNORE INTO copies(folder,epoch,uid,operation,created) VALUES(?,?,?,?,?)",
                 params![folder.name, folder.epoch, uid, uuid::Uuid::new_v4().to_string(), now])?;
         }
@@ -580,6 +595,9 @@ impl State {
             "UPDATE folders SET next_uid=? WHERE name=?",
             params![next_uid, folder.name],
         )?;
+        if ceiling > 0 && next_uid >= ceiling {
+            tx.execute("DELETE FROM meta WHERE key=?", [guard])?;
+        }
         tx.commit()?;
         Ok(())
     }

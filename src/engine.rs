@@ -1,10 +1,10 @@
 use crate::{
     config::{Config, GmailTransport, InitialImport, SMART_FOLDERS, mailbox_name},
     error::{Error, Result},
-    gmail::{Destination, marked, matches_original, owned},
+    gmail::{Destination, OriginalLocation, marked, owned},
     hash,
     source::{Snapshot, Source},
-    state::{InitialCopy, Job, State},
+    state::{Folder, InitialCopy, Job, State},
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
@@ -557,7 +557,13 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
             report.incomplete_checks += 1;
             continue;
         };
-        if folder.blocked {
+        let reason_key = format!("folder-block-reason:{name}");
+        if folder.blocked
+            && (folder.epoch != 0
+                || state
+                    .get(&reason_key)?
+                    .is_some_and(|s| s != "uidnext-regressed"))
+        {
             report.incomplete_checks += 1;
             continue;
         }
@@ -565,6 +571,14 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
             let snapshot = source.snapshot(name).await?;
             if snapshot.epoch != folder.epoch {
                 return Err(Error("uidvalidity-changed"));
+            }
+            if snapshot.next_uid < folder.next_uid
+                && recover_trash_tail(state, source, &folder, snapshot).await?
+            {
+                return Ok(());
+            }
+            if folder.blocked {
+                return Err(Error("uidnext-regressed"));
             }
             state.observe_uidnext(&folder, snapshot.next_uid)?;
             if snapshot.next_uid > folder.next_uid {
@@ -597,7 +611,11 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
             if e.fatal() || e.blocks_account() {
                 return Err(e);
             }
-            if matches!(e.0, "uidvalidity-changed" | "uidnext-regressed") {
+            if matches!(
+                e.0,
+                "uidvalidity-changed" | "uidnext-regressed" | "source-uid-reused"
+            ) {
+                state.set(&reason_key, e.0)?;
                 state
                     .db
                     .execute("UPDATE folders SET blocked=1 WHERE name=?", [name])?;
@@ -939,10 +957,150 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
     Ok(report)
 }
 
+/// Naver may report the highest remaining UID + 1 after a verified move to Trash.
+async fn recover_trash_tail<S: Source>(
+    state: &mut State,
+    source: &mut S,
+    folder: &Folder,
+    snapshot: Snapshot,
+) -> Result<bool> {
+    let next = snapshot.next_uid;
+    if snapshot.epoch != 0 || folder.epoch != 0 || next < 2 || next >= folder.next_uid {
+        return Ok(false);
+    }
+    let high_key = format!("uidnext-high-water:{}", folder.name);
+    if state
+        .get(&high_key)?
+        .is_some_and(|s| s != folder.next_uid.to_string())
+    {
+        return Ok(false);
+    }
+    // Require an unchanged source anchor, a previously verified move, and a Trash receipt for every known removed UID.
+    let receipts = {
+        let mut records = state.db.prepare(
+            "SELECT uid, digest, internal_date, stage FROM copies
+             WHERE folder=? AND epoch=0 AND uid>=? AND uid<? ORDER BY uid LIMIT 27",
+        )?;
+        records
+            .query_map(params![folder.name, next - 1, folder.next_uid], |row| {
+                Ok((
+                    row.get::<_, u32>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, Option<i64>>(2)?,
+                    row.get::<_, String>(3)?,
+                ))
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let Some(((anchor, digest, Some(date), stage), moved)) = receipts.split_first() else {
+        return Ok(false);
+    };
+    if *anchor != next - 1
+        || stage != "done"
+        || moved.len() > 25
+        || moved.last().is_none_or(|r| r.0 != folder.next_uid - 1)
+        || !moved.iter().any(|r| r.3 == "trash_done")
+    {
+        return Ok(false);
+    }
+    if !source
+        .fetch(&folder.name, 0, *anchor)
+        .await?
+        .is_some_and(|m| m.internal_date == *date && hash(&m.raw) == *digest)
+    {
+        return Ok(false);
+    }
+    for (uid, digest, date, stage) in moved {
+        let Some(date) = date else {
+            return Ok(false);
+        };
+        if !matches!(stage.as_str(), "done" | "trash_done" | "in_flight" | "held")
+            || digest.is_empty()
+            || !source
+                .trashed_receipt(*uid, digest, *date)
+                .await?
+                .is_some_and(|m| m.internal_date == *date && hash(&m.raw) == *digest)
+        {
+            return Ok(false);
+        }
+    }
+    let after = source.snapshot(&folder.name).await?;
+    if after.epoch != snapshot.epoch || after.next_uid != next {
+        return Ok(false);
+    }
+    let guard_key = format!("uidnext-trash-overlap:{}", folder.name);
+    let ceiling = state
+        .get(&guard_key)?
+        .map(|s| s.parse::<u32>().map_err(|_| Error("state-corrupt")))
+        .transpose()?
+        .unwrap_or(0)
+        .max(folder.next_uid);
+    let tx = state.db.transaction()?;
+    tx.execute(
+        "UPDATE folders SET next_uid=?,blocked=0 WHERE name=?",
+        params![next, folder.name],
+    )?;
+    for (key, value) in [(high_key, next), (guard_key, ceiling)] {
+        tx.execute(
+            "INSERT OR REPLACE INTO meta(key,value) VALUES(?,?)",
+            params![key, value.to_string()],
+        )?;
+    }
+    // Newly confirmed source receipts justify rechecking only these outstanding delivery intents.
+    tx.execute(
+        "UPDATE copies SET retry_at=0
+         WHERE folder=? AND epoch=0 AND uid>=? AND uid<? AND stage='in_flight'",
+        params![folder.name, next, folder.next_uid],
+    )?;
+    tx.commit()?;
+    Ok(true)
+}
+
 enum CopyOutcome {
     Inserted,
     Linked,
     Recovered,
+}
+
+async fn finish_original<D: Destination>(
+    state: &State,
+    dest: &mut D,
+    job: &Job,
+    id: &str,
+    source: &[u8],
+    label: Option<&str>,
+    sent_inbox: bool,
+) -> Result<CopyOutcome> {
+    dest.label_original(id, source, label, sent_inbox)
+        .await
+        .map_err(|e| e.timeout_at("gmail-label-timeout"))?;
+    state.finish_link(job.id, id)?;
+    Ok(CopyOutcome::Linked)
+}
+
+// After an APPEND with no marker, only a verified Sent message already delivered into INBOX can finish it.
+async fn merged_sent<D: Destination>(
+    state: &State,
+    dest: &mut D,
+    job: &Job,
+    raw: &[u8],
+    seen: bool,
+    label: Option<&str>,
+) -> Result<Option<CopyOutcome>> {
+    let Some(found) = dest
+        .find_original(raw, OriginalLocation::SentInbox)
+        .await
+        .map_err(|e| e.timeout_at("gmail-original-search-timeout"))?
+    else {
+        return Ok(None);
+    };
+    if !found.sent || found.discarded() || !found.matches_source(raw) {
+        return Err(Error("existing-original-mismatch"));
+    }
+    state.reserve_destination(job.id, &found.id, seen, label, "linking")?;
+    finish_original(state, dest, job, &found.id, raw, label, true)
+        .await
+        .map(Some)
 }
 
 async fn copy<S: Source, D: Destination>(
@@ -971,7 +1129,7 @@ async fn copy<S: Source, D: Destination>(
         && job
             .internal_date
             .is_some_and(|date| date <= folder.activated);
-    if job.stage == "in_flight" && !historical {
+    if job.stage == "in_flight" && config.gmail_transport != GmailTransport::Imap {
         return Err(Error("copy-outcome-unknown"));
     }
     if matches!(
@@ -981,11 +1139,37 @@ async fn copy<S: Source, D: Destination>(
     {
         return Err(Error("source-content-changed"));
     }
-    let mail = source
+    let Some(mail) = source
         .fetch(&job.folder, job.epoch, job.uid)
         .await
         .map_err(|e| e.timeout_at("naver-fetch-timeout"))?
-        .ok_or(Error("source-missing"))?;
+    else {
+        if job.stage == "in_flight" {
+            // Respect a manual cleanup on both providers. No mailbox write or replacement APPEND.
+            if let Some(receipt) = source
+                .trashed_receipt(
+                    job.uid,
+                    &job.digest,
+                    job.internal_date.ok_or(Error("state-corrupt"))?,
+                )
+                .await?
+                && crate::gmail_sent::from_account(&receipt.raw, &config.gmail_account)
+                && Some(receipt.internal_date) == job.internal_date
+                && hash(&receipt.raw) == job.digest
+                && let Some(found) = dest
+                    .find_original(&receipt.raw, OriginalLocation::SentTrash)
+                    .await?
+                && found.sent
+                && found.trash
+                && !found.deleted
+                && found.matches_source(&receipt.raw)
+            {
+                return Err(Error("existing-mail-in-spam-or-trash"));
+            }
+            return Err(Error("copy-outcome-unknown"));
+        }
+        return Err(Error("source-missing"));
+    };
     if mail.raw.len() > config.max_message_bytes {
         return Err(Error("message-too-large"));
     }
@@ -1024,18 +1208,14 @@ async fn copy<S: Source, D: Destination>(
         Some((id, state.job_label(job.id)?))
     } else if historical
         && let Some(found) = dest
-            .find_original(&mail.raw)
+            .find_original(&mail.raw, OriginalLocation::Historical)
             .await
             .map_err(|e| e.timeout_at("gmail-original-search-timeout"))?
     {
         if found.discarded() {
             return Err(Error("existing-mail-in-spam-or-trash"));
         }
-        if !found
-            .raw
-            .as_deref()
-            .is_some_and(|bytes| matches_original(bytes, &mail.raw))
-        {
+        if !found.matches_source(&mail.raw) {
             return Err(Error("existing-original-mismatch"));
         }
         // For an opted-in unread source, a fresh seen observation after linking queues the normal verified read event.
@@ -1046,13 +1226,33 @@ async fn copy<S: Source, D: Destination>(
         None
     };
     if let Some((id, label)) = target {
-        dest.label_original(&id, &mail.raw, label.as_deref())
-            .await
-            .map_err(|e| e.timeout_at("gmail-label-timeout"))?;
-        state.finish_link(job.id, &id)?;
-        return Ok(CopyOutcome::Linked);
+        return finish_original(
+            state,
+            dest,
+            job,
+            &id,
+            &mail.raw,
+            label.as_deref(),
+            !historical,
+        )
+        .await;
     }
     if job.stage == "in_flight" {
+        if !historical && crate::gmail_sent::from_account(&mail.raw, &config.gmail_account) {
+            let saved = state.job_label(job.id)?;
+            if let Some(outcome) = merged_sent(
+                state,
+                dest,
+                job,
+                &mail.raw,
+                job.initial_seen,
+                saved.as_deref(),
+            )
+            .await?
+            {
+                return Ok(outcome);
+            }
+        }
         return Err(Error("copy-outcome-unknown"));
     }
     let label = match name {
@@ -1084,6 +1284,21 @@ async fn copy<S: Source, D: Destination>(
             };
             state.stage(job.id, stage, Some(e.0))?;
             return Err(e);
+        }
+        Err(
+            e @ Error(
+                "copy-content-unverified"
+                | "copy-outcome-unknown"
+                | "incomplete-destination-body"
+                | "gmail-appended-lookup-timeout",
+            ),
+        ) if !historical
+            && config.gmail_transport == GmailTransport::Imap
+            && crate::gmail_sent::from_account(&mail.raw, &config.gmail_account) =>
+        {
+            return merged_sent(state, dest, job, &mail.raw, mail.seen, name)
+                .await?
+                .ok_or(e);
         }
         result => result.map_err(|e| e.timeout_at("gmail-insert-timeout"))?,
     };

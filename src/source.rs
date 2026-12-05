@@ -27,6 +27,11 @@ pub struct Mail {
 }
 
 pub trait Source {
+    /// Look for a manually trashed source by its retained UID, content digest and receive time.
+    async fn trashed_receipt(&mut self, _: u32, _: &str, _: i64) -> Result<Option<Mail>> {
+        Ok(None)
+    }
+
     async fn move_to_trash(&mut self, _: &str, _: u32, _: u32, _: &str, _: i64) -> Result<()> {
         Err(Error("naver-trash-unavailable"))
     }
@@ -452,18 +457,9 @@ async fn verified_seen<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     Ok(())
 }
 
-async fn verified_move<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+async fn trash_folder<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
-    folder: &str,
-    epoch: u32,
-    uid: u32,
-    digest: &str,
-    internal_date: i64,
-    max: usize,
-) -> Result<()> {
-    if !s.capabilities().await.map_err(imap_error)?.has_str("MOVE") {
-        return Err(Error("naver-trash-unavailable"));
-    }
+) -> Result<String> {
     let mut targets = Vec::new();
     checked_command(s, r#"LIST "" "*""#, |row| {
         if let Response::MailboxData(MailboxDatum::List(entry)) = row
@@ -480,20 +476,36 @@ async fn verified_move<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     let [target] = targets.as_slice() else {
         return Err(Error("naver-trash-unavailable"));
     };
+    Ok(target.clone())
+}
+
+async fn verified_move<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    folder: &str,
+    epoch: u32,
+    uid: u32,
+    digest: &str,
+    internal_date: i64,
+    max: usize,
+) -> Result<()> {
+    if !s.capabilities().await.map_err(imap_error)?.has_str("MOVE") {
+        return Err(Error("naver-trash-unavailable"));
+    }
+    let target = trash_folder(s).await?;
     if target == folder {
         return Err(Error("naver-trash-unavailable"));
     }
-    let before = snapshot(s.examine(target).await.map_err(imap_error)?)?;
+    let before = snapshot(s.examine(&target).await.map_err(imap_error)?)?;
     // Naver can retain the source UID below the trash mailbox's existing UIDNEXT.
     let vacant_source_uid =
         uid < before.next_uid && search_uids(s, &format!("UID {uid}"), 1).await?.is_empty();
     select(s, folder, epoch, Access::Move).await?;
     verified_source(s, uid, digest, internal_date, max).await?;
-    s.uid_mv(uid.to_string(), target)
+    s.uid_mv(uid.to_string(), &target)
         .await
         .map_err(imap_error)?;
     // A tagged OK can also mean the source UID vanished. Verify the new destination receipt.
-    let after = snapshot(s.examine(target).await.map_err(imap_error)?)?;
+    let after = snapshot(s.examine(&target).await.map_err(imap_error)?)?;
     if before.epoch != after.epoch || after.next_uid < before.next_uid {
         return Err(Error("trash-write-uncertain"));
     }
@@ -529,6 +541,18 @@ async fn verified_move<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
 }
 
 impl Source for Naver {
+    async fn trashed_receipt(&mut self, uid: u32, digest: &str, date: i64) -> Result<Option<Mail>> {
+        timed(async {
+            let mut s = self.connect().await?;
+            let trash = trash_folder(&mut s).await?;
+            snapshot(s.examine(&trash).await.map_err(imap_error)?)?;
+            Ok(fetch(&mut s, uid, self.max_bytes)
+                .await?
+                .filter(|m| m.internal_date == date && hash(&m.raw) == digest))
+        })
+        .await
+    }
+
     async fn move_to_trash(
         &mut self,
         folder: &str,

@@ -134,7 +134,7 @@ impl Error {
             "copy-label-outside-inbox" => {
                 "Gmail 받은편지함에서 해당 메일을 찾지 못해 라벨 적용을 기다립니다."
             }
-            "uidvalidity-changed" | "uidnext-regressed" => {
+            "uidvalidity-changed" | "uidnext-regressed" | "source-uid-reused" => {
                 "네이버 메일함의 메일 번호가 바뀌어 기존 기록과 대조할 수 없습니다."
             }
             "source-missing" => "네이버 메일함에서 원본 메일을 찾을 수 없습니다.",

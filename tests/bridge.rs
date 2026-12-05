@@ -2,7 +2,7 @@ use postnaru::{
     config::{Config, GmailTransport, InitialImport, SMART_FOLDERS, mailbox_name},
     engine,
     error::{Error, Result},
-    gmail::{Destination, Message, marked, owned},
+    gmail::{Destination, Message, OriginalLocation, marked, owned},
     hash,
     source::{Mail, Snapshot, Source},
     state::{self, Job, State},
@@ -47,6 +47,13 @@ impl FakeSource {
     }
 }
 impl Source for FakeSource {
+    async fn trashed_receipt(&mut self, uid: u32, digest: &str, date: i64) -> Result<Option<Mail>> {
+        Ok(self
+            .mail
+            .get(&("Trash".into(), uid))
+            .filter(|m| m.internal_date == date && hash(&m.raw) == digest)
+            .cloned())
+    }
     async fn move_to_trash(
         &mut self,
         folder: &str,
@@ -167,6 +174,7 @@ struct FakeGmail {
     insert_labels: Vec<Option<String>>,
     recovery_labels: Vec<Option<String>>,
     lose_response: bool,
+    merge_sent: bool,
     reject_before_insert: Option<Error>,
     error: Option<Error>,
     fail_commit: Option<PathBuf>,
@@ -174,6 +182,7 @@ struct FakeGmail {
     hang_insert: bool,
     label_error: Option<Error>,
     original_search_error: Option<Error>,
+    link_label_error: Option<Error>,
     originals: BTreeMap<Vec<u8>, String>,
     linked_labels: BTreeMap<String, String>,
     inventories: usize,
@@ -184,7 +193,7 @@ impl FakeGmail {
     fn existing(&mut self, id: &str, source: &[u8], seen: bool) {
         self.originals.insert(source.to_vec(), id.to_owned());
         self.mail.insert(id.into(), Message {
-            id: id.into(), seen, trash: false, deleted: false, missing_label: false,
+            id: id.into(), seen, trash: false, deleted: false, sent: false, missing_label: false,
             raw: Some([b"Delivered-To: older@example.invalid\r\nX-Forwarded-Encrypted: trace\r\nReceived: trace\r\n".as_slice(), source].concat()),
         });
     }
@@ -239,6 +248,9 @@ impl Destination for FakeGmail {
         }
         self.inserts += 1;
         self.insert_labels.push(label.map(str::to_owned));
+        if self.merge_sent {
+            return Err(Error("copy-content-unverified"));
+        }
         let id = format!("new{}", self.inserts);
         self.mail.insert(
             id.clone(),
@@ -247,6 +259,7 @@ impl Destination for FakeGmail {
                 seen,
                 trash: false,
                 deleted: false,
+                sent: false,
                 missing_label: false,
                 raw: Some(raw.to_vec()),
             },
@@ -282,7 +295,11 @@ impl Destination for FakeGmail {
             .cloned()
             .collect())
     }
-    async fn find_original(&mut self, source: &[u8]) -> Result<Option<Message>> {
+    async fn find_original(
+        &mut self,
+        source: &[u8],
+        location: OriginalLocation,
+    ) -> Result<Option<Message>> {
         if let Some(e) = self.original_search_error {
             return Err(e);
         }
@@ -290,6 +307,11 @@ impl Destination for FakeGmail {
             .originals
             .get(source)
             .and_then(|id| self.mail.get(id))
+            .filter(|m| match location {
+                OriginalLocation::Historical => true,
+                OriginalLocation::SentInbox => m.sent && !m.trash,
+                OriginalLocation::SentTrash => m.sent && m.trash,
+            })
             .cloned())
     }
     async fn complete_copy_label(&mut self, job: &Job, label: &str) -> Result<()> {
@@ -310,13 +332,19 @@ impl Destination for FakeGmail {
         self.linked_labels.insert(id.into(), label.into());
         Ok(())
     }
-    async fn label_original(&mut self, id: &str, _: &[u8], label: Option<&str>) -> Result<()> {
+    async fn label_original(
+        &mut self,
+        id: &str,
+        _: &[u8],
+        label: Option<&str>,
+        _: bool,
+    ) -> Result<()> {
         if !self.mail.contains_key(id) {
             return Err(Error("existing-link-unavailable"));
         }
         if let Some(label) = label {
             self.linked_labels.insert(id.to_owned(), label.to_owned());
-            if let Some(e) = self.label_error {
+            if let Some(e) = self.link_label_error.or(self.label_error) {
                 return Err(e);
             }
         }
@@ -745,6 +773,7 @@ async fn explicit_retry_requires_a_complete_empty_lookup_and_is_consumed_before_
                 seen: false,
                 trash: false,
                 deleted: false,
+                sent: false,
                 missing_label: false,
                 raw: Some(marked(MIME, &job.operation).unwrap()),
             },
@@ -2595,6 +2624,7 @@ async fn zero_or_multiple_recovery_matches_never_resend_or_adopt() {
                 seen: false,
                 trash: false,
                 deleted: false,
+                sent: false,
                 missing_label: false,
                 raw: Some(raw.clone()),
             },
@@ -3007,4 +3037,111 @@ async fn cancellation_after_durable_intent_never_blindly_resends() {
     r.cycle(START + 100).await.unwrap();
     assert_eq!(r.gmail.inserts, 0);
     assert_eq!(r.count("copies", "stage='in_flight'"), 1);
+}
+
+#[tokio::test]
+async fn sent_merge_keeps_one_stable_id_and_retries_only_its_label() {
+    for lose_label_reply in [false, true] {
+        let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+        r.activate(START).await.unwrap();
+        let sent = b"From: synthetic@gmail.com\r\nTo: synthetic@naver.com\r\nMessage-ID: <loop@example.invalid>\r\nDate: Mon, 1 Jun 2026 00:00:00 +0000\r\nContent-Type: text/plain\r\n\r\ntext";
+        let delivered = [b"Received: trace\r\n".as_slice(), sent, b"\r\n"].concat();
+        r.source.add(
+            "INBOX",
+            Mail {
+                raw: delivered.clone(),
+                seen: false,
+                internal_date: START + 1,
+            },
+        );
+        r.gmail.existing("stable", &delivered, false);
+        let existing = r.gmail.mail.get_mut("stable").unwrap();
+        existing.raw = Some(sent.to_vec());
+        existing.sent = true;
+        r.gmail.merge_sent = true;
+        r.gmail.link_label_error = lose_label_reply.then_some(Error("network"));
+        r.cycle(START + 2).await.unwrap();
+        if lose_label_reply {
+            assert_eq!(
+                r.count("copies", "stage='linking' AND gmail_id='stable'"),
+                1
+            );
+            r.gmail.link_label_error = None;
+            r.reopen();
+            r.cycle(START + 3600).await.unwrap();
+        }
+        assert_eq!(
+            r.count(
+                "copies",
+                "stage='done' AND gmail_id='stable' AND error IS NULL"
+            ),
+            1
+        );
+        assert_eq!(r.gmail.linked_labels["stable"], "PostNaru");
+        assert_eq!((r.gmail.inserts, r.gmail.mail.len()), (1, 1));
+    }
+}
+
+#[tokio::test]
+async fn unresolved_sent_delivery_requires_a_matching_receipt_in_both_trash_folders() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.activate(START).await.unwrap();
+    let raw=b"From: synthetic@gmail.com\r\nTo: synthetic@naver.com\r\nMessage-ID: <manual@example.invalid>\r\nDate: Mon, 1 Jun 2026 00:00:00 +0000\r\n\r\ntext";
+    let item = Mail {
+        raw: raw.to_vec(),
+        seen: false,
+        internal_date: START + 1,
+    };
+    let uid = r.source.add("INBOX", item.clone());
+    r.gmail.merge_sent = true;
+    r.cycle(START + 2).await.unwrap();
+    r.source.mail.remove(&("INBOX".into(), uid));
+    r.gmail.existing("manually-trashed", raw, true);
+    let gmail = r.gmail.mail.get_mut("manually-trashed").unwrap();
+    gmail.sent = true;
+    gmail.trash = true;
+    r.cycle(START + 3600).await.unwrap();
+    assert_eq!(r.count("copies", "stage='in_flight'"), 1);
+    r.source.mail.insert(("Trash".into(), uid), item);
+    r.cycle(START + 7200).await.unwrap();
+    assert_eq!(
+        r.count(
+            "copies",
+            "stage='held' AND error='existing-mail-in-spam-or-trash'"
+        ),
+        1
+    );
+    assert_eq!(r.gmail.inserts, 1);
+    assert!(r.gmail.linked_labels.is_empty() && r.source.writes.is_empty());
+}
+
+#[tokio::test]
+async fn zero_epoch_tail_needs_both_receipts_and_catches_a_reused_uid_after_restart() {
+    for reused in [false, true] {
+        let mut r = Rig::with_epoch(0).await;
+        r.state.set("trash_policy", "trash-move").unwrap();
+        r.source.add("INBOX", mail(false, START + 1));
+        let uid = r.source.add("INBOX", mail(false, START + 2));
+        r.cycle(START + 3).await.unwrap();
+        r.gmail.mail.get_mut("new2").unwrap().trash = true;
+        r.cycle(START + 4).await.unwrap();
+        assert_eq!(r.count("copies", "stage='trash_done'"), 1);
+        // This server retains the source UID in Trash and lowers INBOX UIDNEXT to the remaining tail.
+        let receipt = r.source.mail.remove(&("Trash".into(), 1)).unwrap();
+        r.source.folders.get_mut("INBOX").unwrap().1 = uid;
+        r.cycle(START + 5).await.unwrap();
+        assert!(r.state.folder("INBOX").unwrap().unwrap().blocked);
+        r.source.mail.insert(("Trash".into(), uid), receipt);
+        r.reopen();
+        r.cycle(START + 6).await.unwrap();
+        assert!(!r.state.folder("INBOX").unwrap().unwrap().blocked);
+        r.reopen();
+        if !reused {
+            r.source.folders.get_mut("INBOX").unwrap().1 += 4;
+        }
+        r.source.add("INBOX", mail(false, START + 7));
+        r.cycle(START + 8).await.unwrap();
+        assert_eq!(r.state.folder("INBOX").unwrap().unwrap().blocked, reused);
+        assert_eq!(r.gmail.inserts, if reused { 2 } else { 3 });
+    }
 }

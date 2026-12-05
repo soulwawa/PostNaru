@@ -2,7 +2,7 @@ use crate::{
     config::Config,
     engine,
     error::{Error, Result},
-    gmail::{Destination, matches_original, original_message_id, owned},
+    gmail::{Destination, original_message_id, owned},
     hash,
     source::Source,
     state::{Job, State},
@@ -231,7 +231,7 @@ pub(crate) async fn preview<S: Source, D: Destination>(
         if !found.trash
             || found.id != gmail_id
             || !found.raw.as_deref().is_some_and(|raw| {
-                matches_original(raw, &mail.raw)
+                found.matches_source(&mail.raw)
                     || job
                         .as_ref()
                         .is_some_and(|j| owned(raw, &j.operation, &digest))
@@ -327,6 +327,6 @@ pub(crate) async fn eligible<S: Source, D: Destination>(
         && hash(&mail.raw) == job.digest
         && (policy == Policy::Move || !mail.seen)
         && found.raw.as_deref().is_some_and(|raw| {
-            owned(raw, &job.operation, &job.digest) || matches_original(raw, &mail.raw)
+            owned(raw, &job.operation, &job.digest) || found.matches_source(&mail.raw)
         }))
 }
