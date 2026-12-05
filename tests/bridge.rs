@@ -1610,6 +1610,33 @@ async fn slow_trash_lookup_refreshes_the_screen_without_counting_an_unfinished_m
 }
 
 #[tokio::test]
+async fn approved_trash_moves_only_intact_copies_from_a_previous_installation() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.initial_import = InitialImport::Unread;
+    for n in 1..=3 {
+        let id = existing_trash_mail(&mut r, n, false);
+        let original = &r.source.mail[&("INBOX".into(), n as u32)].raw;
+        let mut previous = marked(original, &uuid::Uuid::new_v4().to_string()).unwrap();
+        if n == 3 {
+            previous.push(b'!');
+        }
+        r.gmail.mail.get_mut(&id).unwrap().raw = Some(previous);
+    }
+    let now = postnaru::now();
+    r.activate(now).await.unwrap();
+    assert_eq!(r.cycle(now + 1).await.unwrap().held, 3);
+    let (result, screen) = r.wizard("\n\nt4\n↓\n↓\n→\n", true).await;
+    result.unwrap();
+    assert!(screen.contains("기존 메일 변경 예상 · 2통"));
+    r.reopen();
+    assert_eq!(r.cycle(now + 2).await.unwrap().moved_to_trash, 2);
+    assert_eq!(r.count("events", "action='trash-move' AND stage='done'"), 2);
+    assert!(r.source.mail.contains_key(&("INBOX".into(), 3)));
+    assert_eq!(r.cycle(now + 3).await.unwrap().moved_to_trash, 0);
+    assert_eq!(r.gmail.inserts, 0);
+}
+
+#[tokio::test]
 async fn existing_131_require_preview_explicit_batch_consent_and_final_start() {
     let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
     r.config.initial_import = InitialImport::Unread;

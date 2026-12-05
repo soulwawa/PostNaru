@@ -484,6 +484,9 @@ async fn verified_move<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         return Err(Error("naver-trash-unavailable"));
     }
     let before = snapshot(s.examine(target).await.map_err(imap_error)?)?;
+    // Naver can retain the source UID below the trash mailbox's existing UIDNEXT.
+    let vacant_source_uid =
+        uid < before.next_uid && search_uids(s, &format!("UID {uid}"), 1).await?.is_empty();
     select(s, folder, epoch, Access::Move).await?;
     verified_source(s, uid, digest, internal_date, max).await?;
     s.uid_mv(uid.to_string(), target)
@@ -491,16 +494,21 @@ async fn verified_move<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         .map_err(imap_error)?;
     // A tagged OK can also mean the source UID vanished. Verify the new destination receipt.
     let after = snapshot(s.examine(target).await.map_err(imap_error)?)?;
-    if before.epoch != after.epoch || before.next_uid >= after.next_uid {
+    if before.epoch != after.epoch || after.next_uid < before.next_uid {
         return Err(Error("trash-write-uncertain"));
     }
-    let last = after.next_uid - 1;
-    let uids = search_uids(s, &format!("UID {}:{last}", before.next_uid), usize::MAX).await?;
+    let assigned = before.next_uid..after.next_uid;
+    let mut uids = Vec::new();
+    if !assigned.is_empty() {
+        let last = after.next_uid - 1;
+        uids = search_uids(s, &format!("UID {}:{last}", before.next_uid), usize::MAX).await?;
+        uids.retain(|n| assigned.contains(n));
+    }
+    if vacant_source_uid {
+        uids.push(uid);
+    }
     let mut matches = 0;
-    for n in uids
-        .into_iter()
-        .filter(|n| (before.next_uid..=last).contains(n))
-    {
+    for n in uids {
         if fetch(s, n, max)
             .await?
             .is_some_and(|m| m.internal_date == internal_date && hash(&m.raw) == digest)
@@ -866,6 +874,52 @@ mod tests {
             assert_eq!(
                 result,
                 if after == 8 {
+                    Ok(())
+                } else {
+                    Err(Error("trash-write-uncertain"))
+                }
+            );
+            drop(s);
+            task.await.unwrap();
+        }
+        for (present_before, same_content, still_in_source) in [
+            (false, true, false),
+            (true, true, false),
+            (false, false, false),
+            (false, true, true),
+        ] {
+            let lookup = |present| {
+                let found = if present { " 7" } else { "" };
+                (
+                    "UID SEARCH UID 7".into(),
+                    format!("* SEARCH{found}\r\n").into_bytes(),
+                )
+            };
+            let mut script = vec![
+                login(),
+                caps.clone(),
+                list.clone(),
+                trash(100),
+                lookup(present_before),
+                selection("SELECT", 0),
+            ];
+            script.extend(fetches(raw, ""));
+            script.push((r#"UID MOVE 7 "Deleted Mail""#.into(), vec![]));
+            script.push(trash(100));
+            if !present_before {
+                let content: &[u8] = if same_content { raw } else { b"changed" };
+                script.extend(fetches(content, ""));
+                if same_content {
+                    script.push(selection("EXAMINE", 0));
+                    script.push(lookup(still_in_source));
+                }
+            }
+            let (mut s, task) = session(script).await;
+            let result =
+                verified_move(&mut s, "INBOX", 0, 7, &hash(raw), INTERNAL_DATE, 25_000_000).await;
+            assert_eq!(
+                result,
+                if !present_before && same_content && !still_in_source {
                     Ok(())
                 } else {
                     Err(Error("trash-write-uncertain"))

@@ -151,15 +151,22 @@ impl Destination for Backend {
     }
 }
 
+fn has_reserved_header(raw: &[u8]) -> bool {
+    let field = b"X-PostNaru-Operation:";
+    raw.split(|b| *b == b'\n')
+        .take_while(|line| !line.is_empty() && *line != b"\r")
+        .any(|line| {
+            line.get(..field.len())
+                .is_some_and(|name| name.eq_ignore_ascii_case(field))
+        })
+}
+
 pub fn marked(raw: &[u8], operation: &str) -> Result<Vec<u8>> {
     let end = raw
         .windows(4)
         .position(|w| w == b"\r\n\r\n")
         .ok_or(Error("non-crlf-mime"))?;
-    if raw[..end].split(|b| *b == b'\n').any(|line| {
-        line.get(..21)
-            .is_some_and(|p| p.eq_ignore_ascii_case(b"X-PostNaru-Operation:"))
-    }) {
+    if has_reserved_header(&raw[..end]) {
         return Err(Error("reserved-header-present"));
     }
     let mut result = format!("X-PostNaru-Operation: {operation}\r\n").into_bytes();
@@ -238,7 +245,7 @@ pub(crate) fn original_message_id(raw: &[u8]) -> Option<&str> {
 
 pub(crate) const MAX_TRACE_BYTES: usize = 64 * 1024;
 
-/// Only complete delivery headers may precede the exact Naver bytes, never an enclosing MIME body.
+/// Delivery headers and one prior PostNaru marker may precede the exact Naver bytes.
 pub(crate) fn matches_original(gmail: &[u8], source: &[u8]) -> bool {
     let Some(prefix) = gmail.strip_suffix(source) else {
         return false;
@@ -264,6 +271,7 @@ pub(crate) fn matches_original(gmail: &[u8], source: &[u8]) -> bool {
     if prefix.len() > MAX_TRACE_BYTES || !prefix.ends_with(b"\r\n") {
         return false;
     }
+    let mut saw_marker = false;
     prefix[..prefix.len() - 1]
         .split(|b| *b == b'\n')
         .enumerate()
@@ -271,8 +279,20 @@ pub(crate) fn matches_original(gmail: &[u8], source: &[u8]) -> bool {
             let Some(line) = line.strip_suffix(b"\r") else {
                 return false;
             };
-            if line.is_empty() || line.iter().any(|b| b.is_ascii_control() && *b != b'\t') {
+            if saw_marker
+                || line.is_empty()
+                || line.iter().any(|b| b.is_ascii_control() && *b != b'\t')
+            {
                 return false;
+            }
+            if let Some(value) = line.strip_prefix(b"X-PostNaru-Operation: ") {
+                // marked() puts a single UUID immediately before the untouched source.
+                saw_marker = true;
+                return value.len() == 36
+                    && uuid::Uuid::try_parse_ascii(value).is_ok_and(|id| {
+                        id.get_version_num() == 4 && id.get_variant() == uuid::Variant::RFC4122
+                    })
+                    && !has_reserved_header(source);
             }
             if matches!(line.first(), Some(b' ' | b'\t')) {
                 return i > 0;
@@ -615,6 +635,32 @@ mod tests {
         io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader},
         net::TcpListener,
     };
+
+    #[test]
+    fn a_previous_operation_identifies_only_an_intact_original() {
+        let source = b"Message-ID: <one@example.invalid>\r\n\r\nbody\r\n";
+        let old = "fba869ff-6039-482d-a5bc-bccf5a78f4b3";
+        let previous = marked(source, old).unwrap();
+        let with_trace = [b"Received: trace\r\n".as_slice(), &previous].concat();
+        assert!(matches_original(&previous, source));
+        assert!(matches_original(&with_trace, source));
+        assert!(!owned(&previous, "current-job", &hash(source)));
+        assert!(!matches_original(
+            &previous,
+            b"Message-ID: <one@example.invalid>\r\n\r\nedit\r\n"
+        ));
+
+        let marker = previous.strip_suffix(source.as_slice()).unwrap();
+        for extra in [
+            marker,
+            b"\tcontinued\r\n",
+            b"\r\n",
+            b"Subject: forwarded\r\n",
+        ] {
+            assert!(!matches_original(&[marker, extra, source].concat(), source));
+        }
+        assert!(!matches_original(&[marker, &previous].concat(), &previous));
+    }
 
     #[test]
     fn only_one_top_level_id_and_intact_original_below_delivery_headers_can_link() {
