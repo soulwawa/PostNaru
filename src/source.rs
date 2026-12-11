@@ -5,14 +5,18 @@ use crate::{
 };
 use async_imap::{
     Session,
-    imap_proto::{AttributeValue, MailboxDatum, Response, Status},
+    imap_proto::{AttributeValue, Capability, MailboxDatum, Response, Status},
     types::{Flag, Mailbox, NameAttribute},
 };
-use futures_util::TryStreamExt;
-use std::{fmt::Debug, future::Future, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    fmt::Debug,
+    future::Future,
+    time::Duration,
+};
 use tokio::io::{AsyncRead, AsyncWrite};
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Snapshot {
     pub epoch: u32,
     pub next_uid: u32,
@@ -26,13 +30,39 @@ pub struct Mail {
     pub internal_date: i64,
 }
 
+pub type ReceiptCounts = HashMap<(i64, String), usize>;
+
 pub trait Source {
+    async fn trash_name(&mut self) -> Result<String> {
+        Err(Error("naver-trash-unavailable"))
+    }
+
+    /// Count exact content/date matches without changing messages or read flags.
+    async fn receipt_counts(
+        &mut self,
+        _: &str,
+        _: u32,
+        _: &HashSet<i64>,
+        _: impl FnMut() -> Result<()>,
+    ) -> Result<ReceiptCounts> {
+        Err(Error("reconciliation-incomplete"))
+    }
+
     /// Look for a manually trashed source by its retained UID, content digest and receive time.
     async fn trashed_receipt(&mut self, _: u32, _: &str, _: i64) -> Result<Option<Mail>> {
         Ok(None)
     }
 
-    async fn move_to_trash(&mut self, _: &str, _: u32, _: u32, _: &str, _: i64) -> Result<()> {
+    /// Call before_write on the verified session immediately before issuing UID MOVE.
+    async fn move_to_trash(
+        &mut self,
+        _: &str,
+        _: u32,
+        _: u32,
+        _: &str,
+        _: i64,
+        _before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
         Err(Error("naver-trash-unavailable"))
     }
     async fn smart_folders(&mut self) -> Result<Vec<String>> {
@@ -60,6 +90,7 @@ pub trait Source {
     }
     async fn uids(&mut self, folder: &str, epoch: u32, start: u32, end: u32) -> Result<Vec<u32>>;
     async fn fetch(&mut self, folder: &str, epoch: u32, uid: u32) -> Result<Option<Mail>>;
+    /// If a STORE is necessary, commit before_write after identity checks and before sending it.
     async fn add_seen(
         &mut self,
         folder: &str,
@@ -67,6 +98,7 @@ pub trait Source {
         uid: u32,
         digest: &str,
         internal_date: i64,
+        before_write: impl FnOnce() -> Result<()>,
     ) -> Result<()>;
 }
 
@@ -177,6 +209,29 @@ pub(crate) async fn checked_command<S: AsyncRead + AsyncWrite + Unpin + Debug + 
     }
 }
 
+pub(crate) async fn advertises<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    extension: &str,
+) -> Result<bool> {
+    let mut advertised = None;
+    checked_command(s, "CAPABILITY", |row| {
+        if let Response::Capabilities(list) = row {
+            let present = list.iter().any(
+                |cap| matches!(cap, Capability::Atom(name) if name.eq_ignore_ascii_case(extension)),
+            );
+            if advertised
+                .replace(present)
+                .is_some_and(|prior| prior != present)
+            {
+                return Err(Error("reconciliation-incomplete"));
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    advertised.ok_or(Error("reconciliation-incomplete"))
+}
+
 pub(crate) async fn search_uids<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
     criteria: &str,
@@ -211,6 +266,29 @@ fn snapshot(m: Mailbox) -> Result<Snapshot> {
         }),
         _ => Err(Error("imap-missing-uid-metadata")),
     }
+}
+
+async fn range_uids<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<S>,
+    start: u32,
+    end: u32,
+) -> Result<Vec<u32>> {
+    if start == 0 || start > end {
+        return Err(Error("invalid-source-uids"));
+    }
+    let mut uids = search_uids(
+        session,
+        &format!("UID {start}:{end}"),
+        (end - start + 1) as usize,
+    )
+    .await?;
+    uids.sort_unstable();
+    if uids.iter().any(|uid| !(start..=end).contains(uid))
+        || uids.windows(2).any(|pair| pair[0] == pair[1])
+    {
+        return Err(Error("invalid-source-uids"));
+    }
+    Ok(uids)
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -347,27 +425,89 @@ async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
 }
 
 fn history_entry(attrs: &[AttributeValue<'_>], next_uid: u32) -> Result<Option<(u32, i64, bool)>> {
-    let (mut uid, mut date, mut flags) = (None, None, None);
-    for attr in attrs {
-        match attr {
-            AttributeValue::Uid(value) => uid = Some(*value),
-            AttributeValue::InternalDate(value) => date = Some(value.as_ref()),
-            AttributeValue::Flags(value) => flags = Some(value),
-            _ => (),
-        }
-    }
-    let uid = uid
+    let uid = attrs
+        .iter()
+        .find_map(|attr| match attr {
+            AttributeValue::Uid(uid) => Some(*uid),
+            _ => None,
+        })
         .filter(|&uid| uid > 0 && uid < next_uid)
         .ok_or(Error("invalid-source-uids"))?;
-    let flags = flags.ok_or(Error("imap-missing-flags"))?;
+    Ok(flags_and_date(attrs)?.map(|(seen, received)| (uid, received, seen)))
+}
+
+fn flags_and_date(attrs: &[AttributeValue<'_>]) -> Result<Option<(bool, i64)>> {
+    let flags = attrs
+        .iter()
+        .find_map(|a| match a {
+            AttributeValue::Flags(flags) => Some(flags),
+            _ => None,
+        })
+        .ok_or(Error("imap-missing-flags"))?;
     if flags.iter().any(|f| f.eq_ignore_ascii_case("\\Deleted")) {
         return Ok(None);
     }
-    let date = date.ok_or(Error("imap-missing-date"))?;
-    let received = chrono::DateTime::parse_from_str(date.trim(), "%d-%b-%Y %H:%M:%S %z")
-        .map_err(|_| Error("imap-missing-date"))?;
     let seen = flags.iter().any(|f| f.eq_ignore_ascii_case("\\Seen"));
-    Ok(Some((uid, received.timestamp(), seen)))
+    Ok(Some((seen, received_at(attrs)?)))
+}
+
+fn received_at(attrs: &[AttributeValue<'_>]) -> Result<i64> {
+    let date = attrs
+        .iter()
+        .find_map(|a| match a {
+            AttributeValue::InternalDate(date) => Some(date.as_ref()),
+            _ => None,
+        })
+        .ok_or(Error("imap-missing-date"))?;
+    chrono::DateTime::parse_from_str(date.trim(), "%d-%b-%Y %H:%M:%S %z")
+        .map(|d| d.timestamp())
+        .map_err(|_| Error("imap-missing-date"))
+}
+
+// A tagged OK with no matching row means the UID is gone. A rejected or
+// interrupted FETCH must stay retryable even if an untagged row arrived first.
+async fn checked_uid_fetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send, T>(
+    s: &mut Session<S>,
+    uid: u32,
+    fields: &str,
+    parse: impl Fn(&[AttributeValue<'_>]) -> Result<T>,
+) -> Result<Option<T>> {
+    let mut result = None;
+    let mut saw_uid = false;
+    checked_command(s, &format!("UID FETCH {uid} ({fields})"), |row| {
+        let Response::Fetch(_, attrs) = row else {
+            return Ok(());
+        };
+        let response_uid = attrs.iter().find_map(|attr| match attr {
+            AttributeValue::Uid(n) => Some(*n),
+            _ => None,
+        });
+        // Ignore unsolicited flag updates while waiting for the requested data.
+        let flags_only = attrs.iter().all(|attr| {
+            matches!(
+                attr,
+                AttributeValue::Uid(_) | AttributeValue::Flags(_) | AttributeValue::ModSeq(_)
+            )
+        });
+        if !flags_only && response_uid.is_none() {
+            return Err(Error("imap-missing-uid-metadata"));
+        }
+        if response_uid == Some(uid) {
+            saw_uid = true;
+            if !flags_only {
+                if result.is_some() {
+                    return Err(Error("reconciliation-incomplete"));
+                }
+                result = Some(parse(attrs)?);
+            }
+        }
+        Ok(())
+    })
+    .await?;
+    if saw_uid && result.is_none() {
+        return Err(Error("reconciliation-incomplete"));
+    }
+    Ok(result)
 }
 
 async fn fetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -375,49 +515,52 @@ async fn fetch<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     uid: u32,
     max: usize,
 ) -> Result<Option<Mail>> {
-    let set = uid.to_string();
-    let metadata: Vec<_> = s
-        .uid_fetch(&set, "(UID RFC822.SIZE)")
-        .await
-        .map_err(imap_error)?
-        .try_collect()
-        .await
-        .map_err(imap_error)?;
-    let Some(meta) = metadata.iter().find(|m| m.uid == Some(uid)) else {
+    let size = checked_uid_fetch(s, uid, "UID RFC822.SIZE", |attrs| {
+        attrs
+            .iter()
+            .find_map(|attr| match attr {
+                AttributeValue::Rfc822Size(n) => Some(*n as usize),
+                _ => None,
+            })
+            .ok_or(Error("imap-missing-size"))
+    })
+    .await?;
+    let Some(size) = size else {
         return Ok(None);
     };
-    let size = meta.size.ok_or(Error("imap-missing-size"))? as usize;
     if size > max {
         return Err(Error("message-too-large"));
     }
-    let messages: Vec<_> = s
-        .uid_fetch(&set, "(UID FLAGS INTERNALDATE BODY.PEEK[])")
-        .await
-        .map_err(imap_error)?
-        .try_collect()
-        .await
-        .map_err(imap_error)?;
-    let Some(m) = messages.iter().find(|m| m.uid == Some(uid)) else {
-        return Ok(None);
-    };
-    if m.flags().any(|flag| flag == Flag::Deleted) {
-        return Ok(None);
-    }
-    let raw = m.body().ok_or(Error("imap-missing-body"))?;
-    if raw.len() > max {
-        return Err(Error("message-too-large"));
-    }
-    if raw.len() != size {
-        return Err(Error("incomplete-source-body"));
-    }
-    Ok(Some(Mail {
-        raw: raw.to_vec(),
-        seen: m.flags().any(|f| f == Flag::Seen),
-        internal_date: m
-            .internal_date()
-            .ok_or(Error("imap-missing-date"))?
-            .timestamp(),
-    }))
+    let mail = checked_uid_fetch(s, uid, "UID FLAGS INTERNALDATE BODY.PEEK[]", |attrs| {
+        let Some((seen, internal_date)) = flags_and_date(attrs)? else {
+            return Ok(None);
+        };
+        let raw = attrs
+            .iter()
+            .find_map(|attr| match attr {
+                AttributeValue::BodySection {
+                    section: None,
+                    index: None,
+                    data: Some(bytes),
+                }
+                | AttributeValue::Rfc822(Some(bytes)) => Some(bytes.as_ref()),
+                _ => None,
+            })
+            .ok_or(Error("imap-missing-body"))?;
+        if raw.len() > max {
+            return Err(Error("message-too-large"));
+        }
+        if raw.len() != size {
+            return Err(Error("incomplete-source-body"));
+        }
+        Ok(Some(Mail {
+            raw: raw.to_vec(),
+            seen,
+            internal_date,
+        }))
+    })
+    .await?;
+    Ok(mail.flatten())
 }
 
 async fn verified_source<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -440,9 +583,9 @@ async fn verified_seen<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     folder: &str,
     epoch: u32,
     uid: u32,
-    digest: &str,
-    internal_date: i64,
+    (digest, internal_date): (&str, i64),
     max: usize,
+    before_write: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
     select(s, folder, epoch, Access::AddSeen).await?;
     if !verified_source(s, uid, digest, internal_date, max)
@@ -450,6 +593,7 @@ async fn verified_seen<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         .seen
     {
         // UID, content and receive time were checked on this connection; never reconnect here.
+        before_write()?;
         s.run_command_and_check_ok(format!("UID STORE {uid} +FLAGS.SILENT (\\Seen)"))
             .await
             .map_err(imap_error)?;
@@ -484,11 +628,11 @@ async fn verified_move<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     folder: &str,
     epoch: u32,
     uid: u32,
-    digest: &str,
-    internal_date: i64,
+    (digest, internal_date): (&str, i64),
     max: usize,
+    before_write: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    if !s.capabilities().await.map_err(imap_error)?.has_str("MOVE") {
+    if !advertises(s, "MOVE").await? {
         return Err(Error("naver-trash-unavailable"));
     }
     let target = trash_folder(s).await?;
@@ -501,6 +645,7 @@ async fn verified_move<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         uid < before.next_uid && search_uids(s, &format!("UID {uid}"), 1).await?.is_empty();
     select(s, folder, epoch, Access::Move).await?;
     verified_source(s, uid, digest, internal_date, max).await?;
+    before_write()?;
     s.uid_mv(uid.to_string(), &target)
         .await
         .map_err(imap_error)?;
@@ -540,7 +685,95 @@ async fn verified_move<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     Ok(())
 }
 
+async fn count_receipts<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    s: &mut Session<S>,
+    folder: &str,
+    epoch: u32,
+    dates: &HashSet<i64>,
+    max: usize,
+    mut pulse: impl FnMut() -> Result<()>,
+) -> Result<ReceiptCounts> {
+    let before = snapshot(timed(async { s.examine(folder).await.map_err(imap_error) }).await?)?;
+    if epoch != before.epoch {
+        return Err(Error("uidvalidity-changed"));
+    }
+    let mut listed = HashSet::new();
+    let mut candidates = Vec::new();
+    if before.next_uid > 1 && before.exists > 0 {
+        let command = format!(
+            "UID FETCH 1:{} (UID FLAGS INTERNALDATE)",
+            before.next_uid - 1
+        );
+        timed(checked_command(s, &command, |row| {
+            let Response::Fetch(_, attrs) = row else {
+                return Ok(());
+            };
+            // Unsolicited flag updates do not describe a listed message.
+            if !attrs
+                .iter()
+                .any(|a| matches!(a, AttributeValue::InternalDate(_)))
+            {
+                return Ok(());
+            }
+            let uid = attrs
+                .iter()
+                .find_map(|a| match a {
+                    AttributeValue::Uid(uid) => Some(*uid),
+                    _ => None,
+                })
+                .ok_or(Error("imap-missing-uid-metadata"))?;
+            if uid == 0 || uid >= before.next_uid || !listed.insert(uid) {
+                return Err(Error("reconciliation-incomplete"));
+            }
+            let date = received_at(attrs)?;
+            if dates.contains(&date) {
+                if flags_and_date(attrs)?.is_none() {
+                    return Err(Error("reconciliation-incomplete"));
+                }
+                candidates.push((uid, date));
+            }
+            Ok(())
+        }))
+        .await?;
+    }
+    if listed.len() != before.exists as usize {
+        return Err(Error("reconciliation-incomplete"));
+    }
+    let mut matches = ReceiptCounts::new();
+    for (uid, date) in candidates {
+        pulse()?;
+        let mail = timed(fetch(s, uid, max))
+            .await?
+            .filter(|m| m.internal_date == date)
+            .ok_or(Error("reconciliation-incomplete"))?;
+        *matches.entry((date, hash(&mail.raw))).or_default() += 1;
+    }
+    let after = snapshot(timed(async { s.examine(folder).await.map_err(imap_error) }).await?)?;
+    if before.epoch != after.epoch
+        || before.exists != after.exists
+        || before.next_uid != after.next_uid
+    {
+        return Err(Error("reconciliation-incomplete"));
+    }
+    Ok(matches)
+}
+
 impl Source for Naver {
+    async fn trash_name(&mut self) -> Result<String> {
+        timed(async { trash_folder(&mut self.connect().await?).await }).await
+    }
+
+    async fn receipt_counts(
+        &mut self,
+        folder: &str,
+        epoch: u32,
+        dates: &HashSet<i64>,
+        pulse: impl FnMut() -> Result<()>,
+    ) -> Result<ReceiptCounts> {
+        let mut session = timed(self.connect()).await?;
+        count_receipts(&mut session, folder, epoch, dates, self.max_bytes, pulse).await
+    }
+
     async fn trashed_receipt(&mut self, uid: u32, digest: &str, date: i64) -> Result<Option<Mail>> {
         timed(async {
             let mut s = self.connect().await?;
@@ -560,6 +793,7 @@ impl Source for Naver {
         uid: u32,
         digest: &str,
         internal_date: i64,
+        before_write: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         timed(async {
             verified_move(
@@ -567,9 +801,9 @@ impl Source for Naver {
                 folder,
                 epoch,
                 uid,
-                digest,
-                internal_date,
+                (digest, internal_date),
                 self.max_bytes,
+                before_write,
             )
             .await
         })
@@ -589,10 +823,8 @@ impl Source for Naver {
         timed(async {
             let mut session = self.connect().await?;
             session.examine(folder).await.map_err(imap_error)?;
-            Ok(session
-                .uid_search("UNSEEN UNDELETED")
-                .await
-                .map_err(imap_error)?
+            Ok(search_uids(&mut session, "UNSEEN UNDELETED", usize::MAX)
+                .await?
                 .len())
         })
         .await
@@ -610,15 +842,7 @@ impl Source for Naver {
         timed(async {
             let mut s = self.connect().await?;
             select(&mut s, folder, epoch, Access::Examine).await?;
-            let mut uids: Vec<_> = s
-                .uid_search(format!("UID {start}:{end}"))
-                .await
-                .map_err(imap_error)?
-                .into_iter()
-                .filter(|uid| *uid >= start && *uid <= end)
-                .collect();
-            uids.sort_unstable();
-            Ok(uids)
+            range_uids(&mut s, start, end).await
         })
         .await
     }
@@ -637,6 +861,7 @@ impl Source for Naver {
         uid: u32,
         digest: &str,
         internal_date: i64,
+        before_write: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         timed(async {
             let mut s = self.connect().await?;
@@ -645,9 +870,9 @@ impl Source for Naver {
                 folder,
                 epoch,
                 uid,
-                digest,
-                internal_date,
+                (digest, internal_date),
                 self.max_bytes,
+                before_write,
             )
             .await
         })
@@ -735,6 +960,48 @@ mod tests {
                 reply,
             ),
         ]
+    }
+
+    #[tokio::test]
+    async fn trash_review_requires_a_complete_stable_listing_and_only_peeks() {
+        let raw = b"From: test@example.invalid\r\n\r\nsynthetic";
+        let dates = [INTERNAL_DATE].into();
+        let listing = (
+            "UID FETCH 1:7 (UID FLAGS INTERNALDATE)".to_owned(),
+            b"* 1 FETCH (UID 7 FLAGS () INTERNALDATE \"12-Nov-2026 10:00:00 +0900\")\r\n".to_vec(),
+        );
+        for scenario in ["ok", "missing", "duplicate", "changed epoch", "rejected"] {
+            let mut script = vec![login(), selection("EXAMINE", 0)];
+            let mut metadata = listing.clone();
+            if scenario == "missing" {
+                metadata.1.clear();
+            }
+            if scenario == "duplicate" {
+                metadata.1.extend_from_slice(&listing.1);
+            }
+            script.push(metadata);
+            if matches!(scenario, "ok" | "changed epoch") {
+                script.extend(fetches(raw, ""));
+                script.push(selection("EXAMINE", u32::from(scenario == "changed epoch")));
+            }
+            let final_reply = if scenario == "rejected" {
+                "NO incomplete"
+            } else {
+                "OK complete"
+            };
+            let (mut s, task) = session_ending(script, Some(final_reply)).await;
+            let counts = count_receipts(&mut s, "INBOX", 0, &dates, 1_000, || Ok(())).await;
+            if scenario == "ok" {
+                assert_eq!(counts.unwrap().get(&(INTERNAL_DATE, hash(raw))), Some(&1));
+            } else {
+                assert!(counts.is_err());
+            }
+            if scenario == "duplicate" {
+                s.read_response().await.unwrap();
+            }
+            drop(s);
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]
@@ -846,14 +1113,100 @@ mod tests {
                 "INBOX",
                 epoch,
                 7,
-                &hash(raw),
-                mail.internal_date,
+                (&hash(raw), mail.internal_date),
                 25_000_000,
+                || Ok(()),
             )
             .await
             .unwrap();
             drop(s);
             task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn incomplete_fetch_or_capability_replies_never_authorize_a_naver_write() {
+        let raw = include_bytes!("../tests/fixtures/korean-multipart.eml");
+        for (end, error) in [(None, "network"), (Some("NO unavailable"), "imap-rejected")] {
+            for step in 0..=1 {
+                for include_row in [false, true] {
+                    let mut script = vec![login(), selection("SELECT", 0)];
+                    script.extend(fetches(raw, "").into_iter().take(step + 1));
+                    if !include_row {
+                        script.last_mut().unwrap().1.clear();
+                    }
+                    let (mut s, task) = session_ending(script, end).await;
+                    assert_eq!(
+                        verified_seen(
+                            &mut s,
+                            "INBOX",
+                            0,
+                            7,
+                            (&hash(raw), INTERNAL_DATE),
+                            25_000_000,
+                            || panic!("dispatch before tagged OK")
+                        )
+                        .await,
+                        Err(Error(error))
+                    );
+                    drop(s);
+                    task.await.unwrap();
+                }
+            }
+            let caps = (
+                "CAPABILITY".into(),
+                b"* CAPABILITY IMAP4rev1 MOVE\r\n".to_vec(),
+            );
+            let (mut s, task) = session_ending(vec![login(), caps], end).await;
+            assert_eq!(
+                verified_move(
+                    &mut s,
+                    "INBOX",
+                    0,
+                    7,
+                    (&hash(raw), INTERNAL_DATE),
+                    25_000_000,
+                    || panic!("dispatch on incomplete capabilities")
+                )
+                .await,
+                Err(Error(error))
+            );
+            drop(s);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn seen_checks_the_original_before_recording_dispatch_and_honors_a_failed_commit() {
+        let raw = include_bytes!("../tests/fixtures/korean-multipart.eml");
+        for (flags, result, recorded) in [
+            ("", Err(Error("state-write-or-read-failed")), true),
+            ("\\Seen", Ok(()), false),
+            ("\\Deleted", Err(Error("source-missing")), false),
+        ] {
+            let mut script = vec![login(), selection("SELECT", 0)];
+            script.extend(fetches(raw, flags));
+            let (mut s, task) = session(script).await;
+            let mut called = false;
+            assert_eq!(
+                verified_seen(
+                    &mut s,
+                    "INBOX",
+                    0,
+                    7,
+                    (&hash(raw), INTERNAL_DATE),
+                    25_000_000,
+                    || {
+                        called = true;
+                        Err(Error("state-write-or-read-failed"))
+                    }
+                )
+                .await,
+                result
+            );
+            assert_eq!(called, recorded);
+            drop(s);
+            task.await.unwrap(); // The fixture rejects any unlisted command, including STORE.
         }
     }
 
@@ -893,8 +1246,16 @@ mod tests {
                 script.push(("UID SEARCH UID 7".into(), b"* SEARCH\r\n".to_vec()));
             }
             let (mut s, task) = session(script).await;
-            let result =
-                verified_move(&mut s, "INBOX", 0, 7, &hash(raw), INTERNAL_DATE, 25_000_000).await;
+            let result = verified_move(
+                &mut s,
+                "INBOX",
+                0,
+                7,
+                (&hash(raw), INTERNAL_DATE),
+                25_000_000,
+                || Ok(()),
+            )
+            .await;
             assert_eq!(
                 result,
                 if after == 8 {
@@ -939,8 +1300,16 @@ mod tests {
                 }
             }
             let (mut s, task) = session(script).await;
-            let result =
-                verified_move(&mut s, "INBOX", 0, 7, &hash(raw), INTERNAL_DATE, 25_000_000).await;
+            let result = verified_move(
+                &mut s,
+                "INBOX",
+                0,
+                7,
+                (&hash(raw), INTERNAL_DATE),
+                25_000_000,
+                || Ok(()),
+            )
+            .await;
             assert_eq!(
                 result,
                 if !present_before && same_content && !still_in_source {
@@ -954,22 +1323,27 @@ mod tests {
         }
         let mut script = vec![login(), caps, list, trash(7), selection("SELECT", 0)];
         script.extend(fetches(raw, ""));
-        let (mut s, task) = session(script).await;
-        assert_eq!(
-            verified_move(
-                &mut s,
-                "INBOX",
-                0,
-                7,
-                &hash(raw),
-                INTERNAL_DATE + 1,
-                25_000_000
-            )
-            .await,
-            Err(Error("source-content-changed"))
-        );
-        drop(s);
-        task.await.unwrap();
+        for (date, expected) in [
+            (INTERNAL_DATE + 1, "source-content-changed"),
+            (INTERNAL_DATE, "state-write-or-read-failed"),
+        ] {
+            let (mut s, task) = session(script.clone()).await;
+            assert_eq!(
+                verified_move(
+                    &mut s,
+                    "INBOX",
+                    0,
+                    7,
+                    (&hash(raw), date),
+                    25_000_000,
+                    || Err(Error("state-write-or-read-failed"))
+                )
+                .await,
+                Err(Error(expected))
+            );
+            drop(s);
+            task.await.unwrap(); // No MOVE can follow a failed identity check or dispatch commit.
+        }
     }
 
     #[tokio::test]
@@ -993,7 +1367,10 @@ mod tests {
         ] {
             let (mut s, task) = session(script).await;
             assert_eq!(
-                verified_move(&mut s, "INBOX", 0, 7, "unused", INTERNAL_DATE, 10).await,
+                verified_move(&mut s, "INBOX", 0, 7, ("unused", INTERNAL_DATE), 10, || Ok(
+                    ()
+                ))
+                .await,
                 Err(Error("naver-trash-unavailable"))
             );
             drop(s);
@@ -1010,7 +1387,16 @@ mod tests {
             script.push(("UID STORE 7 +FLAGS.SILENT (\\Seen)".into(), vec![]));
             let (mut s, task) = session_ending(script, reply).await;
             assert_eq!(
-                verified_seen(&mut s, "INBOX", 0, 7, &hash(raw), INTERNAL_DATE, 25_000_000).await,
+                verified_seen(
+                    &mut s,
+                    "INBOX",
+                    0,
+                    7,
+                    (&hash(raw), INTERNAL_DATE),
+                    25_000_000,
+                    || Ok(())
+                )
+                .await,
                 Err(Error(expected))
             );
             drop(s);
@@ -1029,9 +1415,9 @@ mod tests {
                     "INBOX",
                     expected,
                     7,
-                    &hash(raw),
-                    INTERNAL_DATE,
-                    25_000_000
+                    (&hash(raw), INTERNAL_DATE),
+                    25_000_000,
+                    || Ok(())
                 )
                 .await,
                 Err(Error("uidvalidity-changed"))
@@ -1048,9 +1434,9 @@ mod tests {
                 "INBOX",
                 42,
                 7,
-                "wrong-hash",
-                INTERNAL_DATE,
-                25_000_000
+                ("wrong-hash", INTERNAL_DATE),
+                25_000_000,
+                || Ok(())
             )
             .await,
             Err(Error("source-content-changed"))
@@ -1071,9 +1457,9 @@ mod tests {
                 "INBOX",
                 42,
                 7,
-                &hash(raw),
-                INTERNAL_DATE,
-                25_000_000
+                (&hash(raw), INTERNAL_DATE),
+                25_000_000,
+                || Ok(())
             )
             .await,
             Err(Error("source-missing"))
@@ -1151,14 +1537,56 @@ mod tests {
                 "INBOX",
                 0,
                 7,
-                &hash(raw),
-                INTERNAL_DATE - 1,
-                25_000_000
+                (&hash(raw), INTERNAL_DATE - 1),
+                25_000_000,
+                || Ok(())
             )
             .await,
             Err(Error("source-content-changed"))
         );
         drop(s);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn uid_range_requires_a_search_list_and_its_successful_final_reply() {
+        for (response, status, expected) in [
+            (
+                "",
+                Some("OK complete"),
+                Err(Error("reconciliation-incomplete")),
+            ),
+            ("", Some("NO unavailable"), Err(Error("imap-rejected"))),
+            (
+                "* SEARCH 7\r\n",
+                Some("NO unavailable"),
+                Err(Error("imap-rejected")),
+            ),
+            ("* SEARCH 7\r\n", None, Err(Error("network"))),
+            ("* SEARCH\r\n", Some("OK complete"), Ok(vec![])),
+            ("* SEARCH 8 7\r\n", Some("OK complete"), Ok(vec![7, 8])),
+            (
+                "* SEARCH 7 7\r\n",
+                Some("OK complete"),
+                Err(Error("invalid-source-uids")),
+            ),
+            (
+                "* SEARCH 9\r\n",
+                Some("OK complete"),
+                Err(Error("invalid-source-uids")),
+            ),
+        ] {
+            let (mut session, task) = session_ending(
+                vec![
+                    login(),
+                    ("UID SEARCH UID 7:8".into(), response.as_bytes().to_vec()),
+                ],
+                status,
+            )
+            .await;
+            assert_eq!(range_uids(&mut session, 7, 8).await, expected);
+            drop(session);
+            task.await.unwrap();
+        }
     }
 }

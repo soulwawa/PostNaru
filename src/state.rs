@@ -1,6 +1,9 @@
 use crate::{
     config::{Config, InitialImport, private_write_new},
-    error::{Error, Result, exclusion_reason},
+    error::{
+        Error, Result, UNCONFIRMED_MOVE, UNCONFIRMED_TRASH_READ, UNKNOWN_EXCLUSION,
+        exclusion_reason,
+    },
 };
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::Serialize;
@@ -15,9 +18,14 @@ pub struct State {
     pub db: Connection,
 }
 
+fn skip_token(operations: &[String]) -> Option<String> {
+    (!operations.is_empty()).then(|| crate::hash(operations.join("\0").as_bytes()))
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum InitialCopy {
     New,
+    Queued,
     Retry,
     Linking,
     Completed,
@@ -32,6 +40,48 @@ pub struct QueueProgress {
     pub retrying: usize,
     pub held: usize,
     pub waiting: usize,
+    #[serde(default)]
+    pub dismissed: usize,
+    /// Included in completed. A historic Trash read also uses trash_done, so use the move event.
+    #[serde(default)]
+    pub completed_moves: usize,
+    #[serde(default)]
+    pub naver: NaverUpdates,
+}
+
+// These are follow-up operations on the same mail, outside the four delivery totals.
+#[derive(Default, Clone, Copy, PartialEq, Eq, Serialize, serde::Deserialize)]
+pub struct NaverUpdates {
+    pub read_pending: usize,
+    pub read_check: usize,
+    pub move_pending: usize,
+    pub move_check: usize,
+}
+
+impl NaverUpdates {
+    /// These receipts already appear under the excluded messages. Other follow-ups stay visible.
+    pub fn outside_exclusions(self, reasons: &BTreeMap<String, usize>) -> Self {
+        Self {
+            move_check: self
+                .move_check
+                .saturating_sub(reasons.get(UNCONFIRMED_MOVE).copied().unwrap_or(0)),
+            read_check: self
+                .read_check
+                .saturating_sub(reasons.get(UNCONFIRMED_TRASH_READ).copied().unwrap_or(0)),
+            ..self
+        }
+    }
+
+    pub(crate) fn rows(self) -> impl Iterator<Item = (&'static str, usize)> {
+        [
+            ("네이버 읽음 반영 대기", self.read_pending),
+            ("네이버 휴지통 이동 대기", self.move_pending),
+            ("네이버 읽음 반영 확인 필요", self.read_check),
+            ("네이버 휴지통 이동 확인 필요", self.move_check),
+        ]
+        .into_iter()
+        .filter(|(_, count)| *count > 0)
+    }
 }
 
 #[derive(Default)]
@@ -41,13 +91,48 @@ pub(crate) struct QueueHistory {
     pub reasons: BTreeMap<String, usize>,
 }
 
+impl QueueProgress {
+    pub fn total_label(self) -> String {
+        let total = self.completed + self.retrying + self.held + self.waiting;
+        let label = if self.dismissed > 0 {
+            "표시 중"
+        } else {
+            "전체"
+        };
+        format!("{label} {total}통")
+    }
+
+    /// Older monitor frames may only include reasons recorded in the most recent cycle.
+    pub fn exclusion_reasons(self, reasons: &BTreeMap<String, usize>) -> Vec<(&str, usize)> {
+        let mut rows: Vec<_> = reasons
+            .iter()
+            .filter(|(_, n)| **n > 0)
+            .map(|(reason, n)| (reason.as_str(), *n))
+            .collect();
+        let missing = self.held.saturating_sub(reasons.values().sum());
+        if missing > 0 {
+            if let Some((_, n)) = rows.iter_mut().find(|(s, _)| *s == UNKNOWN_EXCLUSION) {
+                *n += missing;
+            } else {
+                rows.push((UNKNOWN_EXCLUSION, missing));
+            }
+        }
+        rows.sort_unstable_by(|(a, na), (b, nb)| nb.cmp(na).then_with(|| a.cmp(b)));
+        rows
+    }
+}
+
 impl std::fmt::Display for QueueProgress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
             "완료 {}통 · 재확인 필요 {}통 · 자동 처리 제외 {}통 · 처리 대기 {}통",
             self.completed, self.retrying, self.held, self.waiting
-        )
+        )?;
+        for (label, count) in self.naver.rows() {
+            write!(f, " · {label} {count}통")?;
+        }
+        Ok(())
     }
 }
 
@@ -159,6 +244,7 @@ impl State {
             ("identity", identity.as_str()),
             ("binding", config.binding().as_str()),
             ("schema", "3"),
+            ("trash_baseline", "[]"),
             ("active", "0"),
         ] {
             state.set(k, v)?;
@@ -232,7 +318,10 @@ impl State {
         }
         match Self::open(dir, config, true) {
             Ok(state) => Ok(state.get("active")?.as_deref() == Some("1")),
-            Err(Error("activation-incomplete")) => Ok(false),
+            Err(Error("activation-incomplete")) => {
+                Self::open_checked(dir, config, OpenMode::PreviewActivation)?;
+                Ok(false)
+            }
             Err(error) => Err(error),
         }
     }
@@ -310,6 +399,11 @@ impl State {
                               ALTER TABLE events ADD COLUMN action TEXT NOT NULL DEFAULT 'read'",
             )?;
             state.set("schema", "3")?;
+        }
+        if !readonly && state.get("trash_baseline")?.is_none() {
+            // Older installations did not retain the Trash snapshot for unbound deliveries.
+            tx.execute("UPDATE copies SET trash_state=1 WHERE gmail_id IS NULL AND stage IN ('in_flight','marker_only','retry_requested')", [])?;
+            state.set("trash_baseline", "[]")?;
         }
         if matches!(
             mode,
@@ -391,7 +485,8 @@ impl State {
                 .as_ref()
                 .map(|(stage, same_source)| (stage.as_str(), *same_source))
             {
-                None | Some(("pending" | "prepared", _)) => InitialCopy::New,
+                None => InitialCopy::New,
+                Some(("pending" | "prepared", _)) => InitialCopy::Queued,
                 Some(("linking" | "label_pending", _)) => InitialCopy::Linking,
                 Some(("done" | "gone" | "trash_done", _)) => InitialCopy::Completed,
                 Some(("trash_pending", _)) => InitialCopy::Held,
@@ -405,6 +500,14 @@ impl State {
                 _ => InitialCopy::Excluded,
             },
         )
+    }
+
+    pub(crate) fn pending_count(&self, folder: Option<&str>) -> Result<usize> {
+        Ok(self.db.query_row(
+            "SELECT count(*) FROM copies WHERE stage IN ('pending','prepared') AND (?1 IS NULL OR folder=?1)",
+            [folder],
+            |row| row.get::<_, i64>(0),
+        )? as usize)
     }
 
     pub(crate) fn linking_count(&self, folder: &str) -> Result<usize> {
@@ -429,25 +532,50 @@ impl State {
 
     pub(crate) fn queue_history(&self, folders: &[String]) -> Result<QueueHistory> {
         let scope = serde_json::to_string(folders).map_err(|_| Error("state-corrupt"))?;
-        let mut stmt = self.db.prepare_cached(
-            "SELECT stage, error IS NOT NULL, CASE WHEN stage='held' THEN error END, count(*)
-             FROM copies WHERE folder IN (SELECT value FROM json_each(?)) GROUP BY 1, 2, 3",
-        )?;
-        let mut rows = stmt.query([scope])?;
+        // Older databases only had ordinary read events. Never infer a move from equal totals.
+        let action = if self.get("schema")?.as_deref() == Some("3") {
+            "e.action"
+        } else {
+            "'read'"
+        };
+        let mut stmt = self.db.prepare_cached(&format!(
+            "WITH trash_receipts AS (
+                SELECT e.copy_id, CASE WHEN count(DISTINCT ({action}='trash-move'))=1
+                    THEN min({action}='trash-move') END AS moving
+                FROM events e WHERE e.stage='uncertain' AND {action} IN ('trash-move','trash-read','trash-if-read')
+                GROUP BY e.copy_id),
+                moved AS (SELECT DISTINCT e.copy_id FROM events e WHERE e.stage='done' AND {action}='trash-move')
+             SELECT CASE WHEN c.stage='held' AND c.error='existing-mail-in-spam-or-trash'
+                    AND EXISTS(SELECT 1 FROM meta WHERE key='dismissed-skip:'||c.operation)
+                    THEN 'dismissed' WHEN c.stage='trash_done' AND m.copy_id IS NOT NULL THEN 'moved' ELSE c.stage END,
+                    c.error IS NOT NULL, CASE WHEN c.stage='held' THEN c.error END, t.moving, count(*)
+             FROM copies c LEFT JOIN trash_receipts t ON t.copy_id=c.id AND c.stage='held' AND c.error='trash-write-uncertain'
+             LEFT JOIN moved m ON m.copy_id=c.id AND c.stage='trash_done'
+             WHERE c.folder IN (SELECT value FROM json_each(?)) GROUP BY 1,2,3,4"
+        ))?;
+        let mut rows = stmt.query([&scope])?;
         let mut history = QueueHistory::default();
         let counts = &mut history.counts;
         while let Some(row) = rows.next()? {
-            let n = row.get::<_, i64>(3)? as usize;
+            let n = row.get::<_, i64>(4)? as usize;
             match row.get::<_, String>(0)?.as_str() {
+                "dismissed" => counts.dismissed += n,
                 "done" | "gone" => counts.completed += n,
-                "trash_done" => {
+                stage @ ("trash_done" | "moved") => {
                     counts.completed += n;
                     history.trash_done += n;
+                    if stage == "moved" {
+                        counts.completed_moves += n;
+                    }
                 }
                 "held" => {
                     counts.held += n;
                     let code = row.get::<_, Option<String>>(2)?;
-                    let reason = exclusion_reason(code.as_deref());
+                    let reason = match row.get::<_, Option<bool>>(3)? {
+                        Some(true) => UNCONFIRMED_MOVE,
+                        Some(false) => UNCONFIRMED_TRASH_READ,
+                        None => exclusion_reason(code.as_deref()),
+                    };
                     *history.reasons.entry(reason.to_owned()).or_default() += n;
                 }
                 "in_flight" | "marker_only" | "retry_requested" | "label_pending" => {
@@ -460,7 +588,72 @@ impl State {
                 _ => return Err(Error("state-corrupt")),
             }
         }
+        let mut events = self.db.prepare_cached(&format!(
+            "SELECT {action}='trash-move' AS moving, e.stage='pending', count(DISTINCT e.copy_id)
+             FROM events e JOIN copies c ON c.id=e.copy_id
+             WHERE c.folder IN (SELECT value FROM json_each(?))
+               AND e.stage IN ('pending','in_flight','held','uncertain')
+             GROUP BY 1,2"
+        ))?;
+        let mut rows = events.query([&scope])?;
+        while let Some(row) = rows.next()? {
+            let counter = match (row.get::<_, bool>(0)?, row.get::<_, bool>(1)?) {
+                (false, true) => &mut counts.naver.read_pending,
+                (false, false) => &mut counts.naver.read_check,
+                (true, true) => &mut counts.naver.move_pending,
+                (true, false) => &mut counts.naver.move_check,
+            };
+            *counter = row.get::<_, i64>(2)? as usize;
+        }
         Ok(history)
+    }
+
+    fn visible_gmail_skips(&self, folders: &[String]) -> Result<Vec<String>> {
+        let scope = serde_json::to_string(folders).map_err(|_| Error("state-corrupt"))?;
+        let mut stmt = self.db.prepare_cached(
+            "SELECT operation FROM copies WHERE stage='held' AND error='existing-mail-in-spam-or-trash'
+             AND folder IN (SELECT value FROM json_each(?))
+             AND NOT EXISTS(SELECT 1 FROM meta WHERE key='dismissed-skip:'||operation)
+             ORDER BY operation")?;
+        Ok(stmt
+            .query_map([scope], |row| row.get(0))?
+            .collect::<rusqlite::Result<_>>()?)
+    }
+
+    pub fn skip_notice_token(&self, folders: &[String]) -> Result<Option<String>> {
+        Ok(skip_token(&self.visible_gmail_skips(folders)?))
+    }
+
+    pub(crate) fn skip_notice_job(
+        &self,
+        folders: &[String],
+        shown: &str,
+        index: usize,
+    ) -> Result<Option<Job>> {
+        let tx = self.db.unchecked_transaction()?;
+        let operations = self.visible_gmail_skips(folders)?;
+        let job = match operations.get(index) {
+            Some(operation) if skip_token(&operations).as_deref() == Some(shown) => {
+                self.query_jobs("WHERE operation=?", [operation])?.pop()
+            }
+            _ => None,
+        };
+        tx.commit()?;
+        Ok(job)
+    }
+
+    /// A stale screen cannot acknowledge messages that arrived after it was displayed.
+    pub fn dismiss_gmail_skips(&self, folders: &[String], shown: &str) -> Result<Option<usize>> {
+        let tx = self.db.unchecked_transaction()?;
+        let operations = self.visible_gmail_skips(folders)?;
+        if skip_token(&operations).as_deref() != Some(shown) {
+            return Ok(None);
+        }
+        for operation in &operations {
+            self.set(&format!("dismissed-skip:{operation}"), "1")?;
+        }
+        tx.commit()?;
+        Ok(Some(operations.len()))
     }
 
     pub(crate) fn request_copy_retry(&self, folder: &str, epoch: u32, uid: u32) -> Result<()> {
@@ -487,12 +680,16 @@ impl State {
         epoch: u32,
         next_uid: u32,
         now: i64,
+        resume_cursor: bool,
     ) -> Result<()> {
         if let Some(folder) = self.folder(name)? {
             if folder.blocked || folder.epoch != epoch {
                 return Err(Error("uidvalidity-changed"));
             }
             self.observe_uidnext(&folder, next_uid)?;
+            if resume_cursor {
+                return Ok(());
+            }
             self.db.execute(
                 "UPDATE folders SET next_uid=?, activated=? WHERE name=?",
                 params![next_uid, now, name],
@@ -676,9 +873,35 @@ impl State {
         )?;
         Ok(())
     }
+    pub(crate) fn retry_event(
+        &self,
+        event_id: i64,
+        job: &Job,
+        error: Error,
+        now: i64,
+    ) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        tx.execute(
+            "UPDATE events SET error=? WHERE id=? AND stage='pending'",
+            params![error.0, event_id],
+        )?;
+        self.retry(job, error, now)?;
+        tx.commit()?;
+        Ok(())
+    }
     pub fn finish_copy(&self, job: &Job, gmail_id: &str) -> Result<()> {
-        self.db.execute("UPDATE copies SET stage='done',gmail_id=?,last_seen=initial_seen,retry_at=0,error=NULL WHERE id=?",
-            params![gmail_id,job.id])?;
+        self.finish_observed_copy(job, gmail_id, false)
+    }
+    pub(crate) fn finish_observed_copy(
+        &self,
+        job: &Job,
+        gmail_id: &str,
+        in_trash: bool,
+    ) -> Result<()> {
+        self.db.execute("UPDATE copies SET stage='done',gmail_id=?1,last_seen=initial_seen,retry_at=0,error=NULL,
+            trash_state=CASE WHEN gmail_id IS NOT NULL THEN trash_state WHEN NOT ?3 THEN 0
+            ELSE max(trash_state, EXISTS(SELECT 1 FROM json_each((SELECT value FROM meta WHERE key='trash_baseline')) WHERE value=?1)) END
+            WHERE id=?2", params![gmail_id,job.id,in_trash])?;
         Ok(())
     }
     pub(crate) fn job_label(&self, id: i64) -> Result<Option<String>> {
@@ -701,7 +924,7 @@ impl State {
     ) -> Result<()> {
         // Commit the stable destination and its read baseline before the first label write.
         let changed = self.db.execute(
-            "UPDATE copies SET stage=?5,gmail_id=?2,last_seen=?3,gmail_label=?4,retry_at=0,error=NULL
+            "UPDATE copies SET stage=?5,gmail_id=?2,last_seen=?3,gmail_label=?4,retry_at=0,error=NULL,trash_state=0
              WHERE id=?1 AND gmail_id IS NULL AND NOT EXISTS (SELECT 1 FROM copies WHERE gmail_id=?2)",
             params![id, gmail_id, baseline_seen, label, stage],
         )?;
@@ -734,6 +957,9 @@ impl State {
                 params![job.id, now],
             )?;
         }
+        if !mail.seen || mail.discarded() {
+            tx.execute("UPDATE events SET stage='skipped',error=NULL WHERE copy_id=? AND action='read' AND stage='pending'", [job.id])?;
+        }
         if mail.trash && policy.applies(mail.seen) {
             // Remember an existing or previously handled visit. A move back out re-arms the next visit.
             let armed = tx.execute(
@@ -751,16 +977,17 @@ impl State {
                 "UPDATE copies SET trash_state=0 WHERE id=? AND trash_state<>0",
                 [job.id],
             )?;
-            tx.execute("UPDATE events SET stage='skipped' WHERE copy_id=? AND action<>'read' AND stage='pending'", [job.id])?;
+            tx.execute("UPDATE events SET stage='skipped',error=NULL WHERE copy_id=? AND action<>'read' AND stage='pending'", [job.id])?;
         }
-        tx.execute(
-            "UPDATE copies SET last_seen=?,attempts=0,retry_at=0,error=NULL WHERE id=?",
-            params![mail.seen, job.id],
-        )?;
+        // The poll was due. Keep the backoff level if an unsent Naver action still needs a retry.
+        tx.execute("UPDATE copies SET last_seen=?2,retry_at=0,error=NULL,
+            attempts=CASE WHEN attempts>0 AND EXISTS(SELECT 1 FROM events WHERE copy_id=?1 AND stage='pending' AND error IS NOT NULL)
+            THEN attempts ELSE 0 END WHERE id=?1", params![job.id, mail.seen])?;
         tx.commit()?;
         Ok(())
     }
     pub fn recover_events(&self) -> Result<()> {
+        self.db.execute("UPDATE events SET stage='skipped' WHERE action='read' AND stage='held' AND error='source-missing'", [])?;
         self.db.execute("UPDATE events SET stage='uncertain',error=CASE WHEN action='read' THEN 'read-write-outcome-unknown' ELSE 'trash-write-uncertain' END WHERE stage='in_flight'", [])?;
         self.db.execute("UPDATE copies SET stage='held',error='trash-write-uncertain' WHERE stage IN ('done','trash_pending') AND id IN (SELECT copy_id FROM events WHERE stage='uncertain' AND action<>'read')", [])?;
         Ok(())

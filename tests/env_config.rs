@@ -1,6 +1,51 @@
 use std::process::Command;
 
 #[test]
+fn read_only_check_rejects_another_account_or_partial_history_before_login() {
+    use postnaru::{config::Config, state::State};
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+    config.naver_account = "source@naver.com".into();
+    config.gmail_account = "dest@gmail.com".into();
+    config.state_dir = dir.path().join("state");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    let check = |destination: &str| {
+        let output = Command::new(env!("CARGO_BIN_EXE_postnaru"))
+            .arg("--config")
+            .arg(&path)
+            .arg("check")
+            .env_clear()
+            .env("NAVER_EMAIL", &config.naver_account)
+            .env("GMAIL_EMAIL", destination)
+            .output()
+            .unwrap();
+        assert!(!output.status.success());
+        let json: serde_json::Value = serde_json::from_slice(&output.stderr).unwrap();
+        json["error"].as_str().unwrap().to_owned()
+    };
+    assert_eq!(check(&config.gmail_account), "naver-app-password-missing");
+    assert!(!config.state_dir.exists());
+    postnaru::state::prepare_dir(&config.state_dir).unwrap();
+    let state = State::create(&config.state_dir, &config).unwrap();
+    state.set("active", "1").unwrap();
+    assert_eq!(check("other@gmail.com"), "account-or-transport-changed");
+    assert_eq!(state.get("binding").unwrap(), Some(config.binding()));
+    assert_eq!(check(&config.gmail_account), "naver-app-password-missing");
+    state.set("active", "0").unwrap();
+    state
+        .db
+        .execute(
+            "INSERT INTO folders(name,epoch,next_uid,activated) VALUES ('INBOX',1,1,1)",
+            [],
+        )
+        .unwrap();
+    assert_eq!(check(&config.gmail_account), "activation-incomplete");
+    assert_eq!(state.get("active").unwrap().as_deref(), Some("0"));
+}
+
+#[test]
 fn an_active_pre_wizard_label_is_migrated_once_before_connecting() {
     use postnaru::{
         config::Config,

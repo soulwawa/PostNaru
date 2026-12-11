@@ -404,15 +404,23 @@ fn confirm_start(
     completed: &[&str],
     counts: &[ReviewRow<'_>],
     config: &mut Config,
+    dropped: usize,
     mut notice: &str,
 ) -> Result<ReviewAction> {
     loop {
+        let warning = if dropped > 0 {
+            format!(
+                "시작하면 새 범위에서 빠진 기존 대기 메일 {dropped}통은 가져오지 않습니다. {notice}"
+            )
+        } else {
+            notice.to_owned()
+        };
         match screen.pick(
             read,
             completed,
             &mut Page::Review { counts, config },
             1,
-            notice,
+            warning.trim_end(),
         )? {
             Choice::Focused(0) => choose_label(
                 read,
@@ -588,16 +596,20 @@ pub async fn configure<S: Source, D: Destination>(
                         held: row.held,
                         discarded: row.discarded,
                         linking: row.linking,
+                        queued: row.queued,
                         continuing_outside: row.continuing_outside,
                     })
                     .collect();
                 let completed = [folders.as_str(), range.as_str()];
+                let pending = history.map_or(Ok(0), |state| state.pending_count(None))?;
+                let retained = preview.iter().map(|row| row.queued).sum();
                 match confirm_start(
                     read,
                     &mut screen,
                     &completed,
                     &counts,
                     &mut selected,
+                    pending.saturating_sub(retained),
                     notice,
                 )? {
                     ReviewAction::BackToRange => continue 'range,

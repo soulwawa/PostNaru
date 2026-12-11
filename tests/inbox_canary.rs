@@ -82,13 +82,14 @@ impl<S: Source> Source for Guarded<S> {
         uid: u32,
         digest: &str,
         internal_date: i64,
+        before_write: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         let expected = self.check(folder, epoch, uid)?;
         if expected.digest != digest || expected.internal_date != internal_date {
             return Err(Error("canary-source-mismatch"));
         }
         self.inner
-            .add_seen(folder, epoch, uid, digest, internal_date)
+            .add_seen(folder, epoch, uid, digest, internal_date, before_write)
             .await
     }
 }
@@ -191,7 +192,16 @@ async fn guard_excludes_other_arrivals_and_rejects_changed_fixture_identity() {
             self.fetched.push(uid);
             Ok(Some(self.mail.clone()))
         }
-        async fn add_seen(&mut self, _: &str, _: u32, uid: u32, _: &str, _: i64) -> Result<()> {
+        async fn add_seen(
+            &mut self,
+            _: &str,
+            _: u32,
+            uid: u32,
+            _: &str,
+            _: i64,
+            before_write: impl FnOnce() -> Result<()>,
+        ) -> Result<()> {
+            before_write()?;
             self.written.push(uid);
             Ok(())
         }
@@ -222,15 +232,25 @@ async fn guard_excludes_other_arrivals_and_rejects_changed_fixture_identity() {
         assert!(source.fetch(folder, epoch, uid).await.is_err());
         assert!(
             source
-                .add_seen(folder, epoch, uid, &digest, 20)
+                .add_seen(folder, epoch, uid, &digest, 20, || Ok(()))
                 .await
                 .is_err()
         );
     }
     assert!(source.inner.fetched.is_empty());
     assert!(source.inner.written.is_empty());
-    assert!(source.add_seen("INBOX", 0, 11, "wrong", 20).await.is_err());
-    assert!(source.add_seen("INBOX", 0, 11, &digest, 21).await.is_err());
+    assert!(
+        source
+            .add_seen("INBOX", 0, 11, "wrong", 20, || Ok(()))
+            .await
+            .is_err()
+    );
+    assert!(
+        source
+            .add_seen("INBOX", 0, 11, &digest, 21, || Ok(()))
+            .await
+            .is_err()
+    );
     source.inner.mail.internal_date = 21;
     assert!(source.fetch("INBOX", 0, 11).await.is_err());
     source.inner.mail.internal_date = 20;
@@ -239,6 +259,9 @@ async fn guard_excludes_other_arrivals_and_rejects_changed_fixture_identity() {
     assert!(source.inner.written.is_empty());
     source.inner.mail.raw = b"synthetic".to_vec();
     assert!(source.fetch("INBOX", 0, 11).await.unwrap().is_some());
-    source.add_seen("INBOX", 0, 11, &digest, 20).await.unwrap();
+    source
+        .add_seen("INBOX", 0, 11, &digest, 20, || Ok(()))
+        .await
+        .unwrap();
     assert_eq!(source.inner.written, [11]);
 }
