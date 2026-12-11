@@ -61,7 +61,7 @@ enum Command {
     Monitor,
     /// Read local counts, errors, process lock and last success.
     Status,
-    /// Check recent successful sync; --liveness checks only the process lock.
+    /// Check recent success or active sync progress; --liveness checks only the process lock.
     Health {
         #[arg(long)]
         liveness: bool,
@@ -182,16 +182,23 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
             let state = State::open(&config.state_dir, &config, true)?;
             let running = state::is_running(&config.state_dir)?;
             if let Command::Health { liveness } = cli.command {
-                let last = state
-                    .get("last_success")?
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .unwrap_or(0);
-                if !running
-                    || (!liveness
-                        && (now() - last > (config.poll_seconds * 3 + 60) as i64
-                            || state.get("last_error")?.is_some_and(|s| !s.is_empty())))
-                {
+                if !running {
                     return Err(Error("unhealthy"));
+                }
+                if !liveness {
+                    let recent_success = state
+                        .get("last_success")?
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .is_some_and(|last| {
+                            (0..=(config.poll_seconds * 3 + 60) as i64)
+                                .contains(&now().saturating_sub(last))
+                        });
+                    if state.get("last_error")?.is_some_and(|e| !e.is_empty())
+                        || (!recent_success
+                            && !progress::sync_is_progressing(&config.state_dir).await)
+                    {
+                        return Err(Error("unhealthy"));
+                    }
                 }
             } else {
                 println!(

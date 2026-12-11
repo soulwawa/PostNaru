@@ -555,6 +555,7 @@ pub async fn cycle_with_progress<S: Source, D: Destination>(
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Work {
+    DiscoverMailboxes,
     Mailboxes,
     Account,
     Mail,
@@ -630,7 +631,7 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
     let label = state.copy_label(config)?;
     let copy_label = (!label.is_empty()).then_some(label.as_str());
     let mut report = Report::default();
-    progress(state, CycleUpdate::Working(Work::Mailboxes))?;
+    progress(state, CycleUpdate::Working(Work::DiscoverMailboxes))?;
     let (names, auto) = active_folders(state, source, config).await?;
     progress(state, CycleUpdate::Queue(&names, None))?;
     progress(state, CycleUpdate::Working(Work::Account))?;

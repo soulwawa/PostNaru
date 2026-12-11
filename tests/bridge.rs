@@ -2440,7 +2440,7 @@ async fn cycle_summary_distinguishes_new_holds_from_older_holds_and_outstanding_
 
 #[tokio::test]
 async fn read_checks_report_real_work_even_when_mail_totals_stay_the_same() {
-    use engine::Work::{Account, GmailRead, Mail, Mailboxes, NaverRead};
+    use engine::Work::{Account, DiscoverMailboxes, GmailRead, Mail, Mailboxes, NaverRead};
     let mut r = Rig::new().await;
     r.source.add("INBOX", mail(false, START + 1));
     r.source.add("INBOX", mail(false, START + 2));
@@ -2468,7 +2468,13 @@ async fn read_checks_report_real_work_even_when_mail_totals_stay_the_same() {
             assert_eq!(
                 steps,
                 [
-                    Mailboxes, Account, Mailboxes, Mail, Mail, GmailRead, GmailRead
+                    DiscoverMailboxes,
+                    Account,
+                    Mailboxes,
+                    Mail,
+                    Mail,
+                    GmailRead,
+                    GmailRead
                 ]
             );
             r.gmail.mail.get_mut("new1").unwrap().seen = true;
@@ -2477,7 +2483,12 @@ async fn read_checks_report_real_work_even_when_mail_totals_stay_the_same() {
             assert_eq!(
                 steps,
                 [
-                    Mailboxes, Account, Mailboxes, GmailRead, GmailRead, NaverRead
+                    DiscoverMailboxes,
+                    Account,
+                    Mailboxes,
+                    GmailRead,
+                    GmailRead,
+                    NaverRead
                 ]
             );
         }

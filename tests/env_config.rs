@@ -1,5 +1,73 @@
 use std::process::Command;
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn health_distinguishes_a_long_sync_from_a_stalled_worker() {
+    use postnaru::{
+        config::Config,
+        engine::Work,
+        now,
+        progress::{Feed, Frame},
+        state::{self, State},
+    };
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+    config.naver_account = "source@naver.com".into();
+    config.gmail_account = "dest@gmail.com".into();
+    config.state_dir = dir.path().join("state");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    state::prepare_dir(&config.state_dir).unwrap();
+    let lock = state::lock(&config.state_dir).unwrap();
+    let state = State::create(&config.state_dir, &config).unwrap();
+    state.set("active", "1").unwrap();
+    let feed = Feed::open(&config.state_dir).unwrap();
+    let healthy = || {
+        Command::new(env!("CARGO_BIN_EXE_postnaru"))
+            .arg("--config")
+            .arg(&path)
+            .arg("health")
+            .env_clear()
+            .env("NAVER_EMAIL", &config.naver_account)
+            .env("GMAIL_EMAIL", &config.gmail_account)
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let mut frame = Frame::default();
+    assert!(!healthy());
+    for step in [Work::DiscoverMailboxes, Work::Account] {
+        frame.working(step, now());
+        feed.publish(&frame);
+        assert!(!healthy());
+    }
+    frame.working(Work::GmailRead, now());
+    feed.publish(&frame);
+    assert!(healthy()); // First sync, no previous success.
+    state
+        .set("last_success", &(now() - 3600).to_string())
+        .unwrap();
+    assert!(healthy()); // Restart with an old success and current progress.
+    frame.working(Work::GmailRead, now() - 60);
+    feed.publish(&frame);
+    assert!(!healthy());
+    frame.working(Work::NaverRead, now());
+    feed.publish(&frame);
+    state.set("last_error", "network").unwrap();
+    assert!(!healthy());
+    state.set("last_error", "").unwrap();
+    frame.wait_until(now() + 60, None);
+    feed.publish(&frame);
+    assert!(!healthy());
+    drop(feed);
+    assert!(!healthy());
+    state.set("last_success", &now().to_string()).unwrap();
+    assert!(healthy());
+    drop(lock);
+    assert!(!healthy());
+}
+
 #[test]
 fn read_only_check_rejects_another_account_or_partial_history_before_login() {
     use postnaru::{config::Config, state::State};

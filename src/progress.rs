@@ -506,7 +506,7 @@ impl Frame {
             style(" ▶ 처리 중 ").black().on_cyan()
         };
         let task = match work.step {
-            Work::Mailboxes => "네이버 메일함 확인",
+            Work::DiscoverMailboxes | Work::Mailboxes => "네이버 메일함 확인",
             Work::Account => "Gmail 계정 확인",
             Work::Mail => "네이버 메일 가져오기",
             Work::GmailRead => "Gmail 읽음 상태 확인",
@@ -1043,6 +1043,20 @@ async fn read_frame(path: &Path) -> io::Result<Frame> {
     let mut data = Vec::new();
     socket.read_to_end(&mut data).await?;
     Ok(serde_json::from_slice(&data)?)
+}
+
+/// Read the running worker's last operation without contacting either mail provider.
+pub async fn sync_is_progressing(dir: &Path) -> bool {
+    let Ok(Ok(frame)) =
+        tokio::time::timeout(Duration::from_secs(1), read_frame(&dir.join(SOCKET))).await
+    else {
+        return false;
+    };
+    frame.next_check.is_none()
+        && frame.work.is_some_and(|work| {
+            !matches!(work.step, Work::DiscoverMailboxes | Work::Account)
+                && (0..QUIET_SECONDS).contains(&now().saturating_sub(work.at))
+        })
 }
 
 fn connection_error(dir: &Path, fallback: Error) -> Error {
