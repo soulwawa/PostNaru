@@ -36,6 +36,7 @@ pub struct Message {
     pub sent: bool,
     pub trash: bool,
     pub deleted: bool,
+    pub spam: bool,
     /// Set by IMAP reconciliation when the saved delivery label is still missing.
     pub missing_label: bool,
     pub raw: Option<Vec<u8>>,
@@ -48,7 +49,7 @@ impl Message {
         })
     }
     pub(crate) fn discarded(&self) -> bool {
-        self.trash || self.deleted
+        self.trash || self.deleted || self.spam
     }
 }
 
@@ -68,6 +69,17 @@ pub trait Destination {
     async fn identity(&mut self) -> Result<String>;
     async fn label(&mut self, name: &str) -> Result<String>;
     async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String>;
+    /// Persist the delivery intent immediately before the first possible message write.
+    async fn insert_with_intent(
+        &mut self,
+        raw: &[u8],
+        seen: bool,
+        label: Option<&str>,
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<String> {
+        before_write()?;
+        self.insert(raw, seen, label).await
+    }
     async fn get(&mut self, id: &str, raw: bool) -> Result<Option<Message>>;
     async fn reconcile(&mut self, job: &Job, label: Option<&str>) -> Result<Vec<Message>>;
     async fn complete_copy_label(&mut self, _job: &Job, _label: &str) -> Result<()> {
@@ -133,9 +145,18 @@ impl Destination for Backend {
         }
     }
     async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String> {
+        self.insert_with_intent(raw, seen, label, || Ok(())).await
+    }
+    async fn insert_with_intent(
+        &mut self,
+        raw: &[u8],
+        seen: bool,
+        label: Option<&str>,
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<String> {
         match self {
-            Self::Api(g) => g.insert(raw, seen, label).await,
-            Self::Imap(g) => g.insert(raw, seen, label).await,
+            Self::Api(g) => g.insert_with_intent(raw, seen, label, before_write).await,
+            Self::Imap(g) => g.insert_with_intent(raw, seen, label, before_write).await,
         }
     }
     async fn get(&mut self, id: &str, raw: bool) -> Result<Option<Message>> {
@@ -449,6 +470,17 @@ impl Gmail {
         query: &[(&str, String)],
         body: Option<Value>,
     ) -> Result<Value> {
+        self.request_with_intent(method, path, query, body, || Ok(()))
+            .await
+    }
+    async fn request_with_intent(
+        &mut self,
+        method: Method,
+        path: &str,
+        query: &[(&str, String)],
+        body: Option<Value>,
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<Value> {
         self.access_token().await?;
         let mut request = self
             .client
@@ -458,6 +490,7 @@ impl Gmail {
         if let Some(body) = body {
             request = request.json(&body);
         }
+        before_write()?;
         let res = request.send().await.map_err(|_| Error("network"))?;
         if res.status().as_u16() == 401 {
             self.expires = 0;
@@ -479,6 +512,7 @@ impl Gmail {
             seen: !labels.iter().any(|x| x == "UNREAD"),
             trash: labels.iter().any(|x| x == "TRASH"),
             deleted: false,
+            spam: labels.iter().any(|x| x == "SPAM"),
             missing_label: false,
             raw: value["raw"]
                 .as_str()
@@ -560,16 +594,26 @@ impl Destination for Gmail {
             .as_str().map(str::to_owned).ok_or(Error("invalid-api-response"))
     }
     async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String> {
+        self.insert_with_intent(raw, seen, label, || Ok(())).await
+    }
+    async fn insert_with_intent(
+        &mut self,
+        raw: &[u8],
+        seen: bool,
+        label: Option<&str>,
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<String> {
         let mut labels = vec!["INBOX"];
         labels.extend(label);
         if !seen {
             labels.push("UNREAD");
         }
-        self.request(
+        self.request_with_intent(
             Method::POST,
             "/messages",
             &[("internalDateSource", "receivedTime".into())],
             Some(json!({"raw":URL_SAFE_NO_PAD.encode(raw),"labelIds":labels})),
+            before_write,
         )
         .await?["id"]
             .as_str()

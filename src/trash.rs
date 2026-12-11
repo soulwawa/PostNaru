@@ -10,6 +10,108 @@ use crate::{
 use rusqlite::{OptionalExtension, params};
 use std::collections::{BTreeMap, HashSet};
 
+#[derive(Default)]
+pub struct MoveReview {
+    pub confirmed: usize,
+    pub issue: Option<Error>,
+}
+
+/// A lost MOVE response is never permission to send another MOVE. Only the local outcome changes.
+pub async fn recheck_moves<S: Source>(
+    state: &State,
+    source: &mut S,
+    folders: &[String],
+    now: i64,
+    force: bool,
+    mut pulse: impl FnMut() -> Result<()>,
+) -> Result<MoveReview> {
+    let eligible = "stage='held' AND error='trash-write-uncertain' AND digest<>'' AND internal_date IS NOT NULL
+        AND EXISTS(SELECT 1 FROM folders f WHERE f.name=copies.folder AND f.epoch=copies.epoch AND NOT f.blocked)
+        AND EXISTS(SELECT 1 FROM events e WHERE e.copy_id=copies.id AND e.stage='uncertain' AND e.action='trash-move')
+        AND (SELECT count(*) FROM events e WHERE e.copy_id=copies.id AND e.stage IN ('pending','in_flight','uncertain','held'))=1
+        AND NOT EXISTS(SELECT 1 FROM copies other WHERE other.digest=copies.digest AND other.internal_date=copies.internal_date AND other.id<>copies.id)";
+    let mut groups = BTreeMap::<(String, u32), Vec<(i64, (i64, String))>>::new();
+    let mut dates = HashSet::new();
+    for job in state.jobs(eligible, if force { i64::MAX } else { now })? {
+        if folders.contains(&job.folder)
+            && let Some(date) = job.internal_date
+        {
+            dates.insert(date);
+            groups
+                .entry((job.folder, job.epoch))
+                .or_default()
+                .push((job.id, (date, job.digest)));
+        }
+    }
+    let mut result = MoveReview::default();
+    if groups.is_empty() {
+        return Ok(result);
+    }
+    pulse()?;
+    let trash = source.trash_name().await?;
+    let boundary = source.snapshot(&trash).await?;
+    let in_trash = source
+        .receipt_counts(&trash, boundary.epoch, &dates, &mut pulse)
+        .await?;
+    let mut outcomes = Vec::new();
+    for ((folder, epoch), jobs) in groups {
+        if folder == trash {
+            return Err(Error("naver-trash-unavailable"));
+        }
+        pulse()?;
+        let dates = jobs
+            .iter()
+            .filter(|(_, key)| in_trash.get(key) == Some(&1))
+            .map(|(_, key)| key.0)
+            .collect::<HashSet<_>>();
+        let originals = if dates.is_empty() {
+            Default::default()
+        } else {
+            match source
+                .receipt_counts(&folder, epoch, &dates, &mut pulse)
+                .await
+            {
+                Ok(counts) => counts,
+                Err(e) if !e.fatal() && !e.blocks_account() => {
+                    result.issue = Some(e);
+                    continue;
+                }
+                Err(e) => return Err(e),
+            }
+        };
+        for (id, key) in jobs {
+            outcomes.push((
+                id,
+                in_trash.get(&key) == Some(&1) && !originals.contains_key(&key),
+            ));
+        }
+    }
+    // A restore or a new delivery during the cross-folder comparison invalidates this scan.
+    if outcomes.iter().any(|(_, confirmed)| *confirmed)
+        && source.snapshot(&trash).await? != boundary
+    {
+        return Err(Error("reconciliation-incomplete"));
+    }
+    let tx = state.db.unchecked_transaction()?;
+    for (id, confirmed) in outcomes {
+        if confirmed {
+            let events = tx.execute(
+                "UPDATE events SET stage='done',error=NULL WHERE copy_id=? AND stage='uncertain' AND action='trash-move'", [id])?;
+            let copies = tx.execute(
+                "UPDATE copies SET stage='trash_done',error=NULL,attempts=0,retry_at=0 WHERE id=? AND stage='held' AND error='trash-write-uncertain'", [id])?;
+            if events != 1 || copies != 1 {
+                return Err(Error("state-corrupt"));
+            }
+            result.confirmed += 1;
+        } else {
+            tx.execute("UPDATE copies SET retry_at=? WHERE id=? AND stage='held' AND error='trash-write-uncertain'",
+                params![now.saturating_add(900),id])?;
+        }
+    }
+    tx.commit()?;
+    Ok(result)
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Policy {
     #[default]
@@ -275,8 +377,10 @@ pub(crate) fn save(
     state
         .db
         .execute("UPDATE copies SET trash_state=0 WHERE trash_state<>0", [])?;
+    // A lost delivery reply can leave the Gmail ID unknown until after confirmation.
+    let ids = serde_json::to_string(baseline).map_err(|_| Error("state-corrupt"))?;
+    state.set("trash_baseline", &ids)?;
     if !baseline.is_empty() {
-        let ids = serde_json::to_string(baseline).map_err(|_| Error("state-corrupt"))?;
         state.db.execute(
             "UPDATE copies SET trash_state=1 WHERE gmail_id IN (SELECT value FROM json_each(?))",
             [ids],

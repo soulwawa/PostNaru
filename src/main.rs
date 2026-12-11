@@ -61,7 +61,7 @@ enum Command {
     Monitor,
     /// Read local counts, errors, process lock and last success.
     Status,
-    /// Check recent successful sync; --liveness checks only the process lock.
+    /// Check recent success or active sync progress; --liveness checks only the process lock.
     Health {
         #[arg(long)]
         liveness: bool,
@@ -125,7 +125,7 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
             let can_stop =
                 std::env::var("POSTNARU_MONITOR_CONTROL").as_deref() == Ok("docker-stop");
             if let progress::MonitorExit::StopRequested =
-                progress::monitor(&config.state_dir, can_stop).await?
+                progress::monitor(&config, can_stop).await?
             {
                 // The launcher owns the Docker connection and the ID of the displayed container.
                 std::process::exit(20);
@@ -141,6 +141,8 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
             Ok(())
         }
         Command::Check => {
+            // A fresh or empty volume is valid. A populated one must belong to this account pair.
+            State::already_active(&config.state_dir, &config)?;
             let mut source = Naver::new(&config)?;
             let mut dest = Backend::new(&config)?;
             engine::check_identity(&mut dest, &config).await?;
@@ -180,16 +182,23 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
             let state = State::open(&config.state_dir, &config, true)?;
             let running = state::is_running(&config.state_dir)?;
             if let Command::Health { liveness } = cli.command {
-                let last = state
-                    .get("last_success")?
-                    .and_then(|v| v.parse::<i64>().ok())
-                    .unwrap_or(0);
-                if !running
-                    || (!liveness
-                        && (now() - last > (config.poll_seconds * 3 + 60) as i64
-                            || state.get("last_error")?.is_some_and(|s| !s.is_empty())))
-                {
+                if !running {
                     return Err(Error("unhealthy"));
+                }
+                if !liveness {
+                    let recent_success = state
+                        .get("last_success")?
+                        .and_then(|value| value.parse::<i64>().ok())
+                        .is_some_and(|last| {
+                            (0..=(config.poll_seconds * 3 + 60) as i64)
+                                .contains(&now().saturating_sub(last))
+                        });
+                    if state.get("last_error")?.is_some_and(|e| !e.is_empty())
+                        || (!recent_success
+                            && !progress::sync_is_progressing(&config.state_dir).await)
+                    {
+                        return Err(Error("unhealthy"));
+                    }
                 }
             } else {
                 println!(
@@ -395,13 +404,40 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
             let mut last_issue = None;
             let feed = progress::Feed::open(&config.state_dir).ok();
             let mut frame = progress::Frame::default();
-            loop {
+            let mut selected = Vec::new();
+            let mut review_requested = false;
+            'daemon: loop {
                 frame.begin_cycle();
                 let show_progress = |state: &State, update: engine::CycleUpdate<'_>| {
                     let (folders, issue) = match update {
+                        engine::CycleUpdate::ReviewRequest(request) => {
+                            if let Some(feed) = &feed {
+                                feed.accept_actions(
+                                    state,
+                                    &selected,
+                                    &mut frame,
+                                    &mut review_requested,
+                                )?;
+                                *request = std::mem::take(&mut review_requested);
+                            }
+                            return Ok(());
+                        }
+                        engine::CycleUpdate::ReviewFinished(n, error) => {
+                            frame.review_finished(n, error);
+                            if let Some(feed) = &feed {
+                                feed.publish(&frame);
+                            }
+                            return Ok(());
+                        }
                         engine::CycleUpdate::Working(step) => {
                             if let Some(feed) = &feed {
                                 frame.working(step, now());
+                                feed.accept_actions(
+                                    state,
+                                    &selected,
+                                    &mut frame,
+                                    &mut review_requested,
+                                )?;
                                 feed.publish(&frame);
                             }
                             return Ok(());
@@ -409,19 +445,22 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                         engine::CycleUpdate::Queue(folders, issue) => (folders, issue),
                     };
                     let (counts, reasons) = state.queue_progress_with_reasons(folders)?;
+                    if selected != folders {
+                        selected = folders.to_vec();
+                    }
                     if human_logs {
                         if last_progress != Some(counts) {
-                            let total =
-                                counts.completed + counts.retrying + counts.held + counts.waiting;
-                            println!("전체 {total}통 · {counts}");
+                            let summary = state::QueueProgress {
+                                naver: counts.naver.outside_exclusions(&reasons),
+                                ..counts
+                            };
+                            println!("{} · {summary}", counts.total_label());
                         }
                         if last_progress.is_none() && counts.held > 0 {
-                            for (reason, n) in &reasons {
-                                println!("  제외 사유 · {n}통 · {reason}");
+                            println!("건너뛴 메일 {}통의 사유", counts.held);
+                            for (reason, n) in counts.exclusion_reasons(&reasons) {
+                                println!("  {n}통 · {reason}");
                             }
-                            println!(
-                                "  제외된 메일은 자동 재시도와 네이버 읽음 반영 대상에서 빠집니다."
-                            );
                         }
                         if let Some(e) = issue.filter(|e| Some(*e) != last_issue) {
                             println!("  {}", e.progress_message());
@@ -434,6 +473,8 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                     }
                     if let Some(feed) = &feed {
                         frame.observe(counts, reasons, issue);
+                        frame.update_skip_token(state, folders)?;
+                        feed.accept_actions(state, folders, &mut frame, &mut review_requested)?;
                         feed.publish(&frame);
                     }
                     last_progress = Some(counts);
@@ -494,11 +535,51 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                         delay
                     }
                 };
+                let next_check = now().saturating_add(delay as i64);
+                let deadline = tokio::time::Instant::now() + Duration::from_secs(delay);
                 if let Some(feed) = &feed {
-                    frame.wait_until(now().saturating_add(delay as i64), issue);
+                    frame.wait_until(next_check, issue);
                     feed.publish(&frame);
                 }
-                tokio::select! {_=tokio::time::sleep(Duration::from_secs(delay))=>{}, _=&mut shutdown=>break}
+                loop {
+                    if let Some(feed) = &feed {
+                        feed.accept_actions(&state, &selected, &mut frame, &mut review_requested)?;
+                        if std::mem::take(&mut review_requested) {
+                            let review = postnaru::trash::recheck_moves(
+                                &state,
+                                &mut source,
+                                &selected,
+                                now(),
+                                true,
+                                || {
+                                    frame.working(engine::Work::CheckTrash, now());
+                                    feed.publish(&frame);
+                                    Ok(())
+                                },
+                            );
+                            let result = tokio::select! {
+                                result = review => result,
+                                _ = &mut shutdown => break 'daemon,
+                            };
+                            let (n, error) = match result {
+                                Ok(review) => (review.confirmed, review.issue),
+                                Err(e) if e.fatal() => return Err(e),
+                                Err(e) => (0, Some(e)),
+                            };
+                            let (counts, reasons) = state.queue_progress_with_reasons(&selected)?;
+                            frame.observe(counts, reasons, error);
+                            frame.update_skip_token(&state, &selected)?;
+                            frame.review_finished(n, error);
+                            frame.wait_until(next_check, issue);
+                            feed.publish(&frame);
+                        }
+                    }
+                    tokio::select! {
+                        _ = tokio::time::sleep_until(deadline) => break,
+                        _ = &mut shutdown => break 'daemon,
+                        ready = progress::Feed::actions_ready(feed.as_ref()) => ready?,
+                    }
+                }
             }
             if human_logs {
                 println!("동기화를 중지했습니다.");

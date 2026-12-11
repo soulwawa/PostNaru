@@ -208,6 +208,7 @@ mod tests {
             sent: false,
             trash: false,
             deleted: false,
+            spam: false,
             missing_label: false,
             raw: Some(sent),
         };

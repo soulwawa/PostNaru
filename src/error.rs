@@ -49,6 +49,9 @@ impl Error {
     }
     pub(crate) fn description(self) -> Option<&'static str> {
         Some(match self.0 {
+            "naver-review-timeout" => {
+                "네이버 휴지통 조회 시간이 길어졌습니다. 다음 확인 때 다시 조회합니다."
+            }
             "monitor-terminal-required" => "진행 화면은 터미널에서 열어 주세요.",
             "monitor-unavailable" => "실행 중인 동기화의 진행 화면에 연결할 수 없습니다.",
             "monitor-disconnected" => "진행 화면 연결이 끊겨 현재 연동 상태를 확인할 수 없습니다.",
@@ -99,6 +102,9 @@ impl Error {
             }
             "gmail-read-timeout" => "Gmail 응답이 늦어 메일을 읽었는지 확인하지 못했습니다.",
             "naver-fetch-timeout" => "네이버 응답이 늦어 메일 원문을 가져오지 못했습니다.",
+            "naver-before-write-timeout" => {
+                "네이버 원본을 확인하다 시간이 초과됐습니다. 변경 요청을 보내기 전이어서 자동으로 다시 시도합니다."
+            }
             "naver-trash-unavailable" => {
                 "네이버의 휴지통 또는 안전한 메일 이동 기능을 확인하지 못했습니다."
             }
@@ -108,14 +114,12 @@ impl Error {
             "trash-no-longer-eligible" => {
                 "미리보기 이후 메일 상태나 적용 범위가 달라 해당 메일을 건너뛰었습니다."
             }
-            "naver-read-timeout" => {
-                "네이버가 읽음 처리 요청에 제시간에 응답하지 않았습니다. 해당 메일의 읽음 상태를 확인해 주세요."
+            "naver-read-timeout" | "read-write-outcome-unknown" => {
+                "네이버에 보낸 읽음 요청의 결과를 확인하지 못했습니다. 네이버에서 해당 메일의 읽음 상태를 확인해 주세요."
             }
             "gmail-account-check-timeout" => "Gmail 응답이 늦어 계정 연결을 확인하지 못했습니다.",
             "naver-mailbox-timeout" => "네이버 응답이 늦어 메일함을 확인하지 못했습니다.",
-            "existing-mail-in-spam-or-trash" => {
-                "Gmail 스팸함 또는 휴지통에서 같은 메일 ID를 찾아 이 메일을 자동 처리에서 제외했습니다."
-            }
+            "existing-mail-in-spam-or-trash" => GMAIL_SKIPPED,
             "existing-original-mismatch" => {
                 "같은 메일 ID로 찾은 Gmail 메일의 내용이 네이버 원문과 다릅니다."
             }
@@ -129,10 +133,10 @@ impl Error {
                 "Gmail에서 찾은 메일 1통의 라벨을 확인하지 못했습니다. 재전송 없이 이 메일만 다시 확인합니다."
             }
             "copy-label-removed" => {
-                "이전에 선택한 Gmail 라벨을 찾을 수 없어 이 메일의 라벨 적용을 기다립니다."
+                "이전에 선택한 Gmail 라벨이 사라졌습니다. 다음 확인에서 메일 연결을 마무리합니다."
             }
             "copy-label-outside-inbox" => {
-                "Gmail 받은편지함에서 해당 메일을 찾지 못해 라벨 적용을 기다립니다."
+                "Gmail 받은편지함에서 메일이 이동했습니다. 다음 확인에서 전체보관함을 조회합니다."
             }
             "uidvalidity-changed" | "uidnext-regressed" | "source-uid-reused" => {
                 "네이버 메일함의 메일 번호가 바뀌어 기존 기록과 대조할 수 없습니다."
@@ -164,13 +168,16 @@ impl Error {
 }
 
 pub(crate) const UNKNOWN_EXCLUSION: &str = "저장된 기록에서 사유를 확인할 수 없음";
+pub(crate) const UNCONFIRMED_MOVE: &str = "네이버 휴지통에 있는지 아직 확인하지 못했습니다.";
+pub(crate) const GMAIL_SKIPPED: &str =
+    "Gmail 스팸함이나 휴지통에 있던 메일과 중복될 수 있어 가져오지 않았습니다.";
+pub(crate) const UNCONFIRMED_TRASH_READ: &str =
+    "네이버에서 읽음으로 표시하려 했지만 결과를 확인하지 못했습니다.";
 
 // Stored codes can come from older versions. Only fixed text goes to the monitor.
 pub(crate) fn exclusion_reason(code: Option<&str>) -> &'static str {
     match code {
-        Some("existing-mail-in-spam-or-trash") => {
-            "Gmail 스팸함이나 휴지통에서 같은 메일 ID를 찾았습니다."
-        }
+        Some("existing-mail-in-spam-or-trash") => GMAIL_SKIPPED,
         Some("trash-no-longer-eligible") => "휴지통 미리보기의 적용 조건이 바뀜",
         Some("trash-write-uncertain") => "네이버 휴지통 처리 결과를 확인할 수 없음",
         Some("naver-trash-unavailable") => "네이버 휴지통 이동 기능을 확인할 수 없음",

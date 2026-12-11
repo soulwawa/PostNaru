@@ -2,17 +2,34 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 mkdir -p evidence/local-checks
+export COMPOSE_DISABLE_ENV_FILE=1
+bash tests/clean_images.sh
 project="postnaru-test-$(date -u +%Y%m%d%H%M%S)-$$"
 compose=(docker compose -p "$project" -f compose.test.yaml)
 volume="${project}_synthetic-state"
+images=("${project}-synthetic" "${project}-bridge")
+for image in "${images[@]}"; do
+  if docker image inspect "$image" >/dev/null 2>&1; then
+    echo "Synthetic test image already exists: $image" >&2
+    exit 1
+  fi
+done
 if docker volume inspect "$volume" >/dev/null 2>&1 || [[ -n "$("${compose[@]}" --profile live ps --all --quiet)" ]]; then
   echo 'Synthetic test name already in use.' >&2
   exit 1
 fi
 cleanup() {
-  "${compose[@]}" --profile live down --volumes --rmi local
+  local result=0
+  "${compose[@]}" --profile live down --volumes --rmi local || result=1
+  # A failed build or run can leave a tagged image without a Compose container.
+  for image in "${images[@]}"; do
+    if docker image inspect "$image" >/dev/null 2>&1; then
+      docker image rm "$image" || result=1
+    fi
+  done
+  return "$result"
 }
-trap cleanup EXIT
+trap 'cleanup || exit 1' EXIT
 {
   "${compose[@]}" build synthetic
   if result=$("${compose[@]}" run -T --rm --entrypoint postnaru synthetic activate --if-needed --interactive </dev/null 2>&1); then
@@ -53,7 +70,7 @@ trap cleanup EXIT
     if [[ "$runtime_log" == *'초 뒤에 다시 시도합니다.'* ]]; then break; fi
     sleep 1
   done
-  COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_FILE="$PWD/compose.test.yaml" COMPOSE_PROJECT_NAME="$project" python3 tests/monitor_pty.py
+  COMPOSE_FILE="$PWD/compose.test.yaml" COMPOSE_PROJECT_NAME="$project" python3 tests/monitor_pty.py
   test "$(docker inspect --format '{{.State.Status}} {{.RestartCount}}' "$runtime_id")" = 'exited 0'
   test "$(docker inspect --format '{{.State.ExitCode}}' "$runtime_id")" = 0
   runtime_log=$(docker logs "$runtime_id" 2>&1)
@@ -61,7 +78,7 @@ trap cleanup EXIT
   [[ "$runtime_log" == *'전체 2통 · 완료 1통 · 재확인 필요 0통 · 자동 처리 제외 0통 · 처리 대기 1통'* ]]
   [[ "$runtime_log" == *'메일 서버에 연결하지 못했습니다.'*'60초 뒤에 다시 시도합니다.'* ]]
   [[ "$runtime_log" == *'동기화를 중지했습니다.'* && "$runtime_log" != *'{"'* ]]
-  COMPOSE_DISABLE_ENV_FILE=1 COMPOSE_FILE="$PWD/compose.test.yaml" COMPOSE_PROJECT_NAME="$project" ./scripts/start.sh </dev/null
+  COMPOSE_FILE="$PWD/compose.test.yaml" COMPOSE_PROJECT_NAME="$project" ./scripts/start.sh </dev/null
   runtime_id=$("${compose[@]}" ps --quiet bridge)
   docker exec "$runtime_id" postnaru --config /state/synthetic-config.toml health --liveness
   docker stop --timeout 10 "$runtime_id"

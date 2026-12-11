@@ -25,8 +25,10 @@ struct FakeSource {
     toggle_seen_on_snapshot: Vec<u32>,
     error: Option<Error>,
     lost_store: bool,
+    fail_before_write: Option<Error>,
     fail_store_commit: Option<PathBuf>,
     fail_fetch_uid: Option<u32>,
+    search_error: Option<Error>,
 }
 impl FakeSource {
     fn add(&mut self, folder: &str, mail: Mail) -> u32 {
@@ -47,6 +49,31 @@ impl FakeSource {
     }
 }
 impl Source for FakeSource {
+    async fn trash_name(&mut self) -> Result<String> {
+        self.error.map_or_else(|| Ok("Trash".into()), Err)
+    }
+    async fn receipt_counts(
+        &mut self,
+        folder: &str,
+        epoch: u32,
+        dates: &HashSet<i64>,
+        mut pulse: impl FnMut() -> Result<()>,
+    ) -> Result<postnaru::source::ReceiptCounts> {
+        pulse()?;
+        if let Some(e) = self.search_error {
+            return Err(e);
+        }
+        self.check(folder, epoch)?;
+        let mut counts = postnaru::source::ReceiptCounts::new();
+        for ((name, _), mail) in &self.mail {
+            if name == folder && dates.contains(&mail.internal_date) {
+                *counts
+                    .entry((mail.internal_date, hash(&mail.raw)))
+                    .or_default() += 1;
+            }
+        }
+        Ok(counts)
+    }
     async fn trashed_receipt(&mut self, uid: u32, digest: &str, date: i64) -> Result<Option<Mail>> {
         Ok(self
             .mail
@@ -61,6 +88,7 @@ impl Source for FakeSource {
         uid: u32,
         digest: &str,
         date: i64,
+        before_write: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         self.check(folder, epoch)?;
         let key = (folder.to_owned(), uid);
@@ -68,6 +96,10 @@ impl Source for FakeSource {
         if hash(&mail.raw) != digest || mail.internal_date != date {
             return Err(Error("source-content-changed"));
         }
+        if let Some(e) = self.fail_before_write.take() {
+            return Err(e);
+        }
+        before_write()?;
         let mail = self.mail.remove(&key).unwrap();
         self.add("Trash", mail);
         if self.lost_store {
@@ -107,6 +139,9 @@ impl Source for FakeSource {
         })
     }
     async fn uids(&mut self, folder: &str, epoch: u32, start: u32, end: u32) -> Result<Vec<u32>> {
+        if let Some(error) = self.search_error {
+            return Err(error);
+        }
         self.check(folder, epoch)?;
         Ok(self
             .mail
@@ -145,6 +180,7 @@ impl Source for FakeSource {
         uid: u32,
         digest: &str,
         internal_date: i64,
+        before_write: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
         self.check(folder, epoch)?;
         let mail = self
@@ -154,6 +190,10 @@ impl Source for FakeSource {
         if hash(&mail.raw) != digest || mail.internal_date != internal_date {
             return Err(Error("source-content-changed"));
         }
+        if let Some(e) = self.fail_before_write.take() {
+            return Err(e);
+        }
+        before_write()?;
         mail.seen = true;
         self.writes.push((folder.into(), uid));
         if let Some(path) = self.fail_store_commit.take() {
@@ -176,6 +216,7 @@ struct FakeGmail {
     lose_response: bool,
     merge_sent: bool,
     reject_before_insert: Option<Error>,
+    lose_write_without_delivery: bool,
     error: Option<Error>,
     fail_commit: Option<PathBuf>,
     identity: String,
@@ -193,7 +234,7 @@ impl FakeGmail {
     fn existing(&mut self, id: &str, source: &[u8], seen: bool) {
         self.originals.insert(source.to_vec(), id.to_owned());
         self.mail.insert(id.into(), Message {
-            id: id.into(), seen, trash: false, deleted: false, sent: false, missing_label: false,
+            id: id.into(), seen, trash: false, deleted: false, spam: false, sent: false, missing_label: false,
             raw: Some([b"Delivered-To: older@example.invalid\r\nX-Forwarded-Encrypted: trace\r\nReceived: trace\r\n".as_slice(), source].concat()),
         });
     }
@@ -240,11 +281,24 @@ impl Destination for FakeGmail {
         Ok(name.into())
     }
     async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String> {
+        self.insert_with_intent(raw, seen, label, || Ok(())).await
+    }
+    async fn insert_with_intent(
+        &mut self,
+        raw: &[u8],
+        seen: bool,
+        label: Option<&str>,
+        before_write: impl FnOnce() -> Result<()>,
+    ) -> Result<String> {
+        if let Some(error) = self.reject_before_insert {
+            return Err(error);
+        }
+        before_write()?;
         if self.hang_insert {
             std::future::pending::<()>().await;
         }
-        if let Some(error) = self.reject_before_insert {
-            return Err(error);
+        if self.lose_write_without_delivery {
+            return Err(Error("network"));
         }
         self.inserts += 1;
         self.insert_labels.push(label.map(str::to_owned));
@@ -259,6 +313,7 @@ impl Destination for FakeGmail {
                 seen,
                 trash: false,
                 deleted: false,
+                spam: false,
                 sent: false,
                 missing_label: false,
                 raw: Some(raw.to_vec()),
@@ -711,10 +766,10 @@ async fn unread_onboarding_delivers_new_and_previously_missing_mail_once_across_
     }
     r.activate(now).await.unwrap();
     r.config.max_copies_per_cycle = 5;
-    r.gmail.reject_before_insert = Some(Error("network"));
+    r.gmail.lose_write_without_delivery = true;
     r.cycle(now + 1).await.unwrap();
     assert_eq!(r.count("copies", "folder='INBOX' AND stage='in_flight'"), 5);
-    r.gmail.reject_before_insert = None;
+    r.gmail.lose_write_without_delivery = false;
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
     let (cancelled, screen) = r.first_start("\n\n]q").await;
     assert_eq!(cancelled, Err(Error("onboarding-cancelled")));
@@ -750,7 +805,7 @@ async fn explicit_retry_requires_a_complete_empty_lookup_and_is_consumed_before_
     r.config.initial_import = InitialImport::Unread;
     r.source.add("INBOX", mail(false, now - 30));
     r.activate(now).await.unwrap();
-    r.gmail.reject_before_insert = Some(Error("network"));
+    r.gmail.lose_write_without_delivery = true;
     r.cycle(now + 1).await.unwrap();
     let job = r
         .state
@@ -760,7 +815,7 @@ async fn explicit_retry_requires_a_complete_empty_lookup_and_is_consumed_before_
         .unwrap();
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
     r.first_start("\n\n→\n").await.0.unwrap();
-    r.gmail.reject_before_insert = None;
+    r.gmail.lose_write_without_delivery = false;
     r.gmail.error = Some(Error("network"));
     r.cycle(now + 10).await.unwrap();
     assert_eq!(r.count("copies", "stage='retry_requested'"), 1);
@@ -773,6 +828,7 @@ async fn explicit_retry_requires_a_complete_empty_lookup_and_is_consumed_before_
                 seen: false,
                 trash: false,
                 deleted: false,
+                spam: false,
                 sent: false,
                 missing_label: false,
                 raw: Some(marked(MIME, &job.operation).unwrap()),
@@ -822,7 +878,7 @@ async fn reselecting_unread_limits_retries_to_the_approved_mailboxes_and_current
     r.source.add("INBOX", mail(false, now - 99));
     r.source.add("SNS", mail(false, now - 98));
     r.activate(now).await.unwrap();
-    r.gmail.reject_before_insert = Some(Error("network"));
+    r.gmail.lose_write_without_delivery = true;
     r.cycle(now + 1).await.unwrap();
     r.source
         .mail
@@ -844,7 +900,7 @@ async fn reselecting_unread_limits_retries_to_the_approved_mailboxes_and_current
     result.unwrap();
     assert!(screen.contains("범위 대상 3통 · 이력 제외 3통"));
     assert_eq!(r.count("copies", "stage='in_flight'"), 3);
-    r.gmail.reject_before_insert = None;
+    r.gmail.lose_write_without_delivery = false;
     r.cycle(now + 1000).await.unwrap();
     assert_eq!(r.gmail.inserts, 0);
 }
@@ -858,7 +914,7 @@ async fn unchanged_retry_count_still_requires_the_same_uids_and_original_content
     r.source.add("INBOX", mail(false, now - 99));
     r.source.folders.get_mut("INBOX").unwrap().0 = 0;
     r.activate(now).await.unwrap();
-    r.gmail.reject_before_insert = Some(Error("network"));
+    r.gmail.lose_write_without_delivery = true;
     r.cycle(now + 1).await.unwrap();
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
     r.source.mail.get_mut(&("INBOX".into(), 2)).unwrap().seen = true;
@@ -877,7 +933,7 @@ async fn unchanged_retry_count_still_requires_the_same_uids_and_original_content
         .unwrap()
         .raw
         .push(b'!');
-    r.gmail.reject_before_insert = None;
+    r.gmail.lose_write_without_delivery = false;
     r.cycle(now + 100).await.unwrap();
     assert_eq!(r.gmail.inserts, 0);
     assert_eq!(
@@ -963,7 +1019,7 @@ async fn resume_menu_displays_effective_stored_choices_and_only_their_receipts()
         "Gmail 휴지통 (저장됨)",
         "전체 1통",
         "자동 처리 제외 1통 · 처리 대기 0통",
-        "1통 · Gmail 스팸함이나 휴지통에서 같은 메일 ID를 찾았습니다.",
+        "1통 · Gmail 스팸함이나 휴지통에 있던 메일과 중복될 수 있어 가져오지 않았습니다.",
         "Enter 바로 시작",
         "Enter 설정 열기",
     ] {
@@ -1883,7 +1939,24 @@ async fn uncertain_move_is_never_replayed_after_restart_or_reconfiguration() {
         1
     );
     r.reopen();
-    assert_eq!(r.cycle(now + 120).await.unwrap().moved_to_trash, 0);
+    let recovered = r.cycle(now + 120).await.unwrap();
+    assert_eq!(
+        (
+            recovered.confirmed_trash_moves,
+            recovered.moved_to_trash,
+            recovered.problems
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(r.count("copies", "stage='trash_done' AND error IS NULL"), 1);
+    assert_eq!(
+        r.count(
+            "events",
+            "stage='done' AND action='trash-move' AND error IS NULL"
+        ),
+        1
+    );
+    assert_eq!(r.cycle(now + 121).await.unwrap().confirmed_trash_moves, 0);
     let (result, screen) = r.wizard("\n\nt4\n↓\n\n→\n", true).await;
     result.unwrap();
     assert!(screen.contains("기존 메일 변경 예상 · 0통"));
@@ -1893,6 +1966,286 @@ async fn uncertain_move_is_never_replayed_after_restart_or_reconfiguration() {
         1
     );
     assert_eq!(r.gmail.inserts, 0);
+}
+
+#[tokio::test]
+async fn manual_review_only_completes_a_unique_move_and_preserves_a_manual_restore() {
+    let mut r = Rig::with_epoch(0).await;
+    r.state.set("trash_policy", "trash-move").unwrap();
+    let original = mail(false, START + 1);
+    let uid = r.source.add("INBOX", original.clone());
+    r.cycle(START + 2).await.unwrap();
+    r.gmail.mail.get_mut("new1").unwrap().trash = true;
+    r.source.lost_store = true;
+    r.cycle(START + 3).await.unwrap();
+    r.reopen();
+    let key = ("Trash".to_owned(), 1);
+    for case in [
+        "missing",
+        "wrong date",
+        "wrong body",
+        "duplicate",
+        "also in original folder",
+        "offline",
+        "other folder",
+        "changed epoch",
+        "incomplete DB update",
+        "confirmed",
+        "already done",
+    ] {
+        r.source
+            .mail
+            .retain(|(folder, n), _| !(folder == "Trash" || folder == "INBOX" && *n >= uid));
+        r.source.search_error = None;
+        r.source.folders.get_mut("INBOX").unwrap().0 = 0;
+        let mut folders = r.config.folders.clone();
+        let mut candidate = original.clone();
+        match case {
+            "wrong date" => candidate.internal_date -= 1,
+            "wrong body" => candidate.raw.push(b'!'),
+            "duplicate" => {
+                r.source.mail.insert(("Trash".into(), 40), original.clone());
+            }
+            "also in original folder" => {
+                r.source
+                    .mail
+                    .insert(("INBOX".into(), uid + 9), original.clone());
+            }
+            "offline" => r.source.search_error = Some(Error("network-timeout")),
+            "other folder" => folders = vec!["Other".into()],
+            "changed epoch" => r.source.folders.get_mut("INBOX").unwrap().0 = 2,
+            "incomplete DB update" => r
+                .state
+                .db
+                .execute_batch(
+                    "CREATE TRIGGER fail_confirm BEFORE UPDATE OF stage ON copies
+                WHEN NEW.stage='trash_done' BEGIN SELECT RAISE(ABORT,'synthetic'); END",
+                )
+                .unwrap(),
+            _ => (),
+        }
+        if case != "missing" {
+            r.source.mail.insert(key.clone(), candidate);
+        }
+        let before = r
+            .source
+            .mail
+            .iter()
+            .map(|(k, m)| (k.clone(), hash(&m.raw), m.internal_date, m.seen))
+            .collect::<Vec<_>>();
+        let result = postnaru::trash::recheck_moves(
+            &r.state,
+            &mut r.source,
+            &folders,
+            START + 4,
+            true,
+            || Ok(()),
+        )
+        .await;
+        if case == "incomplete DB update" {
+            assert!(result.is_err());
+            r.state
+                .db
+                .execute_batch("DROP TRIGGER fail_confirm")
+                .unwrap();
+        } else if case == "offline" {
+            assert!(result.is_err());
+        } else {
+            assert_eq!(
+                result.unwrap().confirmed,
+                usize::from(case == "confirmed"),
+                "{case}"
+            );
+        }
+        let done = matches!(case, "confirmed" | "already done");
+        assert_eq!(
+            r.count("copies", "stage='trash_done'"),
+            i64::from(done),
+            "{case}"
+        );
+        assert_eq!(
+            r.count("events", "stage='uncertain' AND action='trash-move'"),
+            i64::from(!done),
+            "{case}"
+        );
+        assert_eq!(
+            r.source
+                .mail
+                .iter()
+                .map(|(k, m)| (k.clone(), hash(&m.raw), m.internal_date, m.seen))
+                .collect::<Vec<_>>(),
+            before
+        );
+    }
+}
+
+#[tokio::test]
+async fn dismissing_a_skip_only_closes_shown_notices_and_survives_restart() {
+    let mut r = Rig::with_epoch(0).await;
+    let folders = r.config.folders.clone();
+    r.state.add_folder("Other", 0, 1, START).unwrap();
+    for (folder, uid) in [("INBOX", 2), ("INBOX", 3), ("INBOX", 4), ("Other", 1)] {
+        r.state
+            .enqueue_initial(folder, 0, uid, START, START)
+            .unwrap();
+    }
+    r.state
+        .db
+        .execute_batch(
+            "UPDATE copies SET stage='held',error='existing-mail-in-spam-or-trash';
+        UPDATE copies SET error='trash-write-uncertain' WHERE folder='INBOX' AND uid=3;
+        UPDATE copies SET stage='pending',error=NULL WHERE uid=4;",
+        )
+        .unwrap();
+    let first = r.state.skip_notice_token(&folders).unwrap().unwrap();
+    r.state
+        .db
+        .execute_batch(
+            "UPDATE copies SET stage='held',error='existing-mail-in-spam-or-trash' WHERE uid=4",
+        )
+        .unwrap();
+    assert_eq!(r.state.dismiss_gmail_skips(&folders, &first).unwrap(), None);
+    let current = r.state.skip_notice_token(&folders).unwrap().unwrap();
+    assert_eq!(
+        r.state.dismiss_gmail_skips(&folders, &current).unwrap(),
+        Some(2)
+    );
+    r.reopen();
+    let visible = r.state.queue_progress(&folders).unwrap();
+    assert_eq!(
+        (visible.held, visible.dismissed, visible.completed),
+        (1, 2, 0)
+    );
+    assert_eq!(r.state.queue_progress(&["Other".into()]).unwrap().held, 1);
+    assert_eq!(r.state.skip_notice_token(&folders).unwrap(), None);
+    assert_eq!(
+        r.count(
+            "copies",
+            "stage='held' AND error='existing-mail-in-spam-or-trash'"
+        ),
+        3
+    );
+    r.state
+        .enqueue_initial("INBOX", 0, 5, START, START)
+        .unwrap();
+    r.state
+        .db
+        .execute_batch(
+            "UPDATE copies SET stage='held',error='existing-mail-in-spam-or-trash' WHERE uid=5",
+        )
+        .unwrap();
+    assert_eq!(
+        r.state.dismiss_gmail_skips(&folders, &current).unwrap(),
+        None
+    );
+    assert!(r.state.skip_notice_token(&folders).unwrap().is_some());
+    assert_eq!(r.state.queue_progress(&folders).unwrap().held, 2);
+}
+
+#[tokio::test]
+async fn review_key_bypasses_the_cooldown_between_regular_mail_operations() {
+    let mut r = Rig::with_epoch(0).await;
+    r.state.set("trash_policy", "trash-move").unwrap();
+    r.source.add("INBOX", mail(false, START + 1));
+    r.source.add("INBOX", mail(false, START + 2));
+    r.cycle(START + 3).await.unwrap();
+    r.gmail.mail.get_mut("new1").unwrap().trash = true;
+    r.source.lost_store = true;
+    r.cycle(START + 4).await.unwrap();
+    r.state
+        .db
+        .execute(
+            "UPDATE copies SET retry_at=? WHERE stage='held'",
+            [START + 3600],
+        )
+        .unwrap();
+    let mut polls = 0;
+    let mut replies = Vec::new();
+    let report = engine::cycle_with_updates(
+        &mut r.state,
+        &mut r.source,
+        &mut r.gmail,
+        &r.config,
+        START + 5,
+        10,
+        |_, update| {
+            match update {
+                engine::CycleUpdate::ReviewRequest(request) => {
+                    polls += 1;
+                    *request = polls == 2;
+                }
+                engine::CycleUpdate::ReviewFinished(n, issue) => replies.push((n, issue)),
+                _ => (),
+            }
+            Ok(())
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(replies, [(1, None)]);
+    assert_eq!(
+        (
+            report.confirmed_trash_moves,
+            report.moved_to_trash,
+            report.problems
+        ),
+        (1, 0, 0)
+    );
+    assert_eq!(
+        r.state
+            .queue_progress(&r.config.folders)
+            .unwrap()
+            .completed_moves,
+        1
+    );
+}
+
+#[tokio::test]
+async fn monitor_controls_queue_a_read_only_review_and_acknowledge_only_visible_skips() {
+    use postnaru::progress::{Feed, Frame};
+    use tokio::net::UnixDatagram;
+    let r = Rig::with_epoch(0).await;
+    let folders = &r.config.folders;
+    r.state
+        .enqueue_initial("INBOX", 0, 2, START, START)
+        .unwrap();
+    r.state
+        .db
+        .execute_batch(
+            "UPDATE copies SET stage='held',error='existing-mail-in-spam-or-trash' WHERE uid=2",
+        )
+        .unwrap();
+    let mut frame = Frame::default();
+    let (counts, reasons) = r.state.queue_progress_with_reasons(folders).unwrap();
+    frame.observe(counts, reasons, None);
+    frame.update_skip_token(&r.state, folders).unwrap();
+    let feed = Feed::open(&r.config.state_dir).unwrap();
+    let path = r.config.state_dir.join("monitor-actions.sock");
+    let socket = UnixDatagram::unbound().unwrap();
+    let token = r.state.skip_notice_token(folders).unwrap().unwrap();
+    let mut review = false;
+    let dismiss = format!("D{token}");
+    for (request, wants_review, visible) in [
+        ("Dinvalid", false, 1),
+        ("R", true, 1),
+        (dismiss.as_str(), true, 0),
+    ] {
+        socket.send_to(request.as_bytes(), &path).await.unwrap();
+        Feed::actions_ready(Some(&feed)).await.unwrap();
+        feed.accept_actions(&r.state, folders, &mut frame, &mut review)
+            .unwrap();
+        assert_eq!(review, wants_review);
+        assert_eq!(r.state.queue_progress(folders).unwrap().held, visible);
+    }
+    assert_eq!(
+        r.count(
+            "copies",
+            "stage='held' AND error='existing-mail-in-spam-or-trash'"
+        ),
+        1
+    );
+    drop(feed);
+    assert!(!path.exists());
 }
 
 #[tokio::test]
@@ -1977,7 +2330,7 @@ async fn monitor_counts_every_persisted_exclusion_in_the_selected_folders_after_
     assert_eq!((counts.held, counts.retrying, counts.waiting), (131, 0, 0));
     assert_eq!(reasons.len(), 1);
     assert_eq!(
-        reasons["Gmail 스팸함이나 휴지통에서 같은 메일 ID를 찾았습니다."],
+        reasons["Gmail 스팸함이나 휴지통에 있던 메일과 중복될 수 있어 가져오지 않았습니다."],
         131
     );
     let (counts, reasons) = r
@@ -1986,6 +2339,57 @@ async fn monitor_counts_every_persisted_exclusion_in_the_selected_folders_after_
         .unwrap();
     assert_eq!(counts.held, 1);
     assert_eq!(reasons["저장된 기록에서 사유를 확인할 수 없음"], 1);
+}
+
+#[tokio::test]
+async fn exclusion_reasons_match_the_action_on_each_message_even_when_event_totals_coincide() {
+    let mut r = Rig::new().await;
+    let epoch = r.state.folder("INBOX").unwrap().unwrap().epoch;
+    for uid in 1..=6 {
+        r.state
+            .enqueue_initial("INBOX", epoch, uid, START, START)
+            .unwrap();
+    }
+    // 1: two move receipts for one mail. 2: read. 3: both. 4: no receipt.
+    // 5: the separate Gmail match. 6: a completed mail with its own move to check.
+    r.state
+        .db
+        .execute_batch(
+            "
+        UPDATE copies SET stage='held', error='trash-write-uncertain';
+        UPDATE copies SET error='existing-mail-in-spam-or-trash' WHERE uid=5;
+        UPDATE copies SET stage='done', error=NULL WHERE uid=6;
+        INSERT INTO events(copy_id, created, stage, action)
+          SELECT id, 1, 'uncertain', 'trash-move' FROM copies WHERE uid IN (1,3,6);
+        INSERT INTO events(copy_id, created, stage, action)
+          SELECT id, 2, 'uncertain', 'trash-move' FROM copies WHERE uid=1;
+        INSERT INTO events(copy_id, created, stage, action)
+          SELECT id, 3, 'uncertain', 'trash-read' FROM copies WHERE uid IN (2,3);
+    ",
+        )
+        .unwrap();
+    r.reopen();
+    let (counts, reasons) = r
+        .state
+        .queue_progress_with_reasons(&r.config.folders)
+        .unwrap();
+    assert_eq!((counts.completed, counts.held), (1, 5));
+    assert_eq!((counts.naver.move_check, counts.naver.read_check), (3, 2));
+    assert_eq!(
+        reasons["네이버 휴지통에 있는지 아직 확인하지 못했습니다."],
+        1
+    );
+    assert_eq!(
+        reasons["네이버에서 읽음으로 표시하려 했지만 결과를 확인하지 못했습니다."],
+        1
+    );
+    assert_eq!(reasons["네이버 휴지통 처리 결과를 확인할 수 없음"], 2);
+    assert_eq!(
+        reasons["Gmail 스팸함이나 휴지통에 있던 메일과 중복될 수 있어 가져오지 않았습니다."],
+        1
+    );
+    let remaining = counts.naver.outside_exclusions(&reasons);
+    assert_eq!((remaining.move_check, remaining.read_check), (2, 1));
 }
 
 #[tokio::test]
@@ -2018,7 +2422,7 @@ async fn cycle_summary_distinguishes_new_holds_from_older_holds_and_outstanding_
     let report = r.cycle(START + 1).await.unwrap();
     assert_eq!(
         report.to_string(),
-        "이번 처리 · 자동 처리에서 25통 제외\n  제외 사유 · Gmail 스팸함 또는 휴지통에서 같은 메일 ID 발견 25통 · 자동 재시도 없음\n동기화 기록에 남은 확인 항목 7건 (이전 기록 포함)"
+        "이번 처리 · 자동 처리에서 25통 제외\n  제외 사유 · 25통 · Gmail 스팸함이나 휴지통에 있던 메일과 중복될 수 있어 가져오지 않았습니다.\n동기화 기록에 남은 확인 항목 7건 (이전 기록 포함)"
     );
     assert_eq!(
         serde_json::to_value(&report).unwrap(),
@@ -2036,7 +2440,7 @@ async fn cycle_summary_distinguishes_new_holds_from_older_holds_and_outstanding_
 
 #[tokio::test]
 async fn read_checks_report_real_work_even_when_mail_totals_stay_the_same() {
-    use engine::Work::{Account, GmailRead, Mail, Mailboxes, NaverRead};
+    use engine::Work::{Account, DiscoverMailboxes, GmailRead, Mail, Mailboxes, NaverRead};
     let mut r = Rig::new().await;
     r.source.add("INBOX", mail(false, START + 1));
     r.source.add("INBOX", mail(false, START + 2));
@@ -2064,7 +2468,13 @@ async fn read_checks_report_real_work_even_when_mail_totals_stay_the_same() {
             assert_eq!(
                 steps,
                 [
-                    Mailboxes, Account, Mailboxes, Mail, Mail, GmailRead, GmailRead
+                    DiscoverMailboxes,
+                    Account,
+                    Mailboxes,
+                    Mail,
+                    Mail,
+                    GmailRead,
+                    GmailRead
                 ]
             );
             r.gmail.mail.get_mut("new1").unwrap().seen = true;
@@ -2073,7 +2483,12 @@ async fn read_checks_report_real_work_even_when_mail_totals_stay_the_same() {
             assert_eq!(
                 steps,
                 [
-                    Mailboxes, Account, Mailboxes, GmailRead, GmailRead, NaverRead
+                    DiscoverMailboxes,
+                    Account,
+                    Mailboxes,
+                    GmailRead,
+                    GmailRead,
+                    NaverRead
                 ]
             );
         }
@@ -2201,11 +2616,11 @@ async fn narrowing_onboarding_does_not_adopt_an_unconfirmed_arrival_outside_the_
     let now = postnaru::now();
     r.activate(now - 100).await.unwrap();
     r.source.add("INBOX", mail(false, now - 80));
-    r.gmail.reject_before_insert = Some(Error("network"));
+    r.gmail.lose_write_without_delivery = true;
     r.cycle(now - 70).await.unwrap();
     assert_eq!(r.count("copies", "stage='in_flight'"), 1);
     r.gmail.existing("prior", MIME, true);
-    r.gmail.reject_before_insert = None;
+    r.gmail.lose_write_without_delivery = false;
 
     State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
     r.first_start("\n1\n→\n").await.0.unwrap();
@@ -2436,6 +2851,9 @@ async fn interrupted_copy_finishes_only_its_saved_label_after_restart() {
     assert_eq!(r.count("copies", "stage='done' AND gmail_id='new1'"), 1);
     assert_eq!(r.gmail.inserts, 1);
     assert!(r.source.writes.is_empty());
+    r.gmail.mail.get_mut("new1").unwrap().seen = true;
+    assert_eq!(r.cycle(t + 4001).await.unwrap().read_events, 1);
+    assert_eq!(r.cycle(t + 4002).await.unwrap().read_events, 0);
 }
 
 #[tokio::test]
@@ -2514,6 +2932,14 @@ async fn v1_upgrade_keeps_completed_mail_and_the_original_label_of_uncertain_ins
     let readonly = State::open(&r.config.state_dir, &r.config, true).unwrap();
     assert_eq!(readonly.get("schema").unwrap().as_deref(), Some("1"));
     assert_eq!(readonly.status(false).unwrap().copies.len(), 2);
+    assert_eq!(
+        readonly
+            .queue_progress(&r.config.folders)
+            .unwrap()
+            .naver
+            .read_check,
+        0
+    );
     drop(readonly);
     assert_eq!(
         State::for_activation(&r.config.state_dir, &r.config).err(),
@@ -2602,9 +3028,9 @@ async fn capability_failure_allows_a_fresh_send_only_before_append() {
 async fn zero_or_multiple_recovery_matches_never_resend_or_adopt() {
     let mut r = Rig::new().await;
     r.source.add("INBOX", mail(false, START + 1));
-    r.gmail.reject_before_insert = Some(Error("network"));
+    r.gmail.lose_write_without_delivery = true;
     r.cycle(START + 2).await.unwrap();
-    r.gmail.reject_before_insert = None;
+    r.gmail.lose_write_without_delivery = false;
     r.reopen();
     r.cycle(START + 100).await.unwrap();
     assert_eq!(r.gmail.inserts, 0);
@@ -2624,6 +3050,7 @@ async fn zero_or_multiple_recovery_matches_never_resend_or_adopt() {
                 seen: false,
                 trash: false,
                 deleted: false,
+                spam: false,
                 sent: false,
                 missing_label: false,
                 raw: Some(raw.clone()),
@@ -2671,6 +3098,164 @@ async fn queue_and_cursor_commit_atomically() {
 }
 
 #[tokio::test]
+async fn read_retry_survives_restart_and_requires_a_fresh_gmail_read() {
+    for next_state in [
+        "still read",
+        "unread",
+        "trash",
+        "deleted",
+        "gone",
+        "lookup unavailable",
+    ] {
+        let mut r = Rig::with_epoch(0).await;
+        r.source.add("INBOX", mail(false, START + 1));
+        r.cycle(START + 2).await.unwrap();
+        r.gmail.mail.get_mut("new1").unwrap().seen = true;
+        r.source.fail_before_write = Some(Error("network-timeout"));
+        let report = r.cycle(START + 3).await.unwrap();
+        assert_eq!((report.problems, report.read_events), (1, 0));
+        assert_eq!(
+            r.count(
+                "events",
+                "stage='pending' AND error='naver-before-write-timeout'"
+            ),
+            1
+        );
+        assert!(r.source.writes.is_empty());
+        r.reopen();
+        let counts = r.state.queue_progress(&r.config.folders).unwrap();
+        assert_eq!(
+            (
+                counts.completed,
+                counts.naver.read_pending,
+                counts.naver.read_check
+            ),
+            (1, 1, 0)
+        );
+        assert_eq!(
+            r.state
+                .queue_progress(&["Other".into()])
+                .unwrap()
+                .naver
+                .read_pending,
+            0
+        );
+        assert_eq!(r.cycle(START + 5).await.unwrap().read_events, 0);
+        let message = r.gmail.mail.get_mut("new1").unwrap();
+        match next_state {
+            "unread" => message.seen = false,
+            "trash" => message.trash = true,
+            "deleted" => message.deleted = true,
+            "gone" => {
+                r.gmail.mail.remove("new1");
+            }
+            "lookup unavailable" => r.gmail.error = Some(Error("network")),
+            _ => (),
+        }
+        let result = r.cycle(START + 100).await.unwrap();
+        let still_read = next_state == "still read";
+        assert_eq!(result.read_events, usize::from(still_read));
+        assert_eq!(r.source.mail[&("INBOX".into(), 2)].seen, still_read);
+        if next_state == "lookup unavailable" {
+            assert_eq!(r.count("events", "stage='pending'"), 1);
+            r.gmail.error = None;
+            assert_eq!(r.cycle(START + 200).await.unwrap().read_events, 1);
+        } else if !still_read {
+            assert_eq!(r.count("events", "stage='skipped'"), 1);
+        }
+        assert_eq!(r.cycle(START + 400).await.unwrap().read_events, 0);
+        assert_eq!(
+            r.source.writes.len(),
+            usize::from(still_read || next_state == "lookup unavailable")
+        );
+        assert_eq!(
+            r.state
+                .queue_progress(&r.config.folders)
+                .unwrap()
+                .naver
+                .read_pending,
+            0
+        );
+        assert_eq!(r.gmail.inserts, 1);
+    }
+}
+
+#[tokio::test]
+async fn trash_move_retries_only_unsent_requests_with_the_same_policy_and_original() {
+    for after_failure in ["retry", "restore", "keep", "source changed", "lost reply"] {
+        let mut r = Rig::with_epoch(0).await;
+        r.state.set("trash_policy", "trash-move").unwrap();
+        r.source.add("INBOX", mail(false, START + 1));
+        r.cycle(START + 2).await.unwrap();
+        r.gmail.mail.get_mut("new1").unwrap().trash = true;
+        let lost = after_failure == "lost reply";
+        if lost {
+            r.source.lost_store = true;
+        } else {
+            r.source.fail_before_write = Some(Error("network"));
+        }
+        let failed = r.cycle(START + 3).await.unwrap();
+        assert_eq!((failed.moved_to_trash, failed.problems), (0, 1));
+        r.reopen();
+        let updates = r.state.queue_progress(&r.config.folders).unwrap().naver;
+        assert_eq!(
+            (updates.move_pending, updates.move_check),
+            (usize::from(!lost), usize::from(lost))
+        );
+        let key = ("INBOX".into(), 2);
+        match after_failure {
+            "restore" => r.gmail.mail.get_mut("new1").unwrap().trash = false,
+            "keep" => r.state.set("trash_policy", "keep").unwrap(),
+            "source changed" => r.source.mail.get_mut(&key).unwrap().internal_date -= 1,
+            // Simulate a manual undo after the server moved the message but its reply was lost.
+            "lost reply" => {
+                let original = r.source.mail.remove(&("Trash".into(), 1)).unwrap();
+                r.source.mail.insert(key.clone(), original);
+            }
+            _ => (),
+        }
+        assert_eq!(
+            r.cycle(START + 100).await.unwrap().moved_to_trash,
+            usize::from(after_failure == "retry")
+        );
+        assert_eq!(r.source.mail.contains_key(&key), after_failure != "retry");
+        assert_eq!(r.cycle(START + 200).await.unwrap().moved_to_trash, 0);
+        assert_eq!(r.count("events", "stage='uncertain'"), i64::from(lost));
+        assert_eq!(
+            r.state
+                .queue_progress(&r.config.folders)
+                .unwrap()
+                .naver
+                .move_pending,
+            0
+        );
+        assert_eq!(r.gmail.inserts, 1);
+    }
+}
+
+#[tokio::test]
+async fn failing_to_record_dispatch_leaves_the_read_pending_and_sends_nothing() {
+    let mut r = Rig::new().await;
+    r.source.add("INBOX", mail(false, START + 1));
+    r.cycle(START + 2).await.unwrap();
+    r.gmail.mail.get_mut("new1").unwrap().seen = true;
+    r.state.db.execute_batch("CREATE TRIGGER fail_dispatch BEFORE UPDATE ON events WHEN NEW.stage='in_flight' BEGIN SELECT RAISE(ABORT,'injected'); END;").unwrap();
+    assert_eq!(
+        r.cycle(START + 3).await.err(),
+        Some(Error("state-write-or-read-failed"))
+    );
+    assert_eq!(r.count("events", "stage='pending'"), 1);
+    assert!(r.source.writes.is_empty());
+    r.state
+        .db
+        .execute_batch("DROP TRIGGER fail_dispatch")
+        .unwrap();
+    r.reopen();
+    assert_eq!(r.cycle(START + 4).await.unwrap().read_events, 1);
+    assert_eq!(r.source.writes.len(), 1);
+}
+
+#[tokio::test]
 async fn uncertain_read_store_is_never_replayed_even_after_manual_unread() {
     for db_failure in [false, true] {
         let mut r = Rig::new().await;
@@ -2698,6 +3283,15 @@ async fn uncertain_read_store_is_never_replayed_even_after_manual_unread() {
         assert_eq!(r.source.writes.len(), 1);
         assert!(!r.source.mail[&("INBOX".into(), 2)].seen);
         assert_eq!(r.count("events", "stage='uncertain'"), 1);
+        let counts = r.state.queue_progress(&r.config.folders).unwrap();
+        assert_eq!(
+            (
+                counts.completed,
+                counts.naver.read_check,
+                counts.naver.read_pending
+            ),
+            (1, 1, 0)
+        );
     }
 }
 
@@ -2731,7 +3325,12 @@ async fn uidvalidity_loss_or_source_mutation_never_retargets_read() {
             }
             r.cycle(START + 3).await.unwrap();
             assert!(r.source.writes.is_empty());
-            assert_eq!(r.count("events", "stage='held'"), 1);
+            let stage = if change == "missing" {
+                "skipped"
+            } else {
+                "held"
+            };
+            assert_eq!(r.count("events", &format!("stage='{stage}'")), 1);
         }
     }
 }
@@ -3144,4 +3743,169 @@ async fn zero_epoch_tail_needs_both_receipts_and_catches_a_reused_uid_after_rest
         assert_eq!(r.state.folder("INBOX").unwrap().unwrap().blocked, reused);
         assert_eq!(r.gmail.inserts, if reused { 2 } else { 3 });
     }
+}
+
+#[tokio::test]
+async fn future_only_trash_remembers_unbound_mail_across_restart() {
+    for (trashed_at_setup, legacy) in [(true, false), (false, false), (true, true)] {
+        let t = postnaru::now();
+        let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+        r.activate(t - 120).await.unwrap();
+        let uid = r.source.add("INBOX", mail(false, t - 90));
+        r.gmail.lose_response = true;
+        r.cycle(t - 60).await.unwrap();
+        assert_eq!(
+            r.count("copies", "stage='in_flight' AND gmail_id IS NULL"),
+            1
+        );
+
+        r.gmail.mail.get_mut("new1").unwrap().trash = trashed_at_setup;
+        r.wizard("\n1\nt4\n\n→\n", true).await.0.unwrap();
+        assert_eq!(r.count("events", "action='trash-move'"), 0);
+        if legacy {
+            r.state
+                .db
+                .execute("DELETE FROM meta WHERE key='trash_baseline'", [])
+                .unwrap();
+        }
+        r.reopen();
+        r.gmail.mail.get_mut("new1").unwrap().trash = true;
+        let cycle = r.cycle(t + 4000).await.unwrap();
+        assert_eq!(cycle.recovered, 1);
+        assert_eq!(cycle.moved_to_trash, usize::from(!trashed_at_setup));
+        if trashed_at_setup {
+            assert!(r.source.mail.contains_key(&("INBOX".into(), uid)));
+            assert_eq!(r.cycle(t + 4001).await.unwrap().moved_to_trash, 0);
+            r.gmail.mail.get_mut("new1").unwrap().trash = false;
+            r.cycle(t + 4002).await.unwrap();
+            r.gmail.mail.get_mut("new1").unwrap().trash = true;
+            assert_eq!(r.cycle(t + 4003).await.unwrap().moved_to_trash, 1);
+        }
+        assert_eq!(
+            r.source
+                .mail
+                .keys()
+                .filter(|(folder, _)| folder == "Trash")
+                .count(),
+            1
+        );
+    }
+}
+
+#[tokio::test]
+async fn pre_append_failures_retry_after_restart_and_post_dispatch_never_resends() {
+    for error in [
+        "network",
+        "tls",
+        "authentication",
+        "imap-rejected",
+        "imap-missing-uid-metadata",
+    ] {
+        let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+        r.activate(START).await.unwrap();
+        r.source.add("INBOX", mail(false, START + 1));
+        r.gmail.reject_before_insert = Some(Error(error));
+        r.cycle(START + 2).await.unwrap();
+        assert_eq!(r.gmail.inserts, 0);
+        assert_eq!(
+            r.count("copies", "stage='prepared' AND gmail_id IS NULL"),
+            1
+        );
+        r.reopen();
+        r.gmail.reject_before_insert = None;
+        r.gmail.lose_response = true;
+        r.cycle(START + 4000).await.unwrap();
+        assert_eq!(r.count("copies", "stage='in_flight'"), 1);
+        r.reopen();
+        assert_eq!(r.cycle(START + 8000).await.unwrap().recovered, 1);
+        assert_eq!(r.gmail.inserts, 1);
+    }
+}
+
+#[tokio::test]
+async fn rejected_uid_search_preserves_the_next_mail_until_a_complete_reply() {
+    let mut r = Rig::new().await;
+    let uid = r.source.add("INBOX", mail(false, START + 1));
+    for error in ["imap-rejected", "reconciliation-incomplete", "network"] {
+        r.source.search_error = Some(Error(error));
+        assert!(r.cycle(START + 2).await.unwrap().problems > 0);
+        assert_eq!(r.state.folder("INBOX").unwrap().unwrap().next_uid, uid);
+        assert_eq!(r.count("copies", "1=1"), 0);
+    }
+    r.source.search_error = None;
+    r.reopen();
+    assert_eq!(r.cycle(START + 60).await.unwrap().copied, 1);
+    assert_eq!(r.gmail.inserts, 1);
+}
+
+#[tokio::test]
+async fn label_edit_keeps_new_only_queue_and_discovery_cursor() {
+    let t = postnaru::now();
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    r.config.max_copies_per_cycle = 1;
+    r.activate(t - 120).await.unwrap();
+    for seconds in [100, 90, 80] {
+        r.source.add("INBOX", mail(false, t - seconds));
+    }
+    assert_eq!(r.cycle(t - 70).await.unwrap().copied, 1);
+    r.gmail.reject_before_insert = Some(Error("network"));
+    r.cycle(t - 60).await.unwrap();
+    r.gmail.reject_before_insert = None;
+    assert_eq!(r.count("copies", "stage='pending'"), 1);
+    assert_eq!(r.count("copies", "stage='prepared'"), 1);
+    let cursor = r.state.folder("INBOX").unwrap().unwrap();
+    r.source.add("INBOX", mail(false, t - 20));
+    let (cancel, warning) = r.wizard("\n3\n1\nq", true).await;
+    assert_eq!(cancel.unwrap_err().0, "onboarding-cancelled");
+    assert!(warning.contains("기존 대기 메일 2통"));
+    let (start, screen) = r.wizard("\n1\nL↓\nReviewLabel\n→\n", true).await;
+    start.unwrap();
+    assert!(screen.contains("이번에 처리할 메일 합계 2통"));
+    r.reopen();
+    let saved = r.state.folder("INBOX").unwrap().unwrap();
+    assert_eq!(
+        (saved.next_uid, saved.activated),
+        (cursor.next_uid, cursor.activated)
+    );
+    for i in 0..4 {
+        r.cycle(t + 4000 + i).await.unwrap();
+    }
+    assert_eq!(r.gmail.inserts, 4);
+    assert_eq!(
+        r.gmail
+            .insert_labels
+            .iter()
+            .filter(|l| l.as_deref() == Some("ReviewLabel"))
+            .count(),
+        3
+    );
+}
+
+#[tokio::test]
+async fn missing_naver_original_finishes_its_read_request_and_keeps_health_current() {
+    let mut r = Rig::new().await;
+    let uid = r.source.add("INBOX", mail(false, START + 1));
+    assert_eq!(r.cycle(START + 2).await.unwrap().copied, 1);
+    r.gmail.mail.get_mut("new1").unwrap().seen = true;
+    r.source.mail.remove(&("INBOX".into(), uid));
+    assert_eq!(r.cycle(START + 3).await.unwrap().problems, 0);
+    assert_eq!(
+        r.count(
+            "events",
+            "action='read' AND stage='skipped' AND error='source-missing'"
+        ),
+        1
+    );
+    // An old, definitively missing read receipt is retired; dispatch uncertainty stays actionable.
+    r.state
+        .db
+        .execute("UPDATE events SET stage='held'", [])
+        .unwrap();
+    r.source.add("INBOX", mail(false, START + 4));
+    r.reopen();
+    let next = r.cycle(START + 5).await.unwrap();
+    assert_eq!((next.copied, next.problems), (1, 0));
+    assert_eq!(r.state.get("last_error").unwrap().as_deref(), Some(""));
+    assert_eq!(r.count("events", "stage='held'"), 0);
+    assert!(r.source.writes.is_empty());
 }

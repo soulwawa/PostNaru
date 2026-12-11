@@ -11,7 +11,7 @@ Docker Compose·Buildx를 사용합니다. 확인한 실행 환경은 Linux arm6
 ./scripts/container-test.sh
 ```
 
-첫 명령은 Rust 포맷, Clippy, 계정 설정과 동기화 동작의 단위·통합 시험을 실행합니다. 두 번째는 임시 합성 볼륨으로 컨테이너 교체·잠금·종료를 시험하고 이 실행에서 만든 컨테이너와 볼륨을 정리합니다. 로컬 시험에 메일 계정은 필요하지 않습니다. `cargo test -- --ignored`에는 실계정용 시험도 있으므로 위 스크립트로 개별 시험을 실행하세요.
+첫 명령은 Rust 포맷, Clippy, 계정 설정과 동기화 동작의 단위·통합 시험을 실행합니다. 두 번째는 임시 합성 볼륨으로 컨테이너 교체·잠금·종료를 시험하고 이 실행에서 만든 컨테이너·볼륨·이미지 태그를 정리합니다. 두 명령 모두 운영용 `postnaru:local`을 사용하지 않습니다. 로컬 시험에 메일 계정은 필요하지 않습니다. `cargo test -- --ignored`에는 실계정용 시험도 있으므로 위 스크립트로 개별 시험을 실행하세요.
 
 Rust를 직접 사용하는 경우 `cargo fmt --check`, `cargo clippy --locked --all-targets -- -D warnings`, `cargo test --locked`를 실행할 수 있습니다. MIME fixture는 CRLF까지 원문으로 비교합니다. 동기화 동작을 바꿀 때는 기존 메일, 단방향 읽음, 재시도 중 중복 방지에 영향을 주는지 합성 시험으로 확인해 주세요.
 

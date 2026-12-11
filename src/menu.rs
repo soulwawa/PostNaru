@@ -77,6 +77,7 @@ pub(crate) struct ReviewRow<'a> {
     pub held: usize,
     pub discarded: usize,
     pub linking: usize,
+    pub queued: usize,
     pub continuing_outside: usize,
 }
 
@@ -506,15 +507,15 @@ impl Layout {
                 "{}은 건너뛰었습니다. 이어서 시작해도 자동으로 다시 가져오지 않습니다.",
                 style(format!("{}통", counts.held)).bold()
             ));
-            if let Some((reason, n)) = history.reasons.iter().max_by_key(|(_, n)| *n) {
-                previous.push(if *n == counts.held {
-                    format!("↳ {reason}")
-                } else {
-                    format!("그중 {n}통  ·  {reason}")
-                });
+            for (reason, n) in counts.exclusion_reasons(&history.reasons) {
+                previous.push(format!("{n}통 · {reason}"));
             }
         }
-        if counts.waiting == 0 && counts.retrying == 0 {
+        let naver = counts.naver.outside_exclusions(&history.reasons);
+        for (label, count) in naver.rows() {
+            previous.push(format!("{label} {count}통"));
+        }
+        if counts.waiting == 0 && counts.retrying == 0 && counts.naver.rows().next().is_none() {
             previous.push("지난번 작업에서 이어서 처리할 메일은 없습니다.".into());
         }
         if counts.waiting > 0 {
@@ -654,10 +655,10 @@ impl Layout {
             self.saved_field(&mut lines, name, value);
             lines.push(String::new());
         }
-        let counts = saved.history.counts;
-        let total = counts.completed + counts.retrying + counts.held + counts.waiting;
+        let mut counts = saved.history.counts;
+        counts.naver = counts.naver.outside_exclusions(&saved.history.reasons);
         lines.push(
-            style(format!("지난 처리 결과 · 전체 {total}통"))
+            style(format!("지난 처리 결과 · {}", counts.total_label()))
                 .bold()
                 .to_string(),
         );
@@ -668,7 +669,7 @@ impl Layout {
                 "자동 제외된 메일은 재개해도 다시 가져오지 않습니다.".split_whitespace(),
                 " ",
             ));
-            for (reason, n) in &saved.history.reasons {
+            for (reason, n) in counts.exclusion_reasons(&saved.history.reasons) {
                 lines.extend(self.wrap(format!("{n}통 · {reason}").split_whitespace(), " "));
             }
         }
@@ -796,6 +797,7 @@ impl Layout {
         let held: usize = counts.iter().map(|r| r.held).sum();
         let discarded: usize = counts.iter().map(|r| r.discarded).sum();
         let linking: usize = counts.iter().map(|r| r.linking).sum();
+        let queued: usize = counts.iter().map(|r| r.queued).sum();
         let excluded = in_range + outside - total;
         let trash_count = config.trash.approved_count();
         let mut lines = vec![
@@ -820,6 +822,9 @@ impl Layout {
         }
         if outside > 0 {
             breakdown.push(format!("범위 밖 연결 마무리 {outside}통 포함"));
+        }
+        if queued > 0 {
+            breakdown.push(format!("기존 처리 대기 {queued}통 포함"));
         }
         if trash_count > 0 {
             lines.extend(self.wrap(
@@ -1582,7 +1587,8 @@ mod tests {
                     ..Default::default()
                 },
                 reasons: [(
-                    "Gmail 스팸함이나 휴지통에서 같은 메일 ID를 찾았습니다.".into(),
+                    "Gmail 스팸함이나 휴지통에 있던 메일과 중복될 수 있어 가져오지 않았습니다."
+                        .into(),
                     131,
                 )]
                 .into(),
@@ -1614,7 +1620,7 @@ mod tests {
                 "76통을 Gmail과 연결했습니다",
                 "131통은 건너뛰었습니다",
                 "자동으로 다시 가져오지 않습니다",
-                "같은 메일 ID를 찾았습니다",
+                "중복될 수 있어",
                 "이어서 처리할 메일은 없습니다",
                 "지난 확인 이후 도착한 메일",
                 "‘Personal’ 라벨을 붙입니다",
@@ -1649,7 +1655,7 @@ mod tests {
             assert!(
                 combined.contains(&long_name)
                     && combined.contains("Personal")
-                    && combined.contains("같은메일ID를찾았습니다"),
+                    && combined.contains("중복될수있어"),
                 "{combined}"
             );
         }
@@ -1668,7 +1674,8 @@ mod tests {
                 .contains("마치지 못한 1통은 다시 확인합니다")
                 && frame.join(" ").contains("74통을 Gmail과 연결했습니다")
                 && frame.join(" ").contains("네이버 원본 2통을 처리했습니다")
-                && frame.join(" ").contains("그중 100통")
+                && frame.join(" ").contains("100통 · 첫 번째 사유")
+                && frame.join(" ").contains("31통 · 다른 사유")
                 && !frame.join(" ").contains("이어서 처리할 메일은 없습니다")
         );
     }
@@ -1763,6 +1770,7 @@ mod tests {
             discarded: 0,
             linking: 0,
             continuing_outside: 0,
+            queued: 0,
         });
         let mut lines = layout.header(&["5개 · 안 읽음 198통", "최근 26통"]);
         layout.review(&mut lines, &counts, &config, 1, &ReviewField::Buttons);

@@ -1,9 +1,11 @@
 use crate::{
+    config::Config,
     engine::{Report, Work},
-    error::{Error, Result, UNKNOWN_EXCLUSION},
+    error::{Error, GMAIL_SKIPPED, Result, UNCONFIRMED_MOVE, UNCONFIRMED_TRASH_READ},
     menu::{Layout, bar, segment, terminal_key},
     now,
-    state::QueueProgress,
+    skipped::{self, MailDetail},
+    state::{QueueProgress, State},
 };
 use console::{Alignment, Key, Style, Term, measure_text_width, pad_str, style, truncate_str};
 use rustix::termios::{LocalModes, OptionalActions, Termios, tcgetattr, tcsetattr};
@@ -18,16 +20,16 @@ use std::{
 };
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
-    net::{UnixListener, UnixStream},
+    net::{UnixDatagram, UnixListener, UnixStream},
     sync::watch,
     task::JoinHandle,
 };
 
 const SOCKET: &str = "progress.sock";
+const CONTROL: &str = "monitor-actions.sock";
 const QUIET_SECONDS: i64 = 60;
-const EXCLUSION_POLICY: &str = "자동 재시도 없음 · 네이버 읽음 반영 없음";
 
-// Only counts and fixed application messages cross this local, read-only connection.
+// Frames contain counts, fixed application text and an opaque digest of the visible skip notices.
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Frame {
     counts: Option<QueueProgress>,
@@ -42,6 +44,17 @@ pub struct Frame {
     work: Option<ReportedWork>,
     #[serde(default)]
     retry_wait: bool,
+    #[serde(default)]
+    skip_token: Option<String>,
+    // Populated only by the attached terminal, never by the daemon or its progress socket.
+    #[serde(skip)]
+    current_skip: Option<(usize, Option<MailDetail>)>,
+    #[serde(default)]
+    action_reply: String,
+    #[serde(default)]
+    action_serial: u64,
+    #[serde(default)]
+    reply_until: i64,
 }
 
 #[derive(Clone, Copy, Serialize, Deserialize)]
@@ -67,7 +80,13 @@ enum FollowUp {
 impl Notice {
     fn new(error: Error, waiting: bool) -> Self {
         let follow_up = match error.0 {
-            "authentication" | "permission" | "capacity" | "naver-read-timeout" => FollowUp::Check,
+            "authentication"
+            | "permission"
+            | "capacity"
+            | "naver-read-timeout"
+            | "read-write-outcome-unknown"
+            | "naver-trash-timeout"
+            | "trash-write-uncertain" => FollowUp::Check,
             _ if waiting || error.blocks_account() => FollowUp::RetryCycle,
             "gmail-imap-capability-unconfirmed"
             | "gmail-imap-extension-missing"
@@ -82,6 +101,7 @@ impl Notice {
             | "gmail-verification-timeout"
             | "gmail-read-timeout"
             | "naver-fetch-timeout"
+            | "naver-before-write-timeout"
             | "copy-outcome-unknown"
             | "copy-label-unverified" => FollowUp::RetryMail,
             _ => FollowUp::Info,
@@ -198,12 +218,49 @@ fn notice_panel(layout: &Layout, cause: &str, notice: Option<&Notice>) -> Vec<St
     lines
 }
 
+fn mail_card(
+    layout: &Layout,
+    index: usize,
+    total: usize,
+    mail: Option<&MailDetail>,
+    expanded: bool,
+) -> Vec<String> {
+    let heading = if total == 1 {
+        "Gmail로 가져오지 않은 메일".into()
+    } else {
+        format!("Gmail로 가져오지 않은 메일  {} / {total}", index + 1)
+    };
+    let mut card = vec![style(layout.clip(&heading)).yellow().bold().to_string()];
+    if let Some(mail) = mail {
+        let fields = [
+            ("제목", mail.subject.as_deref().unwrap_or("확인할 수 없음")),
+            ("Gmail", mail.gmail.unwrap_or("위치 확인 안 됨")),
+            ("네이버", mail.naver.as_deref().unwrap_or("위치 확인 안 됨")),
+        ];
+        for (label, value) in fields {
+            let row = format!("{}  {value}", pad_str(label, 6, Alignment::Left, None));
+            if expanded {
+                card.extend(layout.wrap(row.chars().map(|c| c.to_string()), ""));
+            } else {
+                card.push(layout.clip(&row));
+            }
+        }
+    } else {
+        card.push(layout.clip("메일 제목과 위치를 확인하고 있습니다…"));
+    }
+    card
+}
+
 impl Frame {
     pub fn begin_cycle(&mut self) {
         *self = Self {
             counts: self.counts,
             previous_held: self.counts.map_or(0, |counts| counts.held),
             reasons: std::mem::take(&mut self.reasons),
+            skip_token: self.skip_token.take(),
+            action_reply: std::mem::take(&mut self.action_reply),
+            action_serial: self.action_serial,
+            reply_until: self.reply_until,
             ..Default::default()
         };
     }
@@ -223,7 +280,25 @@ impl Frame {
     }
 
     fn has_details(&self) -> bool {
-        self.notice.is_some() || self.counts.is_some_and(|c| c.held > 0)
+        self.notice.is_some()
+            || self.counts.is_some_and(|c| {
+                c.held > 0 || c.completed_moves > 0 || c.naver.rows().next().is_some()
+            })
+    }
+
+    fn naver_lines(&self, layout: &Layout) -> Vec<String> {
+        self.counts
+            .into_iter()
+            .flat_map(|c| c.naver.outside_exclusions(&self.reasons).rows())
+            .flat_map(|(label, count)| {
+                let amount = format!("{count}통");
+                if measure_text_width(label) + measure_text_width(&amount) + 2 <= layout.width {
+                    vec![layout.columns(label, &amount)]
+                } else {
+                    layout.wrap(label.split_whitespace().chain([amount.as_str()]), " ")
+                }
+            })
+            .collect()
     }
 
     pub fn observe(
@@ -240,53 +315,137 @@ impl Frame {
             self.previous_held = counts.held;
         }
         self.reasons = reasons;
+        if self.notice.as_ref().is_some_and(|n| match n.code.as_str() {
+            "trash-write-uncertain" | "naver-trash-timeout" => {
+                counts.naver.move_check + counts.naver.read_check == 0
+            }
+            "existing-mail-in-spam-or-trash" => !self.reasons.contains_key(GMAIL_SKIPPED),
+            _ => false,
+        }) {
+            self.issue.clear();
+            self.notice = None;
+        }
         if let Some(e) = issue.filter(|_| counts.held <= previous.unwrap_or(counts).held) {
             self.set_notice(e, false);
         }
     }
 
-    fn exclusion_counts(&self) -> impl Iterator<Item = (&str, usize)> {
-        // Older monitor frames only supplied reasons for the current cycle.
-        let missing = self
-            .counts
-            .map_or(0, |c| c.held)
-            .saturating_sub(self.reasons.values().sum());
-        self.reasons
-            .iter()
-            .map(|(reason, n)| (reason.as_str(), *n))
-            .chain((missing > 0).then_some((UNKNOWN_EXCLUSION, missing)))
+    pub fn update_skip_token(&mut self, state: &State, folders: &[String]) -> Result<()> {
+        self.skip_token = if self.reasons.contains_key(GMAIL_SKIPPED) {
+            state.skip_notice_token(folders)?
+        } else {
+            None
+        };
+        Ok(())
+    }
+
+    pub fn reply(&mut self, message: String) {
+        self.action_reply = message;
+        self.action_serial = self.action_serial.wrapping_add(1);
+        self.reply_until = now() + 15;
+    }
+
+    pub fn review_finished(&mut self, confirmed: usize, issue: Option<Error>) {
+        let remaining = self.counts.map_or(0, |c| c.naver.move_check);
+        self.reply(if issue.is_some() {
+            format!("휴지통 이동 완료 {confirmed}통 확인 · 조회를 마치지 못한 메일 {remaining}통")
+        } else if confirmed == 0 && remaining == 0 {
+            "다시 확인할 휴지통 이동이 없습니다.".into()
+        } else {
+            format!("휴지통 이동 완료 {confirmed}통 확인 · 아직 확인할 메일 {remaining}통")
+        });
     }
 
     fn exclusion_summary(&self, layout: &Layout, room: usize) -> Vec<String> {
-        let Some((reason, count)) = self.exclusion_counts().max_by_key(|(_, count)| *count) else {
+        let Some(counts) = self.counts.filter(|c| c.held > 0) else {
             return Vec::new();
         };
-        let remaining = self.counts.map_or(0, |c| c.held).saturating_sub(count);
-        let mut text = format!("제외 사유 · {count}통 · {reason}");
-        if remaining > 0 {
-            text.push_str(&format!(" (외 {remaining}통)"));
-        }
-        let mut lines = layout.wrap(text.split_whitespace(), " ");
-        let policy = layout.wrap(EXCLUSION_POLICY.split(" · "), " · ");
-        if lines.len() + policy.len() > room {
-            lines.clear();
-        }
-        lines.extend(policy);
-        lines.truncate(room);
-        lines
+        let title = if self.reasons.contains_key(UNCONFIRMED_MOVE) {
+            "메일별 확인 상태".to_owned()
+        } else {
+            format!(
+                "건너뛴 {}통은 자동으로 다시 처리하지 않습니다.",
+                counts.held
+            )
+        };
+        let only_mail =
+            self.current_skip.is_some() && self.reasons.get(GMAIL_SKIPPED) == Some(&counts.held);
+        let mut lines: Vec<_> = layout
+            .wrap(title.split_whitespace(), " ")
             .into_iter()
-            .map(|s| style(s).yellow().to_string())
-            .collect()
+            .filter(|_| !only_mail)
+            .map(|line| style(line).bold().yellow().to_string())
+            .collect();
+        if lines.len() > room {
+            return Vec::new();
+        }
+        if !only_mail && counts.held > self.previous_held {
+            let new = counts.held - self.previous_held;
+            let parts = format!("기존 {}통 + 이번 {new}통", self.previous_held);
+            let parts = layout.wrap(parts.split_whitespace(), " ");
+            if lines.len() + parts.len() <= room {
+                lines.extend(parts.into_iter().map(|s| style(s).dim().to_string()));
+            }
+        }
+        let indent = if layout.width >= 20 { "  " } else { "" };
+        let body = Layout {
+            width: layout.width - indent.len(),
+            height: layout.height,
+        };
+        let amount_width = measure_text_width(&format!("{}통", counts.held));
+        for (reason, n) in counts.exclusion_reasons(&self.reasons) {
+            if reason == GMAIL_SKIPPED
+                && let Some((index, mail)) = &self.current_skip
+            {
+                let card = mail_card(layout, *index, n, mail.as_ref(), room == usize::MAX);
+                if lines.len() + card.len() <= room {
+                    lines.extend(card);
+                } else if lines.len() < room {
+                    lines.push(layout.clip("가져오지 않은 메일 · Enter로 보기"));
+                }
+                continue;
+            }
+            let amount = format!("{n}통");
+            let wrapped = if body.width >= 30 {
+                let prefix = format!(
+                    "{} · ",
+                    pad_str(&amount, amount_width, Alignment::Right, None)
+                );
+                let gutter = measure_text_width(&prefix);
+                let continuation = " ".repeat(gutter);
+                let message = Layout {
+                    width: body.width.saturating_sub(gutter),
+                    height: body.height,
+                };
+                message
+                    .wrap(reason.split_whitespace(), " ")
+                    .into_iter()
+                    .enumerate()
+                    .map(|(i, line)| {
+                        format!("{}{line}", if i == 0 { &prefix } else { &continuation })
+                    })
+                    .collect()
+            } else {
+                body.wrap(format!("{amount} · {reason}").split_whitespace(), " ")
+            };
+            if lines.len() + wrapped.len() > room {
+                if lines.len() < room {
+                    lines.push(layout.clip("모든 사유 보기 · Enter"));
+                }
+                break;
+            }
+            lines.extend(wrapped.into_iter().map(|s| format!("{indent}{s}")));
+        }
+        lines
     }
 
     pub fn finish(&mut self, report: &Report) {
         let mut actions = report.mail_actions();
-        // Pending checks already include every receipt in the retrying group.
-        let other_checks = report
-            .pending_checks
-            .saturating_sub(self.counts.map_or(0, |c| c.retrying));
-        if other_checks > 0 {
-            actions.push(format!("추가로 확인할 처리 기록 {other_checks}건"));
+        let displayed = self.counts.map_or(0, |c| {
+            c.retrying + c.naver.rows().map(|(_, n)| n).sum::<usize>()
+        });
+        if report.pending_checks > displayed {
+            actions.push(format!("확인이 필요한 메일 총 {}통", report.pending_checks));
         }
         if report.incomplete_checks > 0 {
             actions.push(format!("마치지 못한 확인 {}건", report.incomplete_checks));
@@ -347,12 +506,13 @@ impl Frame {
             style(" ▶ 처리 중 ").black().on_cyan()
         };
         let task = match work.step {
-            Work::Mailboxes => "네이버 메일함 확인",
+            Work::DiscoverMailboxes | Work::Mailboxes => "네이버 메일함 확인",
             Work::Account => "Gmail 계정 확인",
             Work::Mail => "네이버 메일 가져오기",
             Work::GmailRead => "Gmail 읽음 상태 확인",
             Work::NaverRead => "네이버 읽음 반영",
             Work::NaverTrash => "네이버 휴지통 처리",
+            Work::CheckTrash => "네이버 휴지통에서 메일 찾는 중",
         };
         let when = match age {
             0 => "방금".to_owned(),
@@ -371,16 +531,31 @@ impl Frame {
     ) -> (Vec<String>, usize) {
         let (badge, task, when) = self.live_status(time);
         if let Some(page) = page.filter(|_| self.has_details()) {
-            return self.detail_page(layout, page, can_stop, &badge);
+            return self.detail_page(layout, page, can_stop, &badge, time);
         }
         let excluded = self.counts.is_some_and(|c| c.held > 0);
-        let detail_key = match (self.notice.is_some(), excluded) {
-            (true, true) => Some("Enter 알림·제외 사유"),
-            (true, false) => Some("Enter 알림 상세"),
-            (false, true) => Some("Enter 제외 사유"),
-            (false, false) => None,
+        let mut naver = self.naver_lines(layout);
+        let detail_key = if naver.is_empty() {
+            match (self.notice.is_some(), excluded) {
+                (true, true) => Some("Enter 알림·제외 사유"),
+                (true, false) => Some("Enter 알림 상세"),
+                (false, true)
+                    if self.reasons.contains_key(UNCONFIRMED_MOVE)
+                        || self.reasons.contains_key(UNCONFIRMED_TRASH_READ) =>
+                {
+                    Some("Enter 확인 방법")
+                }
+                (false, true) if self.current_skip.is_some() => Some("Enter 메일 상세"),
+                (false, true) => Some("Enter 건너뛴 이유"),
+                (false, false) if self.counts.is_some_and(|c| c.completed_moves > 0) => {
+                    Some("Enter 완료 내역")
+                }
+                (false, false) => None,
+            }
+        } else {
+            Some("Enter 처리 상세")
         };
-        let footer = monitor_keys(layout, detail_key, can_stop);
+        let footer = self.monitor_keys(layout, detail_key, can_stop, time);
         let room = layout.height.saturating_sub(footer.len());
         let mut panel = if self.notice.is_some() || !self.issue.is_empty() {
             notice_panel(layout, &self.issue, self.notice.as_ref())
@@ -397,8 +572,16 @@ impl Frame {
             }
         }
         let available = room.saturating_sub(panel.len());
-        let exclusion_note = self.exclusion_summary(layout, available.saturating_sub(5));
-        let summary_room = available - exclusion_note.len();
+        if naver.len() > available.saturating_sub(3) {
+            naver = if available > 1 {
+                vec![layout.clip("네이버 반영 상태 · Enter로 확인")]
+            } else {
+                Vec::new()
+            };
+        }
+        let exclusion_note =
+            self.exclusion_summary(layout, available.saturating_sub(naver.len() + 5));
+        let summary_room = available - exclusion_note.len() - naver.len();
         let mut lines = layout.brand();
         if layout.height >= 14 {
             lines.push(layout.rule(true));
@@ -421,8 +604,7 @@ impl Frame {
                 counts.held,
                 counts.waiting,
             ];
-            let total: usize = values.iter().sum();
-            let total_label = format!("전체 {total}통");
+            let total_label = counts.total_label();
             let heading = if layout.width >= 44 {
                 format!(
                     "{}   {}",
@@ -450,14 +632,20 @@ impl Frame {
             if layout.height >= 18 {
                 lines.push(String::new());
             }
-            let labels = ["연동 완료", "재확인 필요", "자동 처리 제외", "처리 대기"];
-            if layout.width >= 56 && layout.height >= 18 {
-                // Leave a gutter between the two columns and keep each number with its label.
-                let metrics = labels
-                    .into_iter()
-                    .zip(values)
-                    .enumerate()
-                    .map(|(i, (label, n))| {
+            let labels = ["연동 완료", "재확인 필요", "건너뛴 메일", "처리 대기"];
+            let metrics: Vec<_> = labels
+                .into_iter()
+                .zip(values)
+                .enumerate()
+                .filter(|(_, (_, n))| *n > 0)
+                .collect();
+            if metrics.is_empty() {
+                lines.push(layout.clip("아직 집계된 메일이 없습니다."));
+            } else if layout.width >= 56 && layout.height >= 18 {
+                let col_width = layout.width / 2;
+                let rows = metrics
+                    .iter()
+                    .map(|&(i, (label, n))| {
                         format!(
                             "{} {label}  {}",
                             segment(i, 1),
@@ -465,39 +653,30 @@ impl Frame {
                         )
                     })
                     .collect::<Vec<_>>();
-                let mut groups = Vec::new();
-                for pair in metrics.as_chunks::<2>().0 {
-                    let width = layout.width / 2;
-                    if measure_text_width(&pair[0]) + 2 <= width
-                        && measure_text_width(&pair[1]) <= layout.width - width
-                    {
-                        groups.push(vec![format!(
-                            "{}{}",
-                            pad_str(&pair[0], width, Alignment::Left, None),
-                            pair[1]
-                        )]);
-                    } else {
-                        groups.push(pair.iter().map(|s| layout.clip(s)).collect());
-                    }
-                }
-                if counts.held > self.previous_held {
-                    let new = counts.held - self.previous_held;
-                    groups.last_mut().unwrap().push(
-                        style(format!("  기존 {}통 + 이번 {new}통", self.previous_held))
-                            .dim()
-                            .to_string(),
-                    );
-                }
+                let groups = rows
+                    .chunks(2)
+                    .map(|pair| match pair {
+                        [left, right]
+                            if measure_text_width(left) + 2 <= col_width
+                                && measure_text_width(right) <= layout.width - col_width =>
+                        {
+                            vec![format!(
+                                "{}{right}",
+                                pad_str(left, col_width, Alignment::Left, None)
+                            )]
+                        }
+                        _ => pair.iter().map(|s| layout.clip(s)).collect(),
+                    })
+                    .collect();
                 lines.extend(layout.sections(groups, summary_room.saturating_sub(lines.len())));
-            } else if (!panel.is_empty() || excluded)
-                && lines[header_len..].iter().filter(|r| !r.is_empty()).count() + labels.len()
+            } else if (!panel.is_empty() || excluded || !naver.is_empty())
+                && lines[header_len..].iter().filter(|r| !r.is_empty()).count() + metrics.len()
                     > summary_room
             {
-                let labels = ["완료", "재확인 필요", "자동 제외", "대기"];
-                let groups = labels
-                    .into_iter()
-                    .zip(values)
-                    .map(|(label, n)| format!("{label} {n}통"))
+                let short = ["완료", "재확인 필요", "건너뜀", "대기"];
+                let groups = metrics
+                    .iter()
+                    .map(|&(i, (_, n))| format!("{} {n}통", short[i]))
                     .collect::<Vec<_>>();
                 let compact: Vec<_> = groups
                     .chunks(2)
@@ -505,7 +684,6 @@ impl Frame {
                     .collect();
                 if graph_index - header_len + 1 + compact.len() > summary_room {
                     lines.truncate(graph_index);
-                    // The badge still shows the worker state when only the two count rows fit.
                     if task_row < graph_index
                         && lines.len() - header_len + compact.len() > summary_room
                     {
@@ -514,46 +692,26 @@ impl Frame {
                 }
                 lines.extend(compact);
             } else {
-                let label_width = labels
+                let label_width = metrics
                     .iter()
-                    .map(|s| measure_text_width(s))
+                    .map(|(_, (s, _))| measure_text_width(s))
                     .max()
                     .unwrap_or(0);
                 let amount_width =
                     measure_text_width(&format!("{}통", values.iter().max().unwrap_or(&0)));
-                for (i, (label, value)) in labels.into_iter().zip(values).enumerate() {
+                for (i, (label, n)) in metrics {
                     let mark = segment(i, 1);
-                    let amount = format!("{value}통");
+                    let amount = format!("{n}통");
                     let row = format!(
                         "{mark} {}  {}",
                         pad_str(label, label_width, Alignment::Left, None),
                         pad_str(&amount, amount_width, Alignment::Right, None)
                     );
-                    let row = if measure_text_width(&row) <= layout.width {
+                    lines.push(if measure_text_width(&row) <= layout.width {
                         row
                     } else {
                         layout.columns(&format!("{mark} {label}"), &amount)
-                    };
-                    if i == 2 && value > self.previous_held {
-                        let new = value.saturating_sub(self.previous_held);
-                        let parts = format!("기존 {}통 + 이번 {new}통", value - new);
-                        let with_parts = format!("{row}  {}", style(format!("({parts})")).dim());
-                        if measure_text_width(&with_parts) <= layout.width {
-                            lines.push(with_parts);
-                        } else {
-                            lines.push(row);
-                            let wrapped = layout.wrap(parts.split_whitespace(), " ");
-                            let used = lines[header_len..].iter().filter(|r| !r.is_empty()).count();
-                            // Keep the final waiting count visible before the optional breakdown.
-                            if used + wrapped.len() < summary_room {
-                                lines.extend(
-                                    wrapped.into_iter().map(|s| style(s).dim().to_string()),
-                                );
-                            }
-                        }
-                    } else {
-                        lines.push(row);
-                    }
+                    });
                 }
             }
         } else {
@@ -571,9 +729,10 @@ impl Frame {
                 lines.extend(activity);
             }
         }
-        if !exclusion_note.is_empty() && lines.len() < summary_room {
+        if (!exclusion_note.is_empty() || !naver.is_empty()) && lines.len() < summary_room {
             lines.push(String::new());
         }
+        lines.extend(naver);
         lines.extend(exclusion_note);
         if !panel.is_empty() && lines.len() < available {
             lines.push(String::new());
@@ -588,18 +747,27 @@ impl Frame {
         page: usize,
         can_stop: bool,
         badge: &str,
+        time: i64,
     ) -> (Vec<String>, usize) {
-        let close = monitor_keys(layout, Some("Enter 접기"), can_stop);
-        let next = monitor_keys(layout, Some("Enter 다음 쪽"), can_stop);
+        let close = self.monitor_keys(layout, Some("Enter 접기"), can_stop, time);
+        let next = self.monitor_keys(layout, Some("Enter 다음 쪽"), can_stop, time);
         let footer_height = close.len().max(next.len());
         let mut lines = layout.brand();
         if layout.height >= 14 {
             lines.push(layout.rule(true));
         }
-        let title = if self.notice.is_some() {
+        let naver = self.naver_lines(layout);
+        let title = if !naver.is_empty() {
+            "처리 상세"
+        } else if self.notice.is_some() {
             "알림 상세"
+        } else if self
+            .counts
+            .is_some_and(|c| c.held == 0 && c.completed_moves > 0)
+        {
+            "완료 내역"
         } else {
-            "자동 처리 제외"
+            "건너뛴 메일"
         };
         let title = style(layout.clip(title)).bold().to_string();
         if measure_text_width(&title) + measure_text_width(badge) + 2 <= layout.width {
@@ -610,7 +778,25 @@ impl Frame {
         if layout.height >= 18 {
             lines.push(String::new());
         }
-        let mut details = Vec::new();
+        let mut details = naver;
+        if let Some(counts) = self.counts.filter(|c| c.completed_moves > 0) {
+            let line = format!(
+                "연동 완료 {}통 중 네이버 휴지통 이동 완료는 {}통입니다.",
+                counts.completed, counts.completed_moves
+            );
+            details.extend(layout.wrap(line.split_whitespace(), " "));
+        }
+        if let Some(updates) = self
+            .counts
+            .map(|c| c.naver.outside_exclusions(&self.reasons))
+        {
+            if updates.read_pending + updates.move_pending > 0 {
+                details.extend(layout.wrap("대기 중인 작업은 Gmail 상태와 네이버 원본을 다시 확인한 뒤 자동으로 시도합니다.".split_whitespace(), " "));
+            }
+            if updates.read_check + updates.move_check > 0 {
+                details.extend(layout.wrap("확인 필요 항목은 자동으로 다시 실행하지 않습니다. 네이버에서 읽음 상태나 원본의 위치를 확인해 주세요.".split_whitespace(), " "));
+            }
+        }
         if let Some(notice) = &self.notice {
             let panel = notice_panel(layout, &self.issue, Some(notice));
             let fits_panel = lines.len() + panel.len() + footer_height + 4 <= layout.height;
@@ -634,33 +820,36 @@ impl Frame {
                 }
             }
         }
-        if let Some(counts) = self.counts.filter(|c| c.held > 0) {
+        if self.counts.is_some_and(|c| c.held > 0) {
             if !details.is_empty() {
                 details.push(String::new());
             }
-            details.push(
-                style(layout.clip(&format!("누적 제외 사유 · {}통", counts.held)))
-                    .bold()
-                    .to_string(),
-            );
-            details.extend(layout.wrap(EXCLUSION_POLICY.split_whitespace(), " "));
-            if counts.held > self.previous_held {
-                let new = counts.held - self.previous_held;
+            details.extend(self.exclusion_summary(layout, usize::MAX));
+            if self.reasons.contains_key(UNCONFIRMED_MOVE) {
+                details.push(String::new());
+                details.extend(layout.wrap("PostNaru가 네이버의 원래 메일함과 휴지통을 다시 확인합니다. 같은 원문이 휴지통에만 한 통 있으면 이동 완료로 표시합니다.".split_whitespace(), " "));
+            }
+            if self.current_skip.is_some() {
+                details.extend(layout.wrap(GMAIL_SKIPPED.split_whitespace(), " "));
+            }
+            if self.reasons.contains_key(UNCONFIRMED_TRASH_READ) {
                 details.extend(layout.wrap(
-                    [
-                        format!("기존 {}통", self.previous_held),
-                        format!("이번 {new}통"),
-                    ],
-                    " + ",
+                    "읽음 표시가 바뀌었는지는 네이버에서 확인할 수 있습니다.".split_whitespace(),
+                    " ",
                 ));
             }
-            for (reason, count) in self.exclusion_counts() {
-                if layout.height >= 18 {
-                    details.push(String::new());
-                }
-                details
-                    .extend(layout.wrap(format!("{count}통 · {reason}").split_whitespace(), " "));
-            }
+        }
+        if self
+            .counts
+            .is_some_and(|c| c.naver.read_check + c.naver.move_check > 0)
+        {
+            details.extend(
+                layout.wrap(
+                    "결과를 확인하지 못한 기록이 남으면 Docker에 unhealthy(점검 필요)가 뜰 수 있습니다. 지금 동기화가 진행 중인지는 오른쪽 위에 표시됩니다."
+                        .split_whitespace(),
+                    " ",
+                ),
+            );
         }
         let space = layout
             .height
@@ -672,15 +861,46 @@ impl Frame {
         let footer = if page + 1 < pages { next } else { close };
         (with_toolbar(layout, lines, footer), pages)
     }
-}
-
-fn monitor_keys(layout: &Layout, detail: Option<&str>, can_stop: bool) -> Vec<String> {
-    let keys = detail
-        .into_iter()
-        .chain(can_stop.then_some("S 연동 종료"))
-        .chain(["Ctrl+C 화면 닫기"])
-        .collect::<Vec<_>>();
-    layout.hints(&keys)
+    fn monitor_keys(
+        &self,
+        layout: &Layout,
+        detail: Option<&str>,
+        can_stop: bool,
+        time: i64,
+    ) -> Vec<String> {
+        let dismiss = self
+            .skip_token
+            .as_ref()
+            .and_then(|_| self.reasons.get(GMAIL_SKIPPED))
+            .map(|&n| {
+                if n == 1 {
+                    "D 이 알림 닫기".into()
+                } else {
+                    format!("D 알림 {n}통 모두 닫기")
+                }
+            });
+        let keys = self
+            .reasons
+            .contains_key(UNCONFIRMED_MOVE)
+            .then_some("R 지금 다시 확인")
+            .into_iter()
+            .chain(
+                (self.current_skip.is_some()
+                    && self.reasons.get(GMAIL_SKIPPED).copied().unwrap_or(0) > 1)
+                    .then_some("←→ 다른 메일"),
+            )
+            .chain(dismiss.as_deref())
+            .chain(detail)
+            .chain(can_stop.then_some("S 연동 종료"))
+            .chain(["Ctrl+C 화면 닫기"])
+            .collect::<Vec<_>>();
+        let mut footer = Vec::new();
+        if time < self.reply_until && !self.action_reply.is_empty() {
+            footer.extend(layout.wrap(self.action_reply.split_whitespace(), " "));
+        }
+        footer.extend(layout.hints(&keys));
+        footer
+    }
 }
 
 fn with_toolbar(layout: &Layout, mut lines: Vec<String>, footer: Vec<String>) -> Vec<String> {
@@ -698,16 +918,51 @@ pub struct Feed {
     latest: watch::Sender<Frame>,
     listener: JoinHandle<()>,
     path: PathBuf,
+    actions: UnixDatagram,
+}
+
+enum Action {
+    Review,
+    Dismiss(String),
+}
+
+impl Action {
+    fn parse(data: &[u8]) -> Option<Self> {
+        match data {
+            b"R" => Some(Self::Review),
+            [b'D', token @ ..] if token.len() == 64 && token.iter().all(u8::is_ascii_hexdigit) => {
+                Some(Self::Dismiss(std::str::from_utf8(token).ok()?.to_owned()))
+            }
+            _ => None,
+        }
+    }
+
+    async fn send(&self, dir: &Path) -> io::Result<()> {
+        let wire = match self {
+            Self::Review => "R".to_owned(),
+            Self::Dismiss(token) => format!("D{token}"),
+        };
+        UnixDatagram::unbound()?
+            .send_to(wire.as_bytes(), dir.join(CONTROL))
+            .await?;
+        Ok(())
+    }
 }
 
 impl Feed {
     // The daemon already owns the state directory's exclusive instance lock.
     pub fn open(dir: &Path) -> io::Result<Self> {
         let path = dir.join(SOCKET);
-        if fs::symlink_metadata(&path).is_ok_and(|m| m.file_type().is_socket()) {
-            fs::remove_file(&path)?;
+        let control = dir.join(CONTROL);
+        for stale in [&path, &control] {
+            if fs::symlink_metadata(stale).is_ok_and(|m| m.file_type().is_socket()) {
+                fs::remove_file(stale)?;
+            }
         }
         let socket = UnixListener::bind(&path)?;
+        let actions = UnixDatagram::bind(&control).inspect_err(|_| {
+            let _ = fs::remove_file(&path);
+        })?;
         let (latest, rx) = watch::channel(Frame::default());
         let listener = tokio::spawn(async move {
             while let Ok((mut client, _)) = socket.accept().await {
@@ -722,11 +977,56 @@ impl Feed {
             latest,
             listener,
             path,
+            actions,
         })
     }
 
     pub fn publish(&self, frame: &Frame) {
         self.latest.send_replace(frame.clone());
+    }
+
+    pub async fn actions_ready(feed: Option<&Self>) -> io::Result<()> {
+        match feed {
+            Some(feed) => feed.actions.readable().await,
+            None => std::future::pending().await,
+        }
+    }
+
+    pub fn accept_actions(
+        &self,
+        state: &State,
+        folders: &[String],
+        frame: &mut Frame,
+        review_requested: &mut bool,
+    ) -> Result<()> {
+        let mut data = [0u8; 66];
+        loop {
+            let n = match self.actions.try_recv(&mut data) {
+                Ok(n) => n,
+                Err(e) if e.kind() == io::ErrorKind::WouldBlock => return Ok(()),
+                Err(e) => return Err(e.into()),
+            };
+            match Action::parse(&data[..n]) {
+                Some(Action::Review) => {
+                    *review_requested = true;
+                    frame.reply("네이버 휴지통 재확인을 요청했습니다.".into());
+                }
+                Some(Action::Dismiss(shown)) => {
+                    let reply = match state.dismiss_gmail_skips(folders, &shown)? {
+                        Some(n) => format!("건너뛴 메일 {n}통의 알림을 닫았습니다."),
+                        None => {
+                            "알림 목록이 바뀌었습니다. 현재 표시된 메일을 확인해 주세요.".into()
+                        }
+                    };
+                    let (counts, reasons) = state.queue_progress_with_reasons(folders)?;
+                    frame.observe(counts, reasons, None);
+                    frame.update_skip_token(state, folders)?;
+                    frame.reply(reply);
+                }
+                None => continue,
+            }
+            self.publish(frame);
+        }
     }
 }
 
@@ -734,6 +1034,7 @@ impl Drop for Feed {
     fn drop(&mut self) {
         self.listener.abort();
         let _ = fs::remove_file(&self.path);
+        let _ = fs::remove_file(self.path.with_file_name(CONTROL));
     }
 }
 
@@ -742,6 +1043,20 @@ async fn read_frame(path: &Path) -> io::Result<Frame> {
     let mut data = Vec::new();
     socket.read_to_end(&mut data).await?;
     Ok(serde_json::from_slice(&data)?)
+}
+
+/// Read the running worker's last operation without contacting either mail provider.
+pub async fn sync_is_progressing(dir: &Path) -> bool {
+    let Ok(Ok(frame)) =
+        tokio::time::timeout(Duration::from_secs(1), read_frame(&dir.join(SOCKET))).await
+    else {
+        return false;
+    };
+    frame.next_check.is_none()
+        && frame.work.is_some_and(|work| {
+            !matches!(work.step, Work::DiscoverMailboxes | Work::Account)
+                && (0..QUIET_SECONDS).contains(&now().saturating_sub(work.at))
+        })
 }
 
 fn connection_error(dir: &Path, fallback: Error) -> Error {
@@ -820,10 +1135,11 @@ impl Drop for Terminal {
     }
 }
 
-pub async fn monitor(dir: &Path, can_stop: bool) -> Result<MonitorExit> {
+pub async fn monitor(config: &Config, can_stop: bool) -> Result<MonitorExit> {
     if !io::stdin().is_terminal() || !io::stdout().is_terminal() {
         return Err(Error("monitor-terminal-required"));
     }
+    let dir = &config.state_dir;
     let path = dir.join(SOCKET);
     let mut frame = tokio::time::timeout(Duration::from_secs(3), async {
         loop {
@@ -843,14 +1159,42 @@ pub async fn monitor(dir: &Path, can_stop: bool) -> Result<MonitorExit> {
     let screen = Terminal::open()?;
     let mut page = None;
     let mut confirm = None;
+    let mut pending_action = None;
+    let mut shown_skips = None;
+    let mut index = 0usize;
+    let mut lookup = None;
+    let mut mail = None;
+    let mut refresh = false;
     let mut previous = Vec::new();
     let mut tick = tokio::time::interval(Duration::from_millis(500));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
+        if shown_skips != frame.skip_token {
+            shown_skips.clone_from(&frame.skip_token);
+            index = 0;
+            refresh = true;
+        }
+        if refresh {
+            mail = None;
+            lookup = shown_skips
+                .clone()
+                .map(|token| Box::pin(skipped::load(config, token, index)));
+            refresh = false;
+        }
         let layout = Layout::terminal();
+        let mut display = frame.clone();
+        display.current_skip = shown_skips.as_ref().map(|_| (index, mail.clone()));
+        if let Some((serial, text)) = pending_action {
+            if serial == frame.action_serial {
+                display.action_reply = String::from(text);
+                display.reply_until = i64::MAX;
+            } else {
+                pending_action = None;
+            }
+        }
         let (lines, pages) = match confirm {
             Some(stop) => (stop_confirmation(&layout, stop), 0),
-            None => frame.lines(&layout, page, now(), can_stop),
+            None => display.lines(&layout, page, now(), can_stop),
         };
         if lines != previous {
             let mut output = String::from("\x1b[H");
@@ -871,6 +1215,10 @@ pub async fn monitor(dir: &Path, can_stop: bool) -> Result<MonitorExit> {
         tokio::select! {
             _ = interrupt.recv() => break,
             _ = terminate.recv() => break,
+            result = async { lookup.as_mut().expect("active lookup").await }, if lookup.is_some() => {
+                mail = Some(result.unwrap_or_default());
+                lookup = None;
+            }
             key = screen.key() => {
                 let key = match key {
                     Ok(Key::CtrlC | Key::Char('\x03' | '\x04')) => break,
@@ -878,12 +1226,33 @@ pub async fn monitor(dir: &Path, can_stop: bool) -> Result<MonitorExit> {
                     other => other?,
                 };
                 match (confirm, key) {
+                    (None, Key::Char('r' | 'R')) if pending_action.is_none() && frame.reasons.contains_key(UNCONFIRMED_MOVE) => {
+                        Action::Review.send(dir).await?;
+                        pending_action = Some((frame.action_serial, "재확인을 요청했습니다. 진행 중인 작업이 끝나면 확인합니다."));
+                    }
+                    (None, Key::Char('d' | 'D')) if pending_action.is_none() => {
+                        if let Some(token) = &frame.skip_token {
+                            Action::Dismiss(token.clone()).send(dir).await?;
+                            pending_action = Some((frame.action_serial, "표시된 메일의 알림을 닫고 있습니다."));
+                        }
+                    }
                     (None, Key::Char('s' | 'S')) if can_stop => confirm = Some(false),
                     (Some(_), Key::ArrowRight | Key::ArrowDown) => confirm = Some(true),
                     (Some(_), Key::ArrowLeft | Key::ArrowUp) => confirm = Some(false),
                     (Some(true), Key::Enter) => return Ok(MonitorExit::StopRequested),
                     (Some(_), Key::Escape | Key::Enter) => confirm = None,
+                    (None, key @ (Key::ArrowLeft | Key::ArrowRight)) if shown_skips.is_some() => {
+                        let total = frame.reasons.get(GMAIL_SKIPPED).copied().unwrap_or(0);
+                        let next = if key == Key::ArrowLeft { index.saturating_sub(1) }
+                            else { (index + 1).min(total.saturating_sub(1)) };
+                        if index != next {
+                            index = next;
+                            page = page.map(|_| 0);
+                            refresh = true;
+                        }
+                    }
                     (None, Key::Enter) => {
+                        if page.is_none() && mail.is_some() { refresh = true; }
                         page = match page {
                             None if frame.has_details() => Some(0),
                             Some(p) if p + 1 < pages => Some(p + 1),
@@ -1011,12 +1380,87 @@ mod tests {
     }
 
     #[test]
+    fn skipped_mail_shows_provider_locations_and_keeps_private_fields_off_the_feed() {
+        let mut frame = Frame::default();
+        frame.observe(
+            QueueProgress {
+                held: 2,
+                ..Default::default()
+            },
+            exclusions("existing-mail-in-spam-or-trash", 2),
+            None,
+        );
+        frame.skip_token = Some("opaque".into());
+        frame.current_skip = Some((
+            1,
+            Some(MailDetail {
+                subject: Some("배송 안내".into()),
+                gmail: Some("스팸함"),
+                naver: Some("주문 내역".into()),
+            }),
+        ));
+        let layout = Layout {
+            width: 76,
+            height: 24,
+        };
+        let screen = screen_text(&frame.lines(&layout, None, 0, false).0);
+        let words = screen.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(
+            words.contains("2 / 2 제목 배송 안내 Gmail 스팸함 네이버 주문 내역"),
+            "{words}"
+        );
+        assert!(words.contains("←→ 다른 메일"));
+        assert!(words.contains("D 알림 2통 모두 닫기"));
+        let wire = serde_json::to_string(&frame).unwrap();
+        assert!(!wire.contains("배송 안내") && !wire.contains("주문 내역"));
+        frame.current_skip = Some((
+            0,
+            Some(MailDetail {
+                subject: Some("다른 메일".into()),
+                naver: Some("휴지통".into()),
+                gmail: None,
+            }),
+        ));
+        let compact = Layout {
+            width: 26,
+            height: 11,
+        };
+        let (_, pages) = frame.lines(&compact, Some(0), 0, false);
+        let mut all = String::new();
+        for page in 0..pages {
+            let (rows, _) = frame.lines(&compact, Some(page), 0, false);
+            assert!(
+                rows.len() <= compact.height
+                    && rows.iter().all(|l| measure_text_width(l) <= compact.width)
+            );
+            all.push_str(&screen_text(&rows));
+        }
+        assert!(
+            all.contains("위치 확인 안 됨") && all.contains("휴지통"),
+            "{all}"
+        );
+        assert!(!all.contains("주문 내역"));
+        frame.observe(
+            QueueProgress {
+                held: 1,
+                ..Default::default()
+            },
+            exclusions("existing-mail-in-spam-or-trash", 1),
+            None,
+        );
+        let single = screen_text(&frame.lines(&layout, None, 0, false).0);
+        assert!(single.contains("다른 메일") && single.contains("D 이 알림 닫기"));
+        assert!(!single.contains("←→") && !single.contains("1 / 1"));
+    }
+
+    #[test]
     fn dashboard_shows_cumulative_exclusions_and_explains_the_retry_policy() {
         let initial = QueueProgress {
             completed: 12,
             retrying: 7,
             held: 2,
             waiting: 182,
+            ..Default::default()
         };
         let mut view = Frame::default();
         let mut reasons = exclusions("source-missing", 2);
@@ -1055,14 +1499,14 @@ mod tests {
             assert!(
                 text.contains("60초")
                     && text.contains("재확인 필요")
-                    && text.contains("Enter 제외 사유")
+                    && text.contains("Enter 건너뛴 이유")
             );
             assert!(
-                text.contains("25통 · Gmail 스팸함") && text.contains("외 2통"),
+                text.contains("25통 · Gmail 스팸함") && !text.contains("(외"),
                 "{text}"
             );
             assert!(
-                text.contains("자동 재시도 없음") && text.contains("네이버 읽음 반영 없음"),
+                text.contains("건너뛴 27통은 자동으로 다시 처리하지 않습니다."),
                 "{text}"
             );
             assert!(
@@ -1110,6 +1554,55 @@ mod tests {
     }
 
     #[test]
+    fn dashboard_lists_the_129_moves_and_the_one_gmail_match_under_the_130_exclusions() {
+        let mut frame = Frame::default();
+        let mut counts = QueueProgress {
+            completed: 89,
+            held: 130,
+            ..Default::default()
+        };
+        counts.naver.move_check = 129;
+        let mut reasons = exclusions("existing-mail-in-spam-or-trash", 1);
+        reasons.insert(UNCONFIRMED_MOVE.to_owned(), 129);
+        frame.observe(counts, reasons, None);
+        frame.working(Work::GmailRead, 100);
+        for (width, height) in [(76, 24), (35, 15)] {
+            let layout = Layout { width, height };
+            let (rows, _) = frame.lines(&layout, None, 101, true);
+            let text = screen_text(&rows);
+            assert!(rows.len() <= height && rows.iter().all(|r| measure_text_width(r) <= width));
+            for item in [
+                "전체 219통",
+                "처리 중",
+                "Gmail 읽음 상태 확인",
+                "89통",
+                "메일별 확인 상태",
+                "129통 · 네이버 휴지통",
+                "1통 · Gmail 스팸함이나 휴지통",
+                "Enter 확인 방법",
+            ] {
+                assert!(text.contains(item), "{item} missing in {text}");
+            }
+            assert_eq!(text.matches("129통").count(), 1);
+            assert!(
+                !text.contains("재확인 필요")
+                    && !text.contains("처리 대기")
+                    && !text.contains("(외")
+            );
+            assert!(text.find("129통").unwrap() < text.find("1통 · Gmail").unwrap());
+            let (_, pages) = frame.lines(&layout, Some(0), 101, true);
+            let detail = (0..pages)
+                .map(|p| screen_text(&frame.lines(&layout, Some(p), 101, true).0))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                detail.contains("원래 메일함과 휴지통") && detail.contains("unhealthy"),
+                "{detail}"
+            );
+        }
+    }
+
+    #[test]
     fn older_frames_only_attribute_exclusions_with_a_recorded_reason() {
         let saved = r#"{"counts":{"completed":0,"retrying":0,"held":5,"waiting":0},"previous_held":3,"reasons":{"네이버 원본 없음":2},"activity":"","issue":"","next_check":null}"#;
         let frame: Frame = serde_json::from_str(saved).unwrap();
@@ -1126,9 +1619,9 @@ mod tests {
                 )
                 .0,
         );
-        assert!(screen.contains("누적 제외 사유 · 5통"));
+        assert!(screen.contains("건너뛴 5통은 자동으로 다시 처리하지 않습니다."));
         assert!(screen.contains("2통 · 네이버 원본 없음"));
-        assert!(screen.contains(&format!("3통 · {UNKNOWN_EXCLUSION}")));
+        assert!(screen.contains(&format!("3통 · {}", crate::error::UNKNOWN_EXCLUSION)));
     }
 
     #[test]
@@ -1138,6 +1631,7 @@ mod tests {
             retrying: 8,
             held: 28,
             waiting: 154,
+            ..Default::default()
         };
         let mut frame = Frame::default();
         frame.observe(counts, exclusions("source-missing", 28), None);
@@ -1176,6 +1670,7 @@ mod tests {
             retrying: 2,
             held: 0,
             waiting: 190,
+            ..Default::default()
         };
         let error = Error("gmail-imap-extension-missing");
         let mut frame = Frame::default();
@@ -1224,7 +1719,7 @@ mod tests {
             active.working(Work::Mail, 100);
             let active = screen_text(&active.lines(&layout, None, 105, true).0);
             assert!(
-                ["처리 중", "204통", "12통", "2통", "0통", "190통"]
+                ["처리 중", "204통", "12통", "2통", "190통"]
                     .iter()
                     .all(|word| active.contains(word)),
                 "{active}"
@@ -1255,6 +1750,50 @@ mod tests {
             .join(" ");
         assert!(text.contains("재시도 대기") && text.contains("60초"));
         assert!(!text.contains("다른 메일은 계속 처리합니다."));
+    }
+
+    #[test]
+    fn naver_work_remains_visible_after_restart_without_inflating_the_mail_total() {
+        let mut frame = Frame::default();
+        let mut counts = QueueProgress {
+            completed: 2,
+            ..Default::default()
+        };
+        counts.naver.read_pending = 1;
+        counts.naver.move_check = 1;
+        frame.observe(counts, BTreeMap::new(), None);
+        frame.begin_cycle();
+        for (width, height) in [(76, 24), (38, 13)] {
+            let layout = Layout { width, height };
+            let (rows, _) = frame.lines(&layout, None, 0, true);
+            let summary = screen_text(&rows);
+            for expected in [
+                "전체 2통",
+                "네이버 읽음 반영 대기",
+                "네이버 휴지통 이동 확인 필요",
+                "Enter",
+            ] {
+                assert!(summary.contains(expected), "{summary}");
+            }
+            let (_, pages) = frame.lines(&layout, Some(0), 0, true);
+            let all = (0..pages)
+                .map(|page| screen_text(&frame.lines(&layout, Some(page), 0, true).0))
+                .collect::<Vec<_>>()
+                .join(" ");
+            assert!(
+                all.contains("자동으로 시도합니다.") && all.contains("확인해 주세요."),
+                "{all}"
+            );
+        }
+        let old = r#"{"completed":2,"retrying":0,"held":0,"waiting":0}"#;
+        assert!(
+            serde_json::from_str::<QueueProgress>(old)
+                .unwrap()
+                .naver
+                .rows()
+                .next()
+                .is_none()
+        );
     }
 
     #[test]
