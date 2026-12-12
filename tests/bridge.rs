@@ -23,6 +23,7 @@ struct FakeSource {
     after_snapshot: Option<Mail>,
     snapshots_before_change: usize,
     toggle_seen_on_snapshot: Vec<u32>,
+    unavailable_incoming: Option<(String, Error)>,
     error: Option<Error>,
     lost_store: bool,
     fail_before_write: Option<Error>,
@@ -116,6 +117,14 @@ impl Source for FakeSource {
             .into_iter()
             .filter(|name| self.folders.contains_key(name))
             .collect())
+    }
+    async fn incoming_snapshot(&mut self, folder: &str) -> Result<Snapshot> {
+        if let Some((name, error)) = &self.unavailable_incoming
+            && name == folder
+        {
+            return Err(*error);
+        }
+        self.snapshot(folder).await
     }
     async fn snapshot(&mut self, folder: &str) -> Result<Snapshot> {
         if let Some(e) = self.error {
@@ -558,6 +567,31 @@ impl Rig {
     }
     fn reopen(&mut self) {
         self.state = State::open(&self.config.state_dir, &self.config, false).unwrap();
+    }
+}
+
+#[tokio::test]
+async fn editing_omits_retired_folders_but_does_not_swallow_connection_errors() {
+    let mut r = Rig::inactive();
+    let saved = ["INBOX".to_owned(), "OldFolder".to_owned()];
+    r.config.folders = saved.to_vec();
+    r.first_start("\n\n→\n").await.0.unwrap();
+    r.config.folders.pop();
+    for code in [
+        "naver-folder-unavailable",
+        "naver-folder-not-receiving",
+        "network",
+    ] {
+        r.source.unavailable_incoming = Some(("OldFolder".into(), Error(code)));
+        let (result, screen) = r.wizard("q", true).await;
+        let expected = if code == "network" {
+            code
+        } else {
+            "onboarding-cancelled"
+        };
+        assert_eq!(result, Err(Error(expected)));
+        assert!(!screen.contains("OldFolder"));
+        assert_eq!(r.state.confirmed_folders().unwrap().unwrap(), saved);
     }
 }
 
@@ -4047,5 +4081,194 @@ async fn compound_search_misses_and_rejections_are_checked_individually_without_
         assert_eq!(r.count("copies", "stage='gone' AND gmail_id='new2'"), 1);
         assert_eq!(r.source.writes.len(), 1);
         assert_eq!(r.gmail.inserts, 2);
+    }
+}
+
+#[tokio::test]
+async fn zero_epoch_tail_recovers_after_first_move_or_manual_trash_without_a_linked_predecessor() {
+    for (empty, automatic) in [(false, true), (false, false), (true, true), (true, false)] {
+        let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+        r.source.folders.insert("INBOX".into(), (0, 1));
+        if !empty {
+            r.source.add("INBOX", mail(false, START - 50));
+        }
+        r.activate(START).await.unwrap();
+        let uid = r.source.add("INBOX", mail(false, START + 1));
+        assert_eq!(r.cycle(START + 2).await.unwrap().copied, 1);
+        if automatic {
+            r.state.set("trash_policy", "trash-move").unwrap();
+            r.gmail.mail.get_mut("new1").unwrap().trash = true;
+            r.cycle(START + 3).await.unwrap();
+            assert_eq!(r.count("copies", "stage='trash_done'"), 1);
+        } else {
+            let removed = r.source.mail.remove(&("INBOX".into(), uid)).unwrap();
+            r.source.mail.insert(("Trash".into(), uid), removed);
+        }
+        r.source.folders.get_mut("INBOX").unwrap().1 = uid;
+        r.reopen();
+        assert_eq!(
+            r.cycle(START + 4).await.unwrap().problems,
+            0,
+            "{empty} {automatic}"
+        );
+        assert!(!r.state.folder("INBOX").unwrap().unwrap().blocked);
+        r.reopen();
+        r.source.folders.get_mut("INBOX").unwrap().1 = uid + 4;
+        r.source.add("INBOX", mail(false, START + 5));
+        assert_eq!(r.cycle(START + 6).await.unwrap().copied, 1);
+        assert_eq!(r.gmail.inserts, 2);
+        assert!(r.source.writes.is_empty());
+        assert_eq!(
+            r.count("events", "action='trash-move' AND stage='done'"),
+            i64::from(automatic)
+        );
+    }
+}
+
+#[tokio::test]
+async fn zero_epoch_tail_retries_a_blocked_manual_move_even_after_a_new_arrival() {
+    let mut r = Rig::with_epoch(0).await;
+    r.source.add("INBOX", mail(false, START + 1));
+    let uid = r.source.add("INBOX", mail(false, START + 2));
+    r.cycle(START + 3).await.unwrap();
+    let removed = r.source.mail.remove(&("INBOX".into(), uid)).unwrap();
+    r.source.folders.get_mut("INBOX").unwrap().1 = uid;
+    let mut wrong = removed.clone();
+    wrong.internal_date += 1;
+    r.source.mail.insert(("Trash".into(), uid), wrong);
+    assert_eq!(r.cycle(START + 4).await.unwrap().problems, 1);
+    assert!(r.state.folder("INBOX").unwrap().unwrap().blocked);
+    r.source.mail.insert(("Trash".into(), uid), removed);
+    r.source.folders.get_mut("INBOX").unwrap().1 = uid + 4;
+    r.source.add("INBOX", mail(false, START + 5));
+    r.reopen();
+    r.cycle(START + 6).await.unwrap();
+    assert!(!r.state.folder("INBOX").unwrap().unwrap().blocked);
+    r.cycle(START + 7).await.unwrap();
+    assert_eq!(r.gmail.inserts, 3);
+    assert!(r.source.writes.is_empty());
+}
+
+#[tokio::test]
+async fn zero_epoch_tail_rechecks_before_confirmed_setup_and_never_resets_history_on_cancel() {
+    let mut r = Rig::with_epoch(0).await;
+    let uid = r.source.add("INBOX", mail(false, START + 1));
+    r.cycle(START + 2).await.unwrap();
+    let removed = r.source.mail.remove(&("INBOX".into(), uid)).unwrap();
+    r.source.folders.get_mut("INBOX").unwrap().1 = uid;
+    r.cycle(START + 3).await.unwrap();
+    assert!(r.state.folder("INBOX").unwrap().unwrap().blocked);
+    State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    r.source.mail.insert(("Trash".into(), uid), removed);
+    assert_eq!(
+        r.first_start("\n\nq").await.0,
+        Err(Error("onboarding-cancelled"))
+    );
+    assert!(r.state.folder("INBOX").unwrap().unwrap().blocked);
+    r.first_start("\n\n→\n").await.0.unwrap();
+    assert!(!r.state.folder("INBOX").unwrap().unwrap().blocked);
+    assert_eq!(r.count("copies", "stage='done'"), 1);
+    assert!(r.source.writes.is_empty());
+    assert_eq!(r.gmail.inserts, 1);
+}
+
+#[tokio::test]
+async fn zero_epoch_tail_rejects_uid_reuse_even_when_reset_skips_the_normal_poll() {
+    let mut r = Rig::with_epoch(0).await;
+    let uid = r.source.add("INBOX", mail(false, START + 1));
+    r.cycle(START + 2).await.unwrap();
+    let removed = r.source.mail.remove(&("INBOX".into(), uid)).unwrap();
+    r.source.mail.insert(("Trash".into(), uid), removed);
+    r.source.folders.get_mut("INBOX").unwrap().1 = uid;
+    assert_eq!(r.cycle(START + 3).await.unwrap().problems, 0);
+
+    State::reset_onboarding(&r.config.state_dir, &r.config).unwrap();
+    assert_eq!(r.source.add("INBOX", mail(false, START + 4)), uid);
+    assert_eq!(
+        r.first_start("\n\n→\n").await.0,
+        Err(Error("source-uid-reused"))
+    );
+    assert_eq!(r.state.folder("INBOX").unwrap().unwrap().next_uid, uid);
+    assert_eq!(r.count("copies", "stage='done'"), 1);
+    assert!(r.source.writes.is_empty());
+    assert_eq!(r.gmail.inserts, 1);
+}
+
+#[tokio::test]
+async fn zero_epoch_tail_rejects_an_ambiguous_or_changed_trash_receipt_and_changed_anchor() {
+    for scenario in [
+        "two-in-trash",
+        "changed-anchor",
+        "changed-body",
+        "still-present",
+        "reused",
+    ] {
+        let mut r = Rig::with_epoch(0).await;
+        r.state.set("trash_policy", "trash-move").unwrap();
+        let anchor = r.source.add("INBOX", mail(false, START + 1));
+        let uid = r.source.add("INBOX", mail(false, START + 2));
+        r.cycle(START + 3).await.unwrap();
+        r.gmail.mail.get_mut("new2").unwrap().trash = true;
+        assert_eq!(r.cycle(START + 4).await.unwrap().moved_to_trash, 1);
+        r.source.folders.get_mut("INBOX").unwrap().1 = uid;
+        let old = r.source.mail[&("Trash".into(), 1)].clone();
+        match scenario {
+            "two-in-trash" => {
+                r.source.folders.get_mut("Trash").unwrap().1 = 10;
+                r.source.add("Trash", old);
+            }
+            "changed-anchor" => {
+                r.source
+                    .mail
+                    .get_mut(&("INBOX".into(), anchor))
+                    .unwrap()
+                    .internal_date += 1
+            }
+            "changed-body" => r
+                .source
+                .mail
+                .get_mut(&("Trash".into(), 1))
+                .unwrap()
+                .raw
+                .push(b'!'),
+            "still-present" => {
+                r.source.mail.insert(("INBOX".into(), uid), old);
+            }
+            "reused" => {
+                r.source.mail.remove(&("Trash".into(), 1));
+                r.cycle(START + 5).await.unwrap();
+                r.source.mail.insert(("Trash".into(), uid), old);
+                r.source.add("INBOX", mail(false, START + 6));
+            }
+            _ => unreachable!(),
+        }
+        r.reopen();
+        assert!(r.cycle(START + 7).await.unwrap().problems > 0, "{scenario}");
+        assert!(r.state.folder("INBOX").unwrap().unwrap().blocked);
+        assert_eq!(r.gmail.inserts, 2);
+        assert!(r.source.writes.is_empty());
+        assert_eq!(r.count("events", "action='trash-move' AND stage='done'"), 1);
+    }
+}
+
+#[test]
+fn imap_login_errors_identify_the_right_account_and_stop_repeated_attempts() {
+    for (code, setting, other) in [
+        (
+            "naver-authentication",
+            "NAVER_APP_PASSWORD",
+            "GMAIL_APP_PASSWORD",
+        ),
+        (
+            "gmail-authentication",
+            "GMAIL_APP_PASSWORD",
+            "NAVER_APP_PASSWORD",
+        ),
+    ] {
+        let e = Error(code);
+        let message = e.progress_message();
+        assert!(message.contains(setting) && !message.contains(other));
+        assert!(e.blocks_account());
+        assert_eq!(e.delay(1), 3600);
     }
 }

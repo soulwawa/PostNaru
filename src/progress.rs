@@ -81,6 +81,8 @@ impl Notice {
     fn new(error: Error, waiting: bool) -> Self {
         let follow_up = match error.0 {
             "authentication"
+            | "gmail-authentication"
+            | "naver-authentication"
             | "permission"
             | "capacity"
             | "naver-read-timeout"

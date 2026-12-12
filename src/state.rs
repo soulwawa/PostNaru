@@ -775,16 +775,8 @@ impl State {
             .transpose()?
             .unwrap_or(0);
         let tx = self.db.transaction()?;
+        crate::uidnext::check_reuse(&tx, folder, uids, ceiling)?;
         for uid in uids {
-            if *uid < ceiling
-                && tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM copies WHERE folder=? AND epoch=? AND uid=?)",
-                    params![folder.name, folder.epoch, uid],
-                    |row| row.get::<_, bool>(0),
-                )?
-            {
-                return Err(Error("source-uid-reused"));
-            }
             tx.execute("INSERT OR IGNORE INTO copies(folder,epoch,uid,operation,created) VALUES(?,?,?,?,?)",
                 params![folder.name, folder.epoch, uid, uuid::Uuid::new_v4().to_string(), now])?;
         }

@@ -69,6 +69,11 @@ pub trait Source {
         Err(Error("smart-folders-unsupported"))
     }
     async fn snapshot(&mut self, folder: &str) -> Result<Snapshot>;
+    /// Only selectable receiving folders are eligible for discovery and writes.
+    /// Trash receipt checks deliberately use the ordinary read-only snapshot.
+    async fn incoming_snapshot(&mut self, folder: &str) -> Result<Snapshot> {
+        self.snapshot(folder).await
+    }
     async fn unread_count(&mut self, folder: &str) -> Result<usize> {
         let boundary = self.snapshot(folder).await?;
         let mut count = 0;
@@ -156,7 +161,11 @@ pub(crate) async fn connect(
         .login(account, password)
         .await
         .map_err(|(e, _)| match e {
-            async_imap::error::Error::No(_) => Error("authentication"),
+            async_imap::error::Error::No(_) => Error(match host {
+                "imap.gmail.com" => "gmail-authentication",
+                "imap.naver.com" => "naver-authentication",
+                _ => "authentication",
+            }),
             other => imap_error(other),
         })
 }
@@ -305,6 +314,7 @@ async fn select<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     access: Access,
 ) -> Result<Snapshot> {
     let m = if access != Access::Examine {
+        ensure_receiving(s, folder).await?;
         s.select(folder).await
     } else {
         s.examine(folder).await
@@ -323,55 +333,66 @@ async fn select<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     Ok(selected)
 }
 
+fn receiving(attributes: &[NameAttribute<'_>]) -> bool {
+    !attributes.iter().any(|attr| match attr {
+        NameAttribute::NoSelect
+        | NameAttribute::All
+        | NameAttribute::Archive
+        | NameAttribute::Flagged
+        | NameAttribute::Drafts
+        | NameAttribute::Sent
+        | NameAttribute::Trash
+        | NameAttribute::Junk => true,
+        NameAttribute::Extension(name) => ["NonExistent", "Spam", "Important"]
+            .iter()
+            .any(|k| name.trim_start_matches('\\').eq_ignore_ascii_case(k)),
+        _ => false,
+    })
+}
+
+async fn ensure_receiving<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<S>,
+    folder: &str,
+) -> Result<()> {
+    if folder.eq_ignore_ascii_case("INBOX") {
+        return Ok(());
+    }
+    let mut matched = None;
+    checked_command(session, r#"LIST "" "*""#, |row| {
+        if let Response::MailboxData(MailboxDatum::List(entry)) = row
+            && entry.name.as_ref() == folder
+        {
+            matched = Some(matched.is_none() && receiving(&entry.name_attributes));
+        }
+        Ok(())
+    })
+    .await?;
+    match matched {
+        None => Err(Error("naver-folder-unavailable")),
+        Some(false) => Err(Error("naver-folder-not-receiving")),
+        Some(true) => Ok(()),
+    }
+}
+
 async fn list_smart_folders<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     session: &mut Session<S>,
 ) -> Result<Vec<String>> {
     let known = SMART_FOLDERS.map(mailbox_name);
-    let mut available = Vec::new();
-    let command = session
-        .run_command(r#"LIST "" "*""#)
-        .await
-        .map_err(imap_error)?;
-    loop {
-        let row = session
-            .read_response()
-            .await
-            .map_err(|_| Error("network"))?
-            .ok_or(Error("network"))?;
-        match row.parsed() {
-            Response::Done { tag, status, .. } if tag == &command => {
-                if *status != Status::Ok {
-                    return Err(Error("imap-rejected"));
-                }
-                return Ok(known
-                    .into_iter()
-                    .filter(|name| available.contains(name))
-                    .collect());
-            }
-            Response::Data {
-                status: Status::Bye,
-                ..
-            } => return Err(Error("network")),
-            Response::MailboxData(MailboxDatum::List(entry))
-                if known.iter().any(|wire| wire == entry.name.as_ref())
-                    && !entry.name_attributes.iter().any(|attr| match attr {
-                        NameAttribute::NoSelect
-                        | NameAttribute::All
-                        | NameAttribute::Archive
-                        | NameAttribute::Flagged
-                        | NameAttribute::Drafts
-                        | NameAttribute::Sent
-                        | NameAttribute::Trash
-                        | NameAttribute::Junk => true,
-                        NameAttribute::Extension(name) => name.eq_ignore_ascii_case("NonExistent"),
-                        _ => false,
-                    }) =>
-            {
-                available.push(entry.name.to_string());
-            }
-            _ => (),
+    let mut available = HashSet::new();
+    checked_command(session, r#"LIST "" "*""#, |row| {
+        if let Response::MailboxData(MailboxDatum::List(entry)) = row
+            && known.iter().any(|wire| wire == entry.name.as_ref())
+            && receiving(&entry.name_attributes)
+        {
+            available.insert(entry.name.to_string());
         }
-    }
+        Ok(())
+    })
+    .await?;
+    Ok(known
+        .into_iter()
+        .filter(|name| available.contains(name))
+        .collect())
 }
 
 async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -819,9 +840,18 @@ impl Source for Naver {
         })
         .await
     }
+    async fn incoming_snapshot(&mut self, folder: &str) -> Result<Snapshot> {
+        timed(async {
+            let mut s = self.connect().await?;
+            ensure_receiving(&mut s, folder).await?;
+            snapshot(s.examine(folder).await.map_err(imap_error)?)
+        })
+        .await
+    }
     async fn unread_count(&mut self, folder: &str) -> Result<usize> {
         timed(async {
             let mut session = self.connect().await?;
+            ensure_receiving(&mut session, folder).await?;
             session.examine(folder).await.map_err(imap_error)?;
             Ok(search_uids(&mut session, "UNSEEN UNDELETED", usize::MAX)
                 .await?
@@ -909,23 +939,24 @@ mod tests {
                 .await
                 .unwrap();
             let mut script = script.into_iter().peekable();
-            while let Some((expected, reply)) = script.next() {
+            while let Some((expected, mut reply)) = script.next() {
                 let mut line = String::new();
                 socket.read_line(&mut line).await.unwrap();
                 let (tag, command) = line.trim_end().split_once(' ').unwrap();
                 assert_eq!(command, expected);
-                socket.get_mut().write_all(&reply).await.unwrap();
                 let status = if script.peek().is_some() {
                     Some("OK complete")
                 } else {
                     last_status
                 };
-                let Some(status) = status else { return };
-                socket
-                    .get_mut()
-                    .write_all(format!("{tag} {status}\r\n").as_bytes())
-                    .await
-                    .unwrap();
+                // A client rejecting malformed data can close immediately after the literal.
+                if let Some(status) = status {
+                    reply.extend_from_slice(format!("{tag} {status}\r\n").as_bytes());
+                }
+                socket.get_mut().write_all(&reply).await.unwrap();
+                if status.is_none() {
+                    return;
+                }
             }
             let mut rest = String::new();
             socket.read_line(&mut rest).await.unwrap();
@@ -999,6 +1030,51 @@ mod tests {
             if scenario == "duplicate" {
                 s.read_response().await.unwrap();
             }
+            drop(s);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
+    async fn explicit_folders_must_be_unique_selectable_receiving_mailboxes() {
+        for (flags, expected) in [
+            ("", Ok(())),
+            (r"\HasNoChildren", Ok(())),
+            (r"\Noselect", Err(Error("naver-folder-not-receiving"))),
+            (r"\Trash", Err(Error("naver-folder-not-receiving"))),
+            (r"\Sent", Err(Error("naver-folder-not-receiving"))),
+            (r"\Junk", Err(Error("naver-folder-not-receiving"))),
+            (r"\Drafts", Err(Error("naver-folder-not-receiving"))),
+            (r"\All", Err(Error("naver-folder-not-receiving"))),
+            (r"\NonExistent", Err(Error("naver-folder-not-receiving"))),
+        ] {
+            let line = format!("* LIST ({flags}) \"/\" \"Personal\"\r\n");
+            let (mut s, task) =
+                session(vec![login(), (r#"LIST "" "*""#.into(), line.into_bytes())]).await;
+            assert_eq!(
+                ensure_receiving(&mut s, "Personal").await,
+                expected,
+                "{flags}"
+            );
+            drop(s);
+            task.await.unwrap();
+        }
+        for (rows, expected) in [
+            (0, "naver-folder-unavailable"),
+            (2, "naver-folder-not-receiving"),
+        ] {
+            let (mut s, task) = session(vec![
+                login(),
+                (
+                    r#"LIST "" "*""#.into(),
+                    b"* LIST () \"/\" Personal\r\n".repeat(rows),
+                ),
+            ])
+            .await;
+            assert_eq!(
+                ensure_receiving(&mut s, "Personal").await,
+                Err(Error(expected))
+            );
             drop(s);
             task.await.unwrap();
         }

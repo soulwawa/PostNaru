@@ -86,16 +86,75 @@ SIGTERM/SIGINT는 현재 대기를 취소하고 종료합니다. 진행 중 원�
 
 ## 백업, 복원, 업데이트
 
-운영 서비스와 같은 상태를 쓰는 일회성 명령을 모두 중지한 뒤, 볼륨을 통째로 백업합니다. SQLite DB와 WAL, 계정 결합 정보가 같은 정지 시점에 보존됩니다. 보관 파일에는 메일 식별 정보가 포함됩니다.
+아래 명령은 기본 Compose 구성에서 사용합니다. 실행 중인 설치의 중지, 업데이트, 연동 재개는 사용자가 해당 작업을 요청했을 때만 진행하세요. 작업 전에 운영 폴더와 Compose 프로젝트 이름을 확인하세요. 같은 Docker 엔진에서 다른 폴더도 같은 볼륨을 쓸 수 있습니다.
+
+### 연동 이력 백업
+
+첫 명령 묶음은 서비스를 중지하고 다른 컨테이너가 볼륨을 쓰고 있으면 중단합니다. 백업에는 SQLite, 계정 연결 정보, 메일 식별자가 들어 있습니다. 계정 비밀번호가 있는 `.env`는 따로 보관하세요.
 
 ```sh
-docker compose stop bridge
-umask 077
-mkdir -p backups
-docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/state-$(date +%Y%m%d-%H%M%S).tar"
+(
+  set -eu
+  umask 077
+  volume="${COMPOSE_PROJECT_NAME:-postnaru}_state"
+  docker volume inspect "$volume" >/dev/null
+  docker compose --profile live stop bridge
+  users=$(docker ps -q --filter "volume=$volume")
+  test -z "$users" || { echo '다른 컨테이너가 연동 이력을 사용 중입니다.' >&2; exit 1; }
+  mkdir -p backups
+  archive="backups/state-$(date +%Y%m%d-%H%M%S)-$$.tar"
+  docker compose run --no-deps --rm -T --entrypoint tar bridge -C /state -cf - . > "$archive.part"
+  tar -tf "$archive.part" | grep -Fx './identity' >/dev/null
+  tar -tf "$archive.part" | grep -Fx './postnaru.db' >/dev/null
+  mv "$archive.part" "$archive"
+  echo "$archive"
+)
 ```
 
-복원할 때는 원래 볼륨을 보존하고 같은 계정·전송 방식의 **새 빈 볼륨**에 최신 정지 시점 백업을 풉니다. 그 볼륨에서 `status`로 계정 결합을 확인한 후 재개합니다. 예전 백업 뒤 Gmail에 새 쓰기가 있었다면 먼저 기록을 대조해야 합니다. 과거 시점으로 되돌리면 복사가 중복될 수 있습니다. 프로그램의 `backup --output`도 쓰기 가능한 새 경로에 SQLite 백업과 identity를 함께 생성합니다.
+완료되면 백업 파일 경로가 출력됩니다. 오류가 나면 중지된 상태로 원인을 확인하세요. `.part`는 복원에 사용하지 마세요.
+
+### 같은 이력으로 업데이트
+
+위에서 백업이 완료된 뒤, 적용하려는 버전의 소스와 기존 `.env`가 있는 폴더에서 실행하세요. 다음 명령은 이미 활성화한 설치를 다시 시작합니다. 첫 설치라면 [처음 시작하는 방법](../README.md#클론-후-설정하기)을 따르세요.
+
+```sh
+(
+  set -eu
+  ./scripts/check-platform.sh
+  docker compose --profile live build bridge
+  docker compose run --rm --no-deps -T bridge check-config
+  docker compose run --rm --no-deps -T bridge status
+  POSTNARU_RESTART=unless-stopped docker compose --profile live up -d --no-build bridge
+  docker compose --profile live ps bridge
+)
+```
+
+첫 주기가 끝난 뒤 `docker compose exec bridge postnaru health`와 `docker compose exec bridge postnaru status`로 새 동기화가 성공했는지 확인하세요. 시작 직후에는 첫 확인까지 시간이 걸립니다.
+
+### 원래 볼륨을 보존하며 복원
+
+복원은 백업 시점 이후 양쪽 메일함의 작업을 대조한 뒤 진행하세요. 오래된 이력으로 연동하면 이미 가져온 메일을 다시 전달할 수 있습니다. 원래 서비스는 중지해 두고, 신뢰하는 본인 백업 파일의 실제 경로를 첫 줄에 넣으세요. 새 프로젝트의 빈 볼륨에서 복원과 계정 일치 여부만 확인합니다.
+
+```sh
+archive='backups/백업파일명.tar'
+restore="postnaru-restore-$(date +%Y%m%d-%H%M%S)-$$"
+(
+  set -eu
+  test -s "$archive"
+  if docker volume inspect "${restore}_state" >/dev/null 2>&1; then exit 1; fi
+  docker compose -p "$restore" run --rm --no-deps -T --entrypoint tar bridge -C /state -xf - < "$archive"
+  docker compose -p "$restore" run --rm --no-deps -T bridge status
+  echo "복원한 프로젝트 이름 $restore"
+)
+```
+
+`status`가 성공하고 이력이 맞는지 확인하세요. 복원한 이력으로 운영하기로 결정했다면 원래 설치가 계속 중지되어 있는지 확인하고, 같은 터미널에서 `export COMPOSE_PROJECT_NAME="$restore"` 후 `./scripts/start.sh`를 실행하세요. 이후 새 터미널에서도 위에서 출력한 이름을 `COMPOSE_PROJECT_NAME`에 지정해야 같은 이력을 사용합니다. 두 설치를 동시에 켜지 마세요.
+
+### 컨테이너 제거
+
+현재 프로젝트에서 `docker compose --profile live down`을 실행하면 컨테이너와 프로젝트 네트워크를 제거하고 이력은 보존합니다. 다시 운영할 때는 `./scripts/start.sh`를 실행하세요. 이력도 영구 삭제하기로 명시적으로 결정한 경우에만 프로젝트 이름과 백업을 확인한 뒤 `docker compose --profile live down -v`를 사용하세요. 양쪽 메일함과 로컬 `.env`는 그대로 남습니다.
+
+### 기존 설정과 이력 유지
 
 온보딩에서 정한 Gmail 라벨은 같은 상태 볼륨에 저장합니다. 업그레이드 전 이미 활성화한 볼륨은 첫 실행 시 이전 라벨 설정을 한 번 이관합니다. 구형 계정 결합 형식에서 별도 이름을 썼다면 개인 TOML의 `gmail_label`에 당시 이름이 있어야 합니다. 전송 결과 확인 중인 메일은 각 작업에 기록된 원래 라벨로 대조합니다.
 
@@ -106,8 +165,6 @@ docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/
 이미 전송 결과가 불확실한 메일은 일반 재시작에서 조회만으로 대상을 확정할 수 있으면 연결합니다. 재설정에서 **Gmail 도착 확인이 남은 N통 포함**을 확인하고 시작한 건은 모든 Gmail 조회가 성공한 뒤에도 메일을 찾지 못하면 네이버 원문과 수신 시각을 검증하고 한 번 다시 전송합니다. 검색에 실패하면 재전송하지 않습니다. 여러 후보가 있거나 원문이 다를 때도 새 메일을 보내지 않습니다. `once` 명령과 터미널 없이 직접 실행한 `run` 명령의 JSON 요약에서 `linked`는 기존 원본과 연결한 통수, `copied`는 새로 복사한 통수, `recovered`는 이전 전송 표식으로 복구한 통수입니다. Docker 서비스는 `run --human`으로 시작해 한국어로 표시합니다.
 
 이전 버전에서 호스트 `./state`에 실제 이력이 있다면 새 Compose가 이를 자동으로 가져오지 않습니다. 이전 서비스를 중지하고 원본을 보존한 상태에서 같은 방식의 계정에 맞는 상태를 복원해야 합니다. 기존 Gmail API 이력과 새 IMAP 이력은 분리합니다. 비어 있지 않은 이전 설치에서 이력을 복구하는 용도로 `activate`를 실행하지 마세요.
-
-업데이트 순서는 정지, 백업, 이미지 빌드, `check-config`와 `status` 확인, 재시작입니다. `docker compose --profile live down`은 서비스 컨테이너를 제거하고 상태 볼륨을 보존합니다. 여기에 `-v`를 추가하면 볼륨 속 동기화 이력까지 삭제됩니다.
 
 운영 이미지 이름은 `postnaru:local`입니다. 개발·검증에는 `./scripts/verify.sh`와 `./scripts/container-test.sh`를 사용하세요. 첫 명령은 빌드 캐시만 쓰고 두 번째 명령은 자기 시험 이미지를 종료 시 정리합니다. 업데이트 도중 이전 이미지가 필요하면 빌드 전에 `docker image tag postnaru:local postnaru:rollback`으로 한 자리만 사용하세요. 새 컨테이너가 기존 이력에서 첫 동기화를 마치면 `./scripts/clean-images.sh`로 업데이트를 마칩니다. 이 명령은 예전에 쓰던 날짜별 작업 태그와 복구용 태그를 정리합니다. 실행 중이거나 중지된 컨테이너가 참조하는 이미지, 사용자 지정 태그, 볼륨은 보존합니다. 복구용 `postnaru:rollback`은 현재 운영 서비스가 새 이미지로 실행 중이고 Docker 상태가 `healthy`일 때만 정리합니다. `docker image ls --filter 'reference=postnaru:*'`에서 남은 태그를 확인할 수 있습니다.
 
@@ -125,8 +182,22 @@ docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/
 
 ## 장애 대응
 
+### 네이버에서 최신 메일을 이동한 뒤 새 메일이 오지 않을 때
+
+네이버가 최신 메일을 옮긴 뒤에 다음 메일 번호를 낮춰서 알려 주는 경우가 있습니다. v0.1.0에서는 첫 연동 이전의 메일만 남거나 사용자가 직접 이동했을 때 해당 메일함이 계속 멈출 수 있습니다.
+
+1. `docker compose exec bridge postnaru status`로 `blocked_folders`가 1 이상인지 확인하세요. 서비스가 중지되어 있으면 `docker compose run --rm --no-deps -T bridge status`를 사용하세요.
+2. 네이버 휴지통을 비우거나 연동 볼륨을 지우지 마세요. 이전 버전을 사용 중이면 [백업 후 업데이트](#백업-복원-업데이트) 절차를 따르세요.
+3. 수정판에서는 다음 확인 때 이동한 메일의 원문과 받은 시각을 대조합니다. 같은 메일이라는 근거가 충분하면 연동을 이어갑니다. 이 확인 과정에서 메일을 다시 옮기거나 읽음으로 표시하지 않습니다.
+4. 영구 삭제, 원문 불일치, 번호 재사용 등으로 확인할 수 없으면 해당 메일함의 연동은 멈춘 상태로 남습니다. 직접 이동한 메일이 휴지통에서 새 번호를 받은 경우도 여기에 해당합니다. 다른 메일함은 계속 처리합니다. 지원을 요청할 때는 버전과 오류 코드만 공유하세요.
+
+### 상태와 오류별 대응
+
 | 상태/오류 | 행동 |
 |---|---|
+| `gmail-authentication` | .env의 GMAIL_EMAIL과 Google 앱 비밀번호 확인 |
+| `naver-authentication` | 네이버 IMAP 사용 여부와 .env의 NAVER_EMAIL, 네이버 앱 비밀번호 확인 |
+| `naver-folder-not-receiving`, `naver-folder-unavailable` | NAVER_EXTRA_FOLDERS에는 IMAP에서 사용할 수 있는 개인 수신 메일함만 지정하세요. 특수 메일함과 선택할 수 없는 폴더를 제외하세요. |
 | `authentication`, `permission` | 대상 계정의 IMAP 허용 여부와 앱 비밀번호를 확인. 변경한 뒤 새 컨테이너로 실행 |
 | `gmail-label-invalid` | 기본 IMAP 방식은 영문·숫자·하이픈·밑줄로 된 사용자 라벨을 사용. 온보딩에서 **라벨 끄기**를 선택하거나 중지 후 `label --off`를 실행 |
 | `account-or-transport-changed`, `account-or-label-changed` | 상태 볼륨을 만들 때 사용한 계정 쌍과 전송 방식을 확인. 예전 형식의 볼륨은 당시 라벨 이름도 확인 |
@@ -141,7 +212,8 @@ docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/
 | `retry_requested` | 확정한 안 읽은 범위에 포함된 미확정 메일. 완전한 Gmail 조회에서 찾지 못한 경우 한 번만 다시 전송합니다. |
 | 네이버 읽음 반영 대기 / 휴지통 이동 대기 (`pending`) | 아직 변경 요청을 보내지 않았습니다. 연결이 복구되면 같은 Gmail 메일의 현재 상태와 네이버 원본을 대조해 자동으로 시도합니다. |
 | 네이버 반영 확인 필요 (`held` 또는 `uncertain`) | 휴지통 이동 결과는 자동 조회하거나 진행 화면에서 `R`로 확인합니다. 읽음 반영 결과가 불확실하면 네이버에서 해당 메일의 읽음 상태를 확인하세요. |
-| `uidvalidity-changed`, `uidnext-regressed` / blocked folder | 0을 포함한 UIDVALIDITY 변경 또는 UIDNEXT가 저장된 관측 최댓값보다 후퇴함. 해당 폴더를 동결하고 UID 재추정·Message-ID 매칭으로 해제하지 않음 |
+| `uidnext-regressed` | 최근 메일 번호가 작아졌습니다. 위의 안내대로 휴지통과 이력을 보존하세요. |
+| `uidvalidity-changed`, `source-uid-reused` | 메일함 식별 값이 바뀌었거나 이전 메일 번호가 재사용되어 해당 메일함을 중지했습니다. 이력을 지우거나 임의로 차단을 해제하지 마세요. |
 | `trash-preview-changed`, `trash-no-longer-eligible` | 미리보기 이후 복원·상태 변경 등으로 대상에서 빠졌습니다. 필요한 경우 설정에서 다시 미리보세요. |
 | `naver-trash-unavailable`, `trash-write-uncertain` | 이동 기능·대상 폴더 또는 네이버 쓰기 결과를 확인할 수 없습니다. 자동 재전송을 멈추므로 해당 원본의 위치와 읽음 상태를 확인하세요. |
 | `source-missing`, `source-content-changed` | 일반 읽음 반영 전에 네이버 원본이 사라졌음을 확인하면 해당 요청을 끝냅니다. 원문·수신 시각이 달라졌거나 쓰기 결과가 불확실한 경우에는 확인이 필요합니다. |

@@ -89,6 +89,10 @@ async fn main() {
     let human_logs =
         matches!(cli.command, Command::Run { human } if human || std::io::stdout().is_terminal());
     let monitor = matches!(cli.command, Command::Monitor);
+    let setup_terminal = matches!(
+        cli.command,
+        Command::Activate { .. } | Command::Check | Command::CheckConfig
+    ) && std::io::stdout().is_terminal();
     if let Err(error) = execute(cli, human_logs).await {
         if monitor {
             eprintln!("{}", error.progress_message());
@@ -104,7 +108,17 @@ async fn main() {
         ) {
             eprintln!("첫 연동은 터미널에서 ./scripts/start.sh 를 실행해 선택하고 시작하세요.");
         }
-        if human_logs {
+        if setup_terminal {
+            if !matches!(
+                error.0,
+                "onboarding-terminal-required" | "onboarding-confirmation-required"
+            ) {
+                eprintln!(
+                    "\n  연결 설정을 마치지 못했습니다.\n  {}",
+                    error.progress_message()
+                );
+            }
+        } else if human_logs {
             eprintln!("동기화가 중지되었습니다. {}", error.progress_message());
         } else {
             eprintln!("{{\"error\":\"{}\"}}", error.0);
