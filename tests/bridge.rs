@@ -29,6 +29,8 @@ struct FakeSource {
     fail_store_commit: Option<PathBuf>,
     fail_fetch_uid: Option<u32>,
     search_error: Option<Error>,
+    history_calls: usize,
+    unread_calls: usize,
 }
 impl FakeSource {
     fn add(&mut self, folder: &str, mail: Mail) -> u32 {
@@ -149,12 +151,22 @@ impl Source for FakeSource {
             .filter_map(|(f, u)| (f == folder && *u >= start && *u <= end).then_some(*u))
             .collect())
     }
+    async fn unread_count(&mut self, folder: &str) -> Result<usize> {
+        self.unread_calls += 1;
+        self.snapshot(folder).await?;
+        Ok(self
+            .mail
+            .iter()
+            .filter(|((f, _), item)| f == folder && !item.seen)
+            .count())
+    }
     async fn history(
         &mut self,
         folder: &str,
         boundary: Snapshot,
         mut visit: impl FnMut(u32, i64, bool) -> Result<()>,
     ) -> Result<u32> {
+        self.history_calls += 1;
         self.check(folder, boundary.epoch)?;
         for ((name, uid), mail) in &self.mail {
             if name == folder && *uid < boundary.next_uid {
@@ -209,6 +221,8 @@ impl Source for FakeSource {
 #[derive(Default)]
 struct FakeGmail {
     mail: BTreeMap<String, Message>,
+    flag_batch: usize,
+    first_flag_reply: Option<Result<Option<Message>>>,
     inserts: usize,
     labels: usize,
     insert_labels: Vec<Option<String>>,
@@ -328,7 +342,13 @@ impl Destination for FakeGmail {
         }
         Ok(id)
     }
-    async fn get(&mut self, id: &str, _: bool) -> Result<Option<Message>> {
+    fn flag_batch_size(&self) -> usize {
+        self.flag_batch.max(1)
+    }
+    async fn get(&mut self, id: &str, raw: bool) -> Result<Option<Message>> {
+        if !raw && let Some(reply) = self.first_flag_reply.take() {
+            return reply;
+        }
         if let Some(e) = self.error {
             return Err(e);
         }
@@ -712,7 +732,7 @@ async fn unread_onboarding_includes_unconfirmed_mail_and_recovers_existing_origi
     let (result, screen) = r.first_start("1\n\n]←L↓\nNewLabel\n→\n").await;
     result.unwrap();
     assert!(screen.contains("범위 대상 3통 · 이미 완료 1통 · 자동 제외 0통"));
-    assert!(screen.contains("미확정 1통 포함"));
+    assert!(screen.contains("Gmail 도착 확인이 남은 1통 포함"));
     assert!(screen.contains("받은메일함 3통 1통 2통"));
     assert!(screen.contains("이번에 처리할 메일 합계 2통"));
     r.reopen();
@@ -775,7 +795,7 @@ async fn unread_onboarding_delivers_new_and_previously_missing_mail_once_across_
     assert_eq!(cancelled, Err(Error("onboarding-cancelled")));
     assert!(screen.contains("이번에 처리할 메일 합계 78통"));
     assert!(screen.contains("범위 대상 78통 · 이력 제외 0통"));
-    assert!(screen.contains("미확정 5통 포함"));
+    assert!(screen.contains("Gmail 도착 확인이 남은 5통 포함"));
     assert_eq!(r.count("copies", "stage='in_flight'"), 5);
     assert_eq!(r.count("copies", "stage='pending'"), 73);
     r.first_start("\n\n→\n").await.0.unwrap();
@@ -2285,7 +2305,7 @@ async fn discarded_original_holds_only_its_receipt_even_after_an_explicit_retry(
     assert_eq!((report.copied, report.held, report.problems), (1, 1, 0));
     assert_eq!(
         progress.last().unwrap().0,
-        "완료 1통 · 재확인 필요 0통 · 자동 처리 제외 1통 · 처리 대기 0통"
+        "완료 1통 · 자동 재확인 0통 · 자동 처리 제외 1통 · 처리 대기 0통"
     );
     assert!(
         progress
@@ -3908,4 +3928,124 @@ async fn missing_naver_original_finishes_its_read_request_and_keeps_health_curre
     assert_eq!(r.state.get("last_error").unwrap().as_deref(), Some(""));
     assert_eq!(r.count("events", "stage='held'"), 0);
     assert!(r.source.writes.is_empty());
+}
+
+#[tokio::test]
+async fn new_only_preview_counts_unread_without_fetching_ten_thousand_timestamps() {
+    let mut r = Rig::inactive_with_transport(GmailTransport::Imap);
+    for i in 0..10_000 {
+        r.source.add("INBOX", mail(i % 4 == 0, START - i));
+    }
+    let rows = engine::preview(&mut r.source, &r.config, START)
+        .await
+        .unwrap();
+    assert_eq!((rows[0].unread, rows[0].selected), (7500, 0));
+    assert_eq!((r.source.unread_calls, r.source.history_calls), (1, 0));
+    r.config.initial_import = InitialImport::Count(5);
+    let rows = engine::preview(&mut r.source, &r.config, START)
+        .await
+        .unwrap();
+    assert_eq!((rows[0].unread, rows[0].selected), (7500, 5));
+    assert_eq!(r.source.history_calls, 1);
+    assert!(r.source.writes.is_empty());
+    assert_eq!(r.count("copies", "1"), 0);
+}
+
+#[tokio::test]
+async fn isolated_hold_keeps_poll_healthy_but_does_not_hide_folder_or_write_failures() {
+    let mut r = Rig::new().await;
+    let mut oversized = mail(false, START + 1);
+    r.config.max_message_bytes = 1024;
+    oversized.raw.resize(1025, 0);
+    r.source.add("INBOX", oversized);
+    r.source.add("INBOX", mail(false, START + 2));
+    let path = r.dir.path().join("config.toml");
+    std::fs::write(&path, toml::to_string(&r.config).unwrap()).unwrap();
+    let _lock = state::lock(&r.config.state_dir).unwrap();
+    let healthy = || {
+        std::process::Command::new(env!("CARGO_BIN_EXE_postnaru"))
+            .env_clear()
+            .arg("--config")
+            .arg(&path)
+            .arg("health")
+            .output()
+            .unwrap()
+            .status
+            .success()
+    };
+    let now = postnaru::now();
+    let report = r.cycle(now).await.unwrap();
+    assert_eq!((report.held, report.copied, report.problems), (1, 1, 1));
+    assert_eq!(
+        r.count("copies", "stage='held' AND error='message-too-large'"),
+        1
+    );
+    assert_eq!(r.state.get("last_error").unwrap().as_deref(), Some(""));
+    assert!(r.state.get("last_success").unwrap().is_some());
+    assert!(healthy());
+    r.reopen();
+    assert_eq!(r.cycle(now).await.unwrap().problems, 1);
+    assert_eq!(r.state.get("last_error").unwrap().as_deref(), Some(""));
+    r.source.error = Some(Error("network"));
+    r.cycle(now).await.unwrap();
+    assert_eq!(
+        r.state.get("last_error").unwrap().as_deref(),
+        Some("cycle-has-pending-problems")
+    );
+    assert!(!healthy());
+    r.source.error = None;
+    r.gmail.mail.get_mut("new1").unwrap().seen = true;
+    r.source.lost_store = true;
+    r.cycle(now).await.unwrap();
+    assert_eq!(r.count("events", "stage='uncertain'"), 1);
+    assert_eq!(
+        r.state.get("last_error").unwrap().as_deref(),
+        Some("cycle-has-pending-problems")
+    );
+    assert!(!healthy());
+    assert_eq!(r.source.writes.len(), 1);
+}
+
+#[tokio::test]
+async fn conversation_changes_propagate_only_the_individual_messages_gmail_marked_read() {
+    for both in [false, true] {
+        let mut r = Rig::new().await;
+        r.source.add("INBOX", mail(false, START + 1));
+        r.source.add("INBOX", mail(false, START + 2));
+        assert_eq!(r.cycle(START + 3).await.unwrap().copied, 2);
+        r.gmail.mail.get_mut("new1").unwrap().seen = true;
+        r.gmail.mail.get_mut("new2").unwrap().seen = both;
+        assert_eq!(
+            r.cycle(START + 4).await.unwrap().read_events,
+            1 + usize::from(both)
+        );
+        assert!(r.source.mail[&("INBOX".into(), 2)].seen);
+        assert_eq!(r.source.mail[&("INBOX".into(), 3)].seen, both);
+        assert_eq!(r.cycle(START + 5).await.unwrap().read_events, 0);
+    }
+}
+
+#[tokio::test]
+async fn compound_search_misses_and_rejections_are_checked_individually_without_resending() {
+    for reply in [Ok(None), Err(Error("imap-rejected"))] {
+        let mut r = Rig::new().await;
+        r.source.add("INBOX", mail(false, START + 1));
+        r.source.add("INBOX", mail(false, START + 2));
+        assert_eq!(r.cycle(START + 3).await.unwrap().copied, 2);
+        r.gmail.flag_batch = 64;
+        r.gmail.mail.get_mut("new1").unwrap().seen = true;
+        r.gmail.first_flag_reply = Some(reply);
+        let report = r.cycle(START + 90).await.unwrap();
+        assert_eq!(
+            (report.read_events, report.problems, r.gmail.inserts),
+            (1, 0, 2)
+        );
+        assert_eq!(r.source.writes, vec![("INBOX".into(), 2)]);
+        assert_eq!(r.count("copies", "stage='gone'"), 0);
+        r.gmail.mail.remove("new2");
+        r.cycle(START + 151).await.unwrap();
+        assert_eq!(r.count("copies", "stage='gone' AND gmail_id='new2'"), 1);
+        assert_eq!(r.source.writes.len(), 1);
+        assert_eq!(r.gmail.inserts, 2);
+    }
 }

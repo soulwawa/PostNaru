@@ -15,24 +15,29 @@
 클론한 저장소 루트에서 Docker 엔진, Compose, Buildx와 기존 설치를 확인하세요. 아래 명령은 계정이나 비밀번호를 출력하지 않습니다.
 
 ```sh
-docker info --format '{{.OSType}}/{{.Architecture}}'
+./scripts/check-platform.sh
 docker compose version
 docker buildx version
 docker ps -a --filter label=com.docker.compose.project=postnaru --filter label=com.docker.compose.service=bridge --format '{{.Names}} {{.Status}}'
 docker volume ls --filter 'name=^postnaru_state$' --format '{{.Name}}'
 ```
 
-- **지원 환경**은 Linux arm64 컨테이너입니다. Apple Silicon의 `linux/aarch64`와 `linux/arm64`는 모두 진행할 수 있습니다. 다른 CPU가 표시되면 AI는 여기서 멈추고 검증한 환경을 알려주세요. Docker에 연결할 수 없으면 실행 상태부터 확인하세요. [Mac 설치](https://docs.docker.com/desktop/setup/install/mac-install/) · [Linux 설치](https://docs.docker.com/engine/install/)
+- **지원 환경**은 Linux arm64 컨테이너입니다. Apple Silicon의 `linux/aarch64`와 `linux/arm64`는 모두 진행할 수 있습니다. `check-platform.sh`가 실패하면 빌드와 설치를 중단하세요. Intel Mac, x86 Linux, Windows의 x86 Docker 엔진은 지원하지 않습니다. 실행 중인 서비스의 진행 화면은 그대로 열 수 있습니다. Docker에 연결할 수 없으면 실행 상태부터 확인하세요. [Mac 설치](https://docs.docker.com/desktop/setup/install/mac-install/) · [Linux 설치](https://docs.docker.com/engine/install/)
 - **기존 설치**가 보이면 컨테이너 이름과 실행 상태를 먼저 알려주세요. 이미 운영 중인 설치에 새 버전을 적용할 때는 정지·상태 백업·이미지 교체 순서를 따릅니다. 같은 Docker 엔진과 기본 프로젝트에서는 다른 폴더에 클론해도 `postnaru_state`를 공유합니다. 같은 버전의 재설치에는 기존 볼륨과 운영 이미지를 재사용하세요. [업데이트 절차](docs/operations.md#백업-복원-업데이트)
+- 설치 중 문제가 생겨도 연동 이력을 지우지 마세요. [중지하거나 컨테이너 제거하기](#중지하거나-컨테이너-제거하기)
 
 새 설치와 같은 버전의 재설치는 아래 순서로 준비합니다. 기존 설정 파일과 이미지는 재사용합니다.
 
 ```sh
-test -e .env || (umask 077 && cp -n .env.example .env)
-docker compose --profile live config --quiet
-if ! docker image inspect postnaru:local >/dev/null 2>&1; then
-  docker compose --profile live build bridge
-fi
+(
+  set -e
+  ./scripts/check-platform.sh
+  test -e .env || (umask 077 && cp -n .env.example .env)
+  docker compose --profile live config --quiet
+  if ! docker image inspect postnaru:local >/dev/null 2>&1; then
+    docker compose --profile live build bridge
+  fi
+)
 ```
 
 **여기서 AI는 사용자 입력을 기다립니다.** `pwd`로 확인한 저장소 경로와 그 안의 `.env` 위치를 알려주세요. 사용자가 편집기로 직접 입력합니다. AI는 비밀번호가 들어 있는 `.env`를 열거나 도구 출력으로 읽지 마세요. 새 파일은 권한 `0600`으로 생성되며 기존 파일은 보존됩니다.
@@ -60,7 +65,11 @@ docker compose run --rm --no-deps -T bridge check-config &&
   docker compose run --rm --no-deps -T bridge check
 ```
 
-`check-config`의 `{"config":"valid"}`는 로컬 설정 검사를 통과했다는 뜻입니다. `check`의 `"read_only_check":"passed"`는 두 메일 서버에 로그인해 조회를 마쳤다는 뜻입니다. 이전 연동 이력이 있는 볼륨은 같은 계정 쌍과 전송 방식인지도 확인합니다. 계정 불일치나 이력 손상 오류가 나오면 볼륨을 보존하고 오류 코드를 알려주세요. 메일·라벨·읽음 상태는 그대로입니다. **설치를 맡은 AI는 여기서 멈춥니다.** 검사 결과를 알려주고 “본인 터미널에서 클론한 폴더로 이동한 뒤 `./scripts/start.sh`를 실행하세요”라고 안내하세요. AI가 이 명령을 실행하면 이미 활성화된 설치에서는 시작 확인 화면을 거치지 않고 연동이 재개될 수 있습니다. 직접 설치한다면 시작 화면에서도 연결을 확인하므로 이 검사를 건너뛰어도 됩니다.
+`check-config`의 `{"config":"valid"}`는 로컬 설정 검사를 통과했다는 뜻입니다. `check`의 `"read_only_check":"passed"`는 두 메일 서버에 로그인해 조회를 마쳤다는 뜻입니다. 이전 연동 이력이 있는 볼륨은 같은 계정 쌍과 전송 방식인지도 확인합니다. 계정 불일치나 이력 손상 오류가 나오면 볼륨을 보존하고 오류 코드를 알려주세요. 메일·라벨·읽음 상태는 그대로입니다.
+
+**새 메일부터**를 선택한 경우 `check`는 네이버에서 안 읽은 메일 수와 새 메일의 시작점만 확인합니다. 과거 메일을 가져오는 설정에서는 범위를 계산하기 위해 메일별 읽음 상태와 받은 시각을 조회합니다.
+
+**설치를 맡은 AI는 여기서 멈춥니다.** `activate`, `once`, `run`, `up`은 설치 확인에 사용하지 마세요. 검사 결과를 알려주고 “본인 터미널에서 클론한 폴더로 이동한 뒤 `./scripts/start.sh`를 실행하세요”라고 안내하세요. AI가 이 명령을 실행하면 이미 활성화된 설치에서는 시작 확인 화면을 거치지 않고 연동이 재개될 수 있습니다. 직접 설치한다면 시작 화면에서도 연결을 확인하므로 이 검사를 건너뛰어도 됩니다.
 
 ### 4. 사용자가 연동 시작
 
@@ -94,7 +103,7 @@ docker compose run --rm --no-deps -T bridge check-config &&
 
    미리보기에서 **대조 완료 2/131통**은 131통 중 2통의 확인을 마쳤다는 뜻입니다. 다음 메일을 확인하는 동안에는 어느 서버의 응답을 몇 초째 기다리고 있는지 표시됩니다. 여기서 `Ctrl+C`를 누르면 선택을 저장하지 않고 미리보기를 종료합니다. 휴지통 설정은 마지막 **이 설정으로 시작**에서 저장됩니다.
 
-   **현재 안 읽은 메일 전부**에서 **미확정 N통 포함**이 보이면, 이전에 전송을 시도한 메일의 도착 여부도 다시 확인합니다. 시작을 확정한 해당 건은 Gmail 조회를 마치고도 찾지 못했을 때 한 번 더 전송합니다. 검색에서 누락된 메일은 중복될 수 있습니다.
+   **현재 안 읽은 메일 전부**에서 **Gmail 도착 확인이 남은 N통 포함**이 보이면, 이전에 전송을 시도한 메일의 도착 여부도 다시 확인합니다. 시작을 확정한 해당 건은 Gmail 조회를 마치고도 찾지 못했을 때 한 번 더 전송합니다. 검색에서 누락된 메일은 중복될 수 있습니다.
 
    **통수 상세**에서는 `↑↓`나 `[`·`]`로 페이지를 넘깁니다. 처음 커서는 **취소**에 있습니다. 라벨을 바꾸려면 `↑`를 눌러 새 이름을 입력하고 `Enter`로 적용하세요. 시작하려면 하단에서 `←`·`→`로 **이 설정으로 시작**을 고르고 `Enter`를 누르세요. 예상 통수나 재전송 대상이 바뀌면 새 미리보기가 열립니다.
 
@@ -106,8 +115,10 @@ docker compose run --rm --no-deps -T bridge check-config &&
 
 ## 진행 확인과 중지
 
-시작하면 터미널 오른쪽 위에 **처리 중** 또는 **대기 중**이 표시됩니다. 막대 아래에서 현재 메일 통수와 건너뛴 이유를 볼 수 있습니다.
+시작하면 터미널 오른쪽 위에 **처리 중** 또는 **대기 중**이 표시됩니다. 기본 설정에서는 한 번의 처리가 끝난 뒤 60초 후에 새 메일을 확인합니다.
 
+- **자동 재확인**은 PostNaru가 Gmail 도착 여부나 라벨 적용 결과 등을 다시 확인할 메일 수입니다.
+- **건너뛴 메일**은 `Enter`로 사유를 확인하세요. 예를 들어 크기 제한을 넘은 메일 한 통을 건너뛰어도 다른 메일의 연동은 계속됩니다. 이때 Docker에는 `healthy`가 표시될 수 있습니다. [상태 점검 기준](docs/operations.md#실행-관측-중지)
 - **`R` 지금 다시 확인** — 네이버 휴지통 이동 결과가 불분명할 때 표시됩니다. PostNaru는 평소에도 원래 메일함과 휴지통을 자동으로 확인합니다. 같은 원문과 받은 시각의 메일이 휴지통에만 한 통 있으면 **연동 완료**에 포함합니다. 이 확인은 두 메일함을 조회하기만 합니다.
 - Gmail 스팸함·휴지통에 있던 메일과 중복될 수 있어 가져오기를 건너뛰면 **Gmail로 가져오지 않은 메일**에 제목과 두 계정의 위치가 표시됩니다. 예를 들어 배송 안내 메일이 Gmail 스팸함과 네이버 받은메일함에 있으면 두 위치가 따로 보입니다. 여러 통이면 `←`·`→`로 넘기고, 제목이 길면 `Enter`로 상세를 여세요. 위치를 확인할 수 없는 쪽에는 **위치 확인 안 됨**이 표시됩니다.
 - **`D` 이 알림 닫기**를 누르면 해당 안내가 사라집니다. 여러 통일 때는 **알림 N통 모두 닫기**로 표시됩니다. 알림을 닫아도 메일의 위치와 읽음 상태는 그대로입니다.
@@ -125,6 +136,12 @@ docker compose run --rm --no-deps -T bridge check-config &&
 `.env`는 로컬에 평문으로 저장하며 Git과 이미지 빌드에서 제외됩니다. Docker 접근 권한이 있는 사용자는 실행 중인 컨테이너의 환경을 조회할 수 있으므로 실제 계정으로 실행한 `docker inspect`나 `docker compose config` 출력을 공유하지 마세요.
 
 실제 두 계정에서 앱 비밀번호로 로그인해 네이버 전용 폴더의 새 시험 메일 2건을 Gmail에 복사했습니다. 한글 본문과 첨부가 일치했고, Gmail에서 읽은 한 건만 네이버에서도 읽음으로 바뀌었습니다. [검증 범위](docs/verification.md) · [제한된 실제 메일 시험](docs/gmail-imap-test.md) · [이전 Google Cloud 프로젝트 정리](docs/operations.md#이전-google-cloud-프로젝트-정리)
+
+### 중지하거나 컨테이너 제거하기
+
+- 잠시 멈추려면 `docker compose stop bridge`를 실행하세요. `./scripts/start.sh`로 이어서 실행할 수 있습니다.
+- 컨테이너를 제거하려면 중지한 뒤 `docker compose --profile live down`을 실행하세요. 연동 이력과 `.env`, 양쪽 계정의 메일은 그대로 남습니다.
+- **`-v` 옵션은 연동 이력까지 영구 삭제합니다.** 이력이 사라지면 재설치할 때 같은 메일을 다시 가져올 수 있습니다. 사용자가 이력 삭제까지 명시적으로 요청했을 때만 [백업](docs/operations.md#백업-복원-업데이트) 후 사용하세요.
 
 ## Gmail 라벨 선택하기
 
@@ -146,7 +163,9 @@ docker compose run --rm --no-deps -T bridge check-config &&
 
 ## Gmail에서 메일을 한 통씩 보기
 
-안 읽은 메일 두 통이 한 대화로 묶이면 네이버에는 메일 2통, Gmail에는 안 읽은 대화 1개로 표시될 수 있습니다. 네이버처럼 한 통씩 보려면 PC Gmail에서 대화형식을 끄세요.
+안 읽은 메일 두 통이 한 대화로 묶이면 네이버에는 메일 2통, Gmail에는 안 읽은 대화 1개로 표시될 수 있습니다. **Gmail에서 대화 하나를 열면 네이버 원본 여러 통이 함께 읽음으로 바뀔 수 있습니다.** PostNaru는 Gmail에서 실제로 읽음으로 바뀐 메일만 네이버에 반영합니다.
+
+메일을 한 통씩 열어 보려면 PC Gmail에서 대화형식을 끄세요.
 
 1. 오른쪽 위 **설정(⚙) → 모든 설정 보기**를 엽니다.
 2. **대화형식으로 보기** 항목에서 **대화형식으로 보기 사용 중지**를 선택합니다.
@@ -168,7 +187,7 @@ docker compose run --rm --no-deps -T bridge check-config &&
 
 통수와 일수에는 원하는 양의 정수를 넣습니다. 기준은 네이버 서버 수신 시각이며 1일은 24시간입니다. `count`는 대상 메일함 전체를 합쳐 가장 최근에 받은 N통입니다. `unread`는 처음 가져올 과거 메일에만 적용하며 이후 새 메일은 읽음 여부와 관계없이 받습니다.
 
-`activate`가 처음 가져올 목록을 저장하고, `once` 또는 `run`이 Gmail에 메일을 추가합니다. 이후 도착한 새 메일도 계속 대상입니다. 같은 볼륨으로 재시작하면 처음 고른 목록에서 이어가며, 이미 활성화한 설치에서 이 값을 바꿔도 과거 범위를 다시 계산하지 않습니다. [활성화와 실행 방법](docs/operations.md#활성화와-제한-시험)
+처음 가져올 목록은 터미널에서 **이 설정으로 시작**을 확정할 때 저장합니다. 첫 설치에서 `activate`만 실행하면 설정이 저장되지 않습니다. 이후 도착한 새 메일도 계속 대상입니다. 같은 볼륨으로 재시작하면 처음 고른 목록에서 이어가며, 이미 활성화한 설치에서 이 값을 바꿔도 과거 범위를 다시 계산하지 않습니다. [활성화와 실행 방법](docs/operations.md#활성화와-제한-시험)
 
 ## 어떤 메일이 바뀌나요?
 

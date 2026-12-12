@@ -24,12 +24,12 @@ enum Command {
     CheckConfig,
     /// Preview unread and first-import counts per mailbox, without writing mail or state.
     Check,
-    /// Establish persistent activation boundaries; does not copy mail.
+    /// Confirm the first activation in a terminal. Does not copy mail.
     Activate {
         /// Resume an already active, validated volume.
         #[arg(long)]
         if_needed: bool,
-        /// At first start, choose folders and import range and confirm the preview in a terminal.
+        /// Required for first activation. Select mailboxes and confirm the preview.
         #[arg(long)]
         interactive: bool,
     },
@@ -77,7 +77,7 @@ enum Command {
         client_file: PathBuf,
         #[arg(long)]
         output: PathBuf,
-        /// Loopback callback port; publish the same port on the Docker host.
+        /// Loopback callback port. Run authorize on the same host as the browser.
         #[arg(long, default_value_t = 8765, value_parser = clap::value_parser!(u16).range(1..))]
         port: u16,
     },
@@ -98,7 +98,10 @@ async fn main() {
             eprintln!("시작을 취소했습니다.");
             std::process::exit(130);
         }
-        if error.0 == "onboarding-terminal-required" {
+        if matches!(
+            error.0,
+            "onboarding-terminal-required" | "onboarding-confirmation-required"
+        ) {
             eprintln!("첫 연동은 터미널에서 ./scripts/start.sh 를 실행해 선택하고 시작하세요.");
         }
         if human_logs {
@@ -194,8 +197,7 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                                 .contains(&now().saturating_sub(last))
                         });
                     if state.get("last_error")?.is_some_and(|e| !e.is_empty())
-                        || (!recent_success
-                            && !progress::sync_is_progressing(&config.state_dir).await)
+                        || !progress::sync_is_healthy(&config.state_dir, recent_success).await
                     {
                         return Err(Error("unhealthy"));
                     }
@@ -213,6 +215,13 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
             if_needed,
             interactive,
         } => {
+            if !interactive {
+                if if_needed && State::already_active(&config.state_dir, &config)? {
+                    println!("{{\"activation\":\"already-active\",\"remote_writes\":0}}");
+                    return Ok(());
+                }
+                return Err(Error("onboarding-confirmation-required"));
+            }
             state::prepare_dir(&config.state_dir)?;
             let guard = match state::lock(&config.state_dir) {
                 Ok(lock) => Some(lock),
@@ -222,10 +231,6 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
             let terminal = std::io::stdin().is_terminal() && std::io::stdout().is_terminal();
             let mut edit = None;
             if if_needed && State::already_active(&config.state_dir, &config)? {
-                if !interactive {
-                    println!("{{\"activation\":\"already-active\",\"remote_writes\":0}}");
-                    return Ok(());
-                }
                 if guard.is_none() {
                     return Err(Error("instance-locked"));
                 }
@@ -247,59 +252,51 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                 edit = Some(saved);
             }
             let _lock = guard.ok_or(Error("instance-locked"))?;
-            if interactive {
-                if !terminal {
-                    return Err(Error("onboarding-terminal-required"));
-                }
-                console::Term::stdout().write_line("  계정 연결 확인 중…")?;
+            if !terminal {
+                return Err(Error("onboarding-terminal-required"));
             }
+            console::Term::stdout().write_line("  계정 연결 확인 중…")?;
             let mut dest = Backend::new(&config)?;
             engine::check_identity(&mut dest, &config).await?;
             let mut source = Naver::new(&config)?;
-            if interactive {
-                let term = console::Term::stdout();
-                term.clear_last_lines(1)?;
-                let mut out = std::io::stdout().lock();
-                let mut read = || term.read_key_raw();
-                let wizard = async {
-                    match &edit {
-                        Some(saved) => {
-                            onboarding::configure(
-                                &mut source,
-                                &mut dest,
-                                &config,
-                                Some(saved),
-                                &mut read,
-                                &mut out,
-                            )
-                            .await
-                        }
-                        None => {
-                            onboarding::first_start(
-                                &mut source,
-                                &mut dest,
-                                &config,
-                                &mut read,
-                                &mut out,
-                            )
-                            .await
-                        }
+            let term = console::Term::stdout();
+            term.clear_last_lines(1)?;
+            let mut out = std::io::stdout().lock();
+            let mut read = || term.read_key_raw();
+            let wizard = async {
+                match &edit {
+                    Some(saved) => {
+                        onboarding::configure(
+                            &mut source,
+                            &mut dest,
+                            &config,
+                            Some(saved),
+                            &mut read,
+                            &mut out,
+                        )
+                        .await
                     }
-                };
-                tokio::select! {
-                    biased;
-                    signal = tokio::signal::ctrl_c() => {
-                        signal?;
-                        return Err(Error("onboarding-cancelled"));
+                    None => {
+                        onboarding::first_start(
+                            &mut source,
+                            &mut dest,
+                            &config,
+                            &mut read,
+                            &mut out,
+                        )
+                        .await
                     }
-                    result = wizard => result?,
-                };
-                println!("선택한 메일함, 시작점, Gmail 라벨과 휴지통 설정을 저장했습니다.");
-            } else {
-                let state = State::for_activation(&config.state_dir, &config)?;
-                engine::activate(&state, &mut source, &config, now()).await?;
-                println!("{{\"activation\":\"saved\",\"remote_writes\":0}}");
-            }
+                }
+            };
+            tokio::select! {
+                biased;
+                signal = tokio::signal::ctrl_c() => {
+                    signal?;
+                    return Err(Error("onboarding-cancelled"));
+                }
+                result = wizard => result?,
+            };
+            println!("선택한 메일함, 시작점, Gmail 라벨과 휴지통 설정을 저장했습니다.");
             Ok(())
         }
         Command::ResetOnboarding => {

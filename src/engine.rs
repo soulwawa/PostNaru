@@ -335,6 +335,12 @@ pub(crate) async fn preview_with_history<S: Source>(
     history: Option<&State>,
 ) -> Result<Vec<FolderPreview>> {
     let mut rows = boundaries(source, config, history).await?;
+    if config.initial_import == InitialImport::NewOnly {
+        for row in &mut rows {
+            row.unread = source.unread_count(&row.name).await?;
+        }
+        return Ok(rows);
+    }
     scan_initial(
         source,
         &mut rows,
@@ -736,6 +742,8 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
     .await?;
     let jobs = state.due_copies(&checked_folders, now, max_copies)?;
     let mut dispatched = 0;
+    // Keep individual exclusions in status and once's exit code, separate from service health.
+    let mut local_holds = 0;
     for job in jobs {
         review_at_checkpoint(
             state,
@@ -846,6 +854,7 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
                 };
                 state.stage(job.id, next, Some(e.0))?;
                 report.held += usize::from(next == "held");
+                local_holds += usize::from(next == "held");
             }
             state.retry(&job, e, current_time())?;
             report.incomplete_checks += 1;
@@ -861,7 +870,12 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
 
     let configured_trash = crate::trash::Policy::saved(state)?;
     let mut gmail_reads = HashSet::new();
-    for job in state.jobs("stage='done'", now)? {
+    let mut jobs = state.jobs("stage='done'", now)?;
+    jobs.retain(|job| names.contains(&job.folder));
+    let mut remaining = jobs.as_slice();
+    let mut batch_size = dest.flag_batch_size().max(1);
+    let mut missing = Vec::new();
+    while (!remaining.is_empty() || !missing.is_empty()) && report.account_error.is_none() {
         review_at_checkpoint(
             state,
             source,
@@ -872,44 +886,59 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
             &mut progress,
         )
         .await?;
-        if report.account_error.is_some() {
-            break;
-        }
-        if !names.contains(&job.folder) {
-            continue;
-        }
         progress(state, CycleUpdate::Working(Work::GmailRead))?;
-        match dest
-            .get(
-                job.gmail_id.as_deref().ok_or(Error("state-corrupt"))?,
-                false,
-            )
-            .await
-        {
-            Ok(Some(message)) if Some(&message.id) == job.gmail_id.as_ref() => {
-                state.observe(&job, &message, configured_trash, now)?;
-                if message.seen && !message.discarded() {
-                    gmail_reads.insert(job.id);
-                }
-            }
-            Ok(Some(_)) => return Err(Error("gmail-id-mismatch")),
-            Ok(None) => {
+        let (batch, rest) = if let Some(job) = missing.pop() {
+            (std::slice::from_ref(job), remaining)
+        } else {
+            remaining.split_at(remaining.len().min(batch_size))
+        };
+        let ids = batch
+            .iter()
+            .map(|job| job.gmail_id.as_deref().ok_or(Error("state-corrupt")))
+            .collect::<Result<Vec<_>>>()?;
+        match dest.flags(&ids).await {
+            Ok(mut messages) => {
+                // Commit only a complete batch. No network requests occur inside this transaction.
                 let tx = state.db.unchecked_transaction()?;
-                state.stage(job.id, "gone", None)?;
-                tx.execute("UPDATE events SET stage='skipped',error=NULL WHERE copy_id=? AND stage='pending'", [job.id])?;
+                for (job, id) in batch.iter().zip(ids) {
+                    if let Some(message) = messages.remove(id) {
+                        if message.id != id {
+                            return Err(Error("gmail-id-mismatch"));
+                        }
+                        State::observe(&tx, job, &message, configured_trash, now)?;
+                        if message.seen && !message.discarded() {
+                            gmail_reads.insert(job.id);
+                        }
+                    } else if batch.len() > 1 {
+                        // Never retire a mapping on a compound search miss alone.
+                        missing.push(job);
+                    } else {
+                        state.stage(job.id, "gone", None)?;
+                        tx.execute("UPDATE events SET stage='skipped',error=NULL WHERE copy_id=? AND stage='pending'", [job.id])?;
+                    }
+                }
                 tx.commit()?;
+            }
+            Err(Error("imap-rejected")) if batch.len() > 1 => {
+                // Some IMAP servers reject compound searches. Only repeat the read-only lookup.
+                batch_size = 1;
+                continue;
             }
             Err(e) => {
                 let e = e.timeout_at("gmail-read-timeout");
-                state.retry(&job, e, current_time())?;
-                report.incomplete_checks += 1;
+                let tx = state.db.unchecked_transaction()?;
+                for job in batch {
+                    state.retry(job, e, current_time())?;
+                }
+                tx.commit()?;
+                report.incomplete_checks += batch.len();
                 progress(state, CycleUpdate::Queue(&names, Some(e)))?;
                 if e.blocks_account() {
                     report.account_error = Some(e.0);
-                    break;
                 }
             }
         }
+        remaining = rest;
     }
 
     let mut stmt = state
@@ -1101,6 +1130,7 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
                 } else {
                     let tx = state.db.unchecked_transaction()?;
                     let stage = if dispatched { "uncertain" } else { "held" };
+                    local_holds += usize::from(!dispatched);
                     tx.execute(
                         "UPDATE events SET stage=?,error=? WHERE id=?",
                         params![stage, e.0, event_id],
@@ -1139,19 +1169,19 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
         }
     }
     let scope = serde_json::to_string(&names).map_err(|_| Error("state-corrupt"))?;
-    let unresolved: i64 = state.db.query_row(
-        "WITH scope(name) AS (SELECT value FROM json_each(?1)), outstanding(id) AS (
-                 SELECT id FROM copies WHERE folder IN (SELECT name FROM scope)
+    let (unresolved, needs_check): (i64, bool) = state.db.query_row(
+        "WITH scope(name) AS (SELECT value FROM json_each(?1)), outstanding(id,needs_check) AS (
+                 SELECT id,stage<>'held' OR error IS 'trash-write-uncertain' FROM copies WHERE folder IN (SELECT name FROM scope)
                  AND (stage IN ('held','in_flight','marker_only','retry_requested','linking','label_pending') OR error IS NOT NULL)
                  AND NOT (stage='held' AND (error IS 'existing-mail-in-spam-or-trash' OR error IS 'trash-no-longer-eligible'))
-                 UNION SELECT events.copy_id FROM events JOIN copies ON copies.id=events.copy_id
+                 UNION ALL SELECT events.copy_id,events.stage<>'held' FROM events JOIN copies ON copies.id=events.copy_id
                  WHERE copies.folder IN (SELECT name FROM scope) AND (events.stage IN ('uncertain','held')
                     OR (events.stage='pending' AND events.error IS NOT NULL)))
-         SELECT count(*) FROM outstanding",
-        [scope], |r| r.get(0))?;
+         SELECT count(DISTINCT id),coalesce(max(needs_check),0) FROM outstanding",
+        [scope], |r| Ok((r.get(0)?, r.get(1)?)))?;
     report.pending_checks = unresolved as usize;
     report.problems = report.incomplete_checks.max(report.pending_checks);
-    if report.problems == 0 {
+    if report.account_error.is_none() && report.incomplete_checks == local_holds && !needs_check {
         state.set("last_success", &current_time().to_string())?;
         state.set("last_error", "")?;
     } else {

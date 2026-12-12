@@ -632,7 +632,7 @@ impl Frame {
             if layout.height >= 18 {
                 lines.push(String::new());
             }
-            let labels = ["연동 완료", "재확인 필요", "건너뛴 메일", "처리 대기"];
+            let labels = ["연동 완료", "자동 재확인", "건너뛴 메일", "처리 대기"];
             let metrics: Vec<_> = labels
                 .into_iter()
                 .zip(values)
@@ -673,7 +673,7 @@ impl Frame {
                 && lines[header_len..].iter().filter(|r| !r.is_empty()).count() + metrics.len()
                     > summary_room
             {
-                let short = ["완료", "재확인 필요", "건너뜀", "대기"];
+                let short = ["완료", "자동 재확인", "건너뜀", "대기"];
                 let groups = metrics
                     .iter()
                     .map(|&(i, (_, n))| format!("{} {n}통", short[i]))
@@ -1046,17 +1046,19 @@ async fn read_frame(path: &Path) -> io::Result<Frame> {
 }
 
 /// Read the running worker's last operation without contacting either mail provider.
-pub async fn sync_is_progressing(dir: &Path) -> bool {
+pub async fn sync_is_healthy(dir: &Path, recent_success: bool) -> bool {
     let Ok(Ok(frame)) =
         tokio::time::timeout(Duration::from_secs(1), read_frame(&dir.join(SOCKET))).await
     else {
-        return false;
+        // Progress reporting is optional. A completed poll can still establish health.
+        return recent_success;
     };
-    frame.next_check.is_none()
-        && frame.work.is_some_and(|work| {
-            !matches!(work.step, Work::DiscoverMailboxes | Work::Account)
-                && (0..QUIET_SECONDS).contains(&now().saturating_sub(work.at))
-        })
+    let Some(work) = frame.work.filter(|_| frame.next_check.is_none()) else {
+        return recent_success;
+    };
+    // A past successful poll cannot vouch for a stalled operation in the current poll.
+    (0..QUIET_SECONDS).contains(&now().saturating_sub(work.at))
+        && (recent_success || !matches!(work.step, Work::DiscoverMailboxes | Work::Account))
 }
 
 fn connection_error(dir: &Path, fallback: Error) -> Error {
@@ -1498,7 +1500,7 @@ mod tests {
             );
             assert!(
                 text.contains("60초")
-                    && text.contains("재확인 필요")
+                    && text.contains("자동 재확인")
                     && text.contains("Enter 건너뛴 이유")
             );
             assert!(
@@ -1585,7 +1587,7 @@ mod tests {
             }
             assert_eq!(text.matches("129통").count(), 1);
             assert!(
-                !text.contains("재확인 필요")
+                !text.contains("자동 재확인")
                     && !text.contains("처리 대기")
                     && !text.contains("(외")
             );

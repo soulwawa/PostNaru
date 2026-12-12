@@ -11,7 +11,10 @@ use base64::{
 use reqwest::{Client, Method};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::{collections::HashSet, time::Duration};
+use std::{
+    collections::{HashMap, HashSet},
+    time::Duration,
+};
 
 pub const SCOPES: [&str; 3] = [
     "https://www.googleapis.com/auth/gmail.insert",
@@ -81,6 +84,22 @@ pub trait Destination {
         self.insert(raw, seen, label).await
     }
     async fn get(&mut self, id: &str, raw: bool) -> Result<Option<Message>>;
+    fn flag_batch_size(&self) -> usize {
+        1
+    }
+    /// A missing key means confirmed absence. Never return a partial search as success.
+    async fn flags(&mut self, ids: &[&str]) -> Result<HashMap<String, Message>> {
+        let mut found = HashMap::new();
+        for &id in ids {
+            if let Some(message) = self.get(id, false).await? {
+                if message.id != id {
+                    return Err(Error("gmail-id-mismatch"));
+                }
+                found.insert(message.id.clone(), message);
+            }
+        }
+        Ok(found)
+    }
     async fn reconcile(&mut self, job: &Job, label: Option<&str>) -> Result<Vec<Message>>;
     async fn complete_copy_label(&mut self, _job: &Job, _label: &str) -> Result<()> {
         Err(Error("copy-label-unverified"))
@@ -163,6 +182,18 @@ impl Destination for Backend {
         match self {
             Self::Api(g) => g.get(id, raw).await,
             Self::Imap(g) => g.get(id, raw).await,
+        }
+    }
+    fn flag_batch_size(&self) -> usize {
+        match self {
+            Self::Api(g) => g.flag_batch_size(),
+            Self::Imap(g) => g.flag_batch_size(),
+        }
+    }
+    async fn flags(&mut self, ids: &[&str]) -> Result<HashMap<String, Message>> {
+        match self {
+            Self::Api(g) => g.flags(ids).await,
+            Self::Imap(g) => g.flags(ids).await,
         }
     }
     async fn reconcile(&mut self, job: &Job, label: Option<&str>) -> Result<Vec<Message>> {

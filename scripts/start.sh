@@ -16,6 +16,7 @@ running_bridge() {
 
 running=$(running_bridge)
 if [ -z "$running" ]; then
+  ./scripts/check-platform.sh
   set --
   if [ ! -t 0 ] || [ ! -t 1 ]; then
     set -- -T

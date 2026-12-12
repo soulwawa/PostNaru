@@ -40,6 +40,8 @@ fn next_key(read: &mut impl FnMut() -> io::Result<Key>) -> Result<Key> {
     }
 }
 
+const CONVERSATION_READ: &str =
+    "Gmail에서 한 대화를 열면 네이버 원본도 여러 통이 함께 읽음으로 바뀔 수 있습니다.";
 const STEPS: [&str; 3] = ["메일함 선택", "가져올 범위", "시작 확인"];
 const RANGES: [&str; 5] = [
     "새 메일부터",
@@ -845,8 +847,10 @@ impl Layout {
         if retries > 0 {
             lines.extend(
                 self.wrap(
-                    format!("미확정 {retries}통 포함 · Gmail에서 찾지 못하면 1회 재전송")
-                        .split_whitespace(),
+                    format!(
+                        "Gmail 도착 확인이 남은 {retries}통 포함 · Gmail에서 찾지 못하면 1회 재전송"
+                    )
+                    .split_whitespace(),
                     " ",
                 ),
             );
@@ -887,6 +891,8 @@ impl Layout {
                 ));
             }
         }
+        lines.push(String::new());
+        lines.extend(self.wrap(CONVERSATION_READ.split_whitespace(), " "));
         lines
     }
 
@@ -930,7 +936,7 @@ impl Layout {
             impact.extend(
                 self.wrap(
                     [
-                        format!("미확정 {retries}통 포함"),
+                        format!("Gmail 도착 확인이 남은 {retries}통 포함"),
                         "Gmail에 없으면 1회 재전송".into(),
                         "중복 가능".into(),
                     ],
@@ -1028,6 +1034,10 @@ impl Layout {
                 options.push(String::new());
             }
             options.push(setting);
+        }
+        let hint = self.wrap(CONVERSATION_READ.split_whitespace(), " ");
+        if room >= impact.len() + options.len() + hint.len() + buttons.len() + keys.len() + 3 {
+            options.extend(hint.into_iter().map(|line| style(line).dim().to_string()));
         }
         lines.extend(self.sections(vec![impact, options, buttons, keys], room));
     }
@@ -1795,6 +1805,14 @@ mod tests {
         }
         let all = detail.join("\n");
         assert!(all.contains("처리 예정 합계 24통"));
+        assert!(all.contains("Gmail에서 한 대화"));
+        let wide = Layout {
+            width: 76,
+            height: 24,
+        };
+        let mut overview = wide.header(&["5개", "현재 안 읽은 메일"]);
+        wide.review(&mut overview, &counts, &config, 1, &ReviewField::Buttons);
+        assert!(overview.len() < wide.height && overview.join(" ").contains("Gmail에서 한 대화"));
         assert!(all.contains("범위 대상 26통") && all.contains("이력 제외 2통"));
         let mut field = LabelField::new("INBOX");
         field.edit(Key::End);

@@ -126,7 +126,7 @@ impl std::fmt::Display for QueueProgress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "완료 {}통 · 재확인 필요 {}통 · 자동 처리 제외 {}통 · 처리 대기 {}통",
+            "완료 {}통 · 자동 재확인 {}통 · 자동 처리 제외 {}통 · 처리 대기 {}통",
             self.completed, self.retrying, self.held, self.waiting
         )?;
         for (label, count) in self.naver.rows() {
@@ -944,13 +944,12 @@ impl State {
         Ok(())
     }
     pub(crate) fn observe(
-        &mut self,
+        tx: &rusqlite::Transaction<'_>,
         job: &Job,
         mail: &crate::gmail::Message,
         policy: crate::trash::Policy,
         now: i64,
     ) -> Result<()> {
-        let tx = self.db.transaction()?;
         if !mail.discarded() && !job.last_seen && mail.seen {
             tx.execute(
                 "INSERT INTO events(copy_id,created) VALUES(?,?)",
@@ -982,8 +981,8 @@ impl State {
         // The poll was due. Keep the backoff level if an unsent Naver action still needs a retry.
         tx.execute("UPDATE copies SET last_seen=?2,retry_at=0,error=NULL,
             attempts=CASE WHEN attempts>0 AND EXISTS(SELECT 1 FROM events WHERE copy_id=?1 AND stage='pending' AND error IS NOT NULL)
-            THEN attempts ELSE 0 END WHERE id=?1", params![job.id, mail.seen])?;
-        tx.commit()?;
+            THEN attempts ELSE 0 END WHERE id=?1
+            AND (last_seen<>?2 OR retry_at<>0 OR error IS NOT NULL OR attempts>0)", params![job.id, mail.seen])?;
         Ok(())
     }
     pub fn recover_events(&self) -> Result<()> {
