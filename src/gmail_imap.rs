@@ -6,7 +6,7 @@ use crate::{
         original_message_id, owned,
     },
     hash,
-    source::{advertises, checked_command, connect, imap_error, search_uids, timed},
+    source::{Mail, advertises, checked_command, connect, imap_error, search_uids, timed},
     state::Job,
 };
 use async_imap::{
@@ -14,6 +14,7 @@ use async_imap::{
     imap_proto::{AttributeValue, MailboxDatum, MessageSection, Response, SectionPath},
     types::NameAttribute,
 };
+use chrono::{DateTime, Datelike, Utc};
 use std::{
     collections::{HashMap, HashSet},
     fmt::Debug,
@@ -580,15 +581,19 @@ async fn lookup_flags<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     Ok(found)
 }
 
+fn imap_time(timestamp: i64) -> Option<DateTime<Utc>> {
+    DateTime::from_timestamp(timestamp, 0).filter(|date| (1..=9999).contains(&date.year()))
+}
+
 async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
-    raw: &[u8],
-    seen: bool,
+    mail: &Mail,
     label: Option<&str>,
     max: usize,
     phase: &mut &'static str,
     before_write: impl FnOnce() -> Result<()>,
 ) -> Result<String> {
+    let raw = &mail.raw;
     if label.is_some_and(|name| !valid_imap_label(name)) {
         return Err(Error("gmail-imap-label-invalid"));
     }
@@ -605,6 +610,11 @@ async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         .ok_or(Error("invalid-operation"))?;
     operation(op)?;
     let digest = hash(&raw[end + 2..]);
+    // async-imap writes this argument verbatim, including the required quotes.
+    let received = imap_time(mail.internal_date)
+        .ok_or(Error("imap-missing-date"))?
+        .format("\"%d-%b-%Y %H:%M:%S %z\"")
+        .to_string();
     let before = s.select("INBOX").await.map_err(imap_error)?;
     let (Some(epoch), Some(start)) = (before.uid_validity, before.uid_next) else {
         return Err(Error("imap-missing-uid-metadata"));
@@ -616,8 +626,8 @@ async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     *phase = "gmail-append-response-timeout";
     s.append(
         "INBOX",
-        Some(if seen { "(\\Seen)" } else { "()" }),
-        None,
+        Some(if mail.seen { "(\\Seen)" } else { "()" }),
+        Some(&received),
         raw,
     )
     .await
@@ -742,6 +752,33 @@ async fn marked_uids<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     Ok(marked)
 }
 
+fn recovery_search(job: &Job) -> Result<String> {
+    const DAY: i64 = 86_400;
+    let stored_day = |timestamp| {
+        imap_time(timestamp)
+            .map(|t| t.date_naive())
+            .ok_or(Error("state-corrupt"))
+    };
+    // Older builds used the time of APPEND. Keep looking there even after an upgrade.
+    let since = stored_day(job.created.saturating_sub(DAY))?;
+    let recent = format!("SINCE {}", since.format("%d-%b-%Y"));
+    let Some(received) = job.internal_date else {
+        return Ok(recent);
+    };
+    // SEARCH compares calendar days. Cover adjacent days across time zones without
+    // scanning the entire gap between a historical receipt and its import.
+    let start = stored_day(received.saturating_sub(DAY))?;
+    if start >= since {
+        return Ok(recent);
+    }
+    let end = stored_day(received.saturating_add(2 * DAY))?;
+    Ok(format!(
+        "OR {recent} (SINCE {} BEFORE {})",
+        start.format("%d-%b-%Y"),
+        end.format("%d-%b-%Y")
+    ))
+}
+
 async fn recover<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     s: &mut Session<S>,
     job: &Job,
@@ -752,9 +789,7 @@ async fn recover<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     let mut found = Vec::new();
     let mut ids = HashSet::new();
     let mut candidates = 0;
-    let since = chrono::DateTime::from_timestamp(job.created.saturating_sub(86400), 0)
-        .ok_or(Error("state-corrupt"))?;
-    let search = format!("SINCE {}", since.format("%d-%b-%Y"));
+    let search = recovery_search(job)?;
     for (folder, kind) in folders(s).await? {
         s.examine(&folder).await.map_err(imap_error)?;
         let uids = search_uids(s, &search, 10000 - candidates).await?;
@@ -1036,13 +1071,9 @@ impl Destination for GmailImap {
         self.with_session(async |s| ensure_label(s, name).await)
             .await
     }
-    async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String> {
-        self.insert_with_intent(raw, seen, label, || Ok(())).await
-    }
     async fn insert_with_intent(
         &mut self,
-        raw: &[u8],
-        seen: bool,
+        mail: &Mail,
         label: Option<&str>,
         before_write: impl FnOnce() -> Result<()>,
     ) -> Result<String> {
@@ -1052,9 +1083,7 @@ impl Destination for GmailImap {
         let mut phase = "gmail-before-append-timeout";
         let max = self.max_bytes;
         let result = self
-            .with_session(async |s| {
-                append(s, raw, seen, label, max, &mut phase, before_write).await
-            })
+            .with_session(async |s| append(s, mail, label, max, &mut phase, before_write).await)
             .await;
         result.map_err(|e| e.timeout_at(phase))
     }
@@ -1132,10 +1161,17 @@ mod tests {
             status: Some("OK"),
         }
     }
+    fn delivery(raw: Vec<u8>, seen: bool) -> Mail {
+        Mail {
+            raw,
+            seen,
+            internal_date: 1_793_458_807, // 2026-11-01 00:00:07 +0900, unrelated to MIME Date.
+        }
+    }
     fn append_step(raw: &[u8], seen: bool, lost: bool) -> Step {
         Step {
             command: format!(
-                "APPEND \"INBOX\" {} {{{}}}",
+                "APPEND \"INBOX\" {} \"31-Oct-2026 15:00:07 +0000\" {{{}}}",
                 if seen { "(\\Seen)" } else { "()" },
                 raw.len()
             ),
@@ -1631,7 +1667,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn append_preserves_mime_and_initial_seen_and_labels_only_verified_uid() {
+    async fn append_preserves_receipt_mime_and_initial_seen_and_labels_only_verified_uid() {
         for (seen, label) in [
             (false, Some(LABEL)),
             (true, Some(LABEL)),
@@ -1667,9 +1703,16 @@ mod tests {
                 assert_eq!(ensure_label(&mut s, name).await.unwrap(), name);
             }
             assert_eq!(
-                append(&mut s, &raw, seen, label, 25000128, &mut phase, || Ok(()))
-                    .await
-                    .unwrap(),
+                append(
+                    &mut s,
+                    &delivery(raw, seen),
+                    label,
+                    25000128,
+                    &mut phase,
+                    || Ok(())
+                )
+                .await
+                .unwrap(),
                 ID
             );
             drop(s);
@@ -1678,8 +1721,28 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn invalid_receipt_time_cannot_dispatch_or_fall_back_to_now() {
+        let mut mail = delivery(marked(MIME, "trial-1").unwrap(), false);
+        let (mut s, server) = session(vec![]).await;
+        for invalid in [i64::MAX, 253_402_300_800] {
+            mail.internal_date = invalid;
+            let mut phase = "gmail-before-append-timeout";
+            assert_eq!(
+                append(&mut s, &mail, None, 25000128, &mut phase, || panic!(
+                    "unexpected intent"
+                ))
+                .await,
+                Err(Error("imap-missing-date"))
+            );
+        }
+        drop(s);
+        server.await.unwrap();
+    }
+
+    #[tokio::test]
     async fn lost_append_and_ambiguous_search_never_retry_or_change_labels() {
         let raw = marked(MIME, "trial-1").unwrap();
+        let mail = delivery(raw.clone(), false);
         let mut phase = "gmail-before-append-timeout";
         let (mut s, task) = session(vec![
             step(
@@ -1690,17 +1753,9 @@ mod tests {
         ])
         .await;
         assert!(
-            append(
-                &mut s,
-                &raw,
-                false,
-                Some(LABEL),
-                25000128,
-                &mut phase,
-                || Ok(())
-            )
-            .await
-            .is_err()
+            append(&mut s, &mail, Some(LABEL), 25000128, &mut phase, || Ok(()))
+                .await
+                .is_err()
         );
         drop(s);
         task.await.unwrap();
@@ -1717,16 +1772,7 @@ mod tests {
             ])
             .await;
             assert_eq!(
-                append(
-                    &mut s,
-                    &raw,
-                    false,
-                    Some(LABEL),
-                    25000128,
-                    &mut phase,
-                    || Ok(())
-                )
-                .await,
+                append(&mut s, &mail, Some(LABEL), 25000128, &mut phase, || Ok(())).await,
                 Err(Error("copy-outcome-unknown"))
             );
             drop(s);
@@ -1752,8 +1798,7 @@ mod tests {
         assert_eq!(
             append(
                 &mut s,
-                &raw,
-                false,
+                &delivery(raw, false),
                 Some(LABEL),
                 25000128,
                 &mut phase,
@@ -1809,8 +1854,7 @@ mod tests {
             let (mut s, task) = session(script).await;
             let result = append(
                 &mut s,
-                &raw,
-                false,
+                &delivery(raw.clone(), false),
                 Some(LABEL),
                 25000128,
                 &mut phase,
@@ -1919,6 +1963,42 @@ mod tests {
             drop(s);
             task.await.unwrap();
         }
+    }
+
+    #[tokio::test]
+    async fn historical_recovery_checks_receipt_and_legacy_import_dates_without_the_gap() {
+        let mail = delivery(marked(MIME, "trial-1").unwrap(), false);
+        let mut pending = job();
+        pending.created = 1_796_256_000; // 2026-12-03 UTC
+        pending.internal_date = Some(mail.internal_date);
+        let query = "UID SEARCH OR SINCE 02-Dec-2026 (SINCE 30-Oct-2026 BEFORE 02-Nov-2026)";
+        let mut script = vec![
+            step("LIST \"\" *", LIST),
+            step("EXAMINE \"[Gmail]/All Mail\"", SELECT),
+            step(query, b"* SEARCH 7\r\n"),
+            marker_header(7, "X-PostNaru-Operation: trial-1\r\n\r\n"),
+        ];
+        script.extend(fetches(&mail.raw, LABEL, "", true));
+        for name in ["Spam", "Trash"] {
+            script.push(step(format!("EXAMINE \"[Gmail]/{name}\""), SELECT));
+            script.push(step(query, b"* SEARCH\r\n"));
+        }
+        let (mut s, server) = session(script).await;
+        let found = recover(&mut s, &pending, Some(LABEL), 25000128)
+            .await
+            .unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, ID);
+        drop(s);
+        server.await.unwrap();
+
+        pending.internal_date = None;
+        assert_eq!(recovery_search(&pending).unwrap(), "SINCE 02-Dec-2026");
+        pending.internal_date = Some(i64::MIN);
+        assert_eq!(recovery_search(&pending), Err(Error("state-corrupt")));
+        pending.created = i64::MAX;
+        pending.internal_date = None;
+        assert_eq!(recovery_search(&pending), Err(Error("state-corrupt")));
     }
 
     #[tokio::test]
@@ -2134,14 +2214,21 @@ mod tests {
             let mut phase = "gmail-before-append-timeout";
             let (mut s, server) = session(script).await;
             assert!(
-                append(&mut s, &raw, false, None, 25000128, &mut phase, || {
-                    calls.set(calls.get() + 1);
-                    if db_ok {
-                        Ok(())
-                    } else {
-                        Err(Error("state-write-or-read-failed"))
+                append(
+                    &mut s,
+                    &delivery(raw.clone(), false),
+                    None,
+                    25000128,
+                    &mut phase,
+                    || {
+                        calls.set(calls.get() + 1);
+                        if db_ok {
+                            Ok(())
+                        } else {
+                            Err(Error("state-write-or-read-failed"))
+                        }
                     }
-                })
+                )
                 .await
                 .is_err()
             );
@@ -2188,8 +2275,7 @@ mod tests {
         assert_eq!(
             append(
                 &mut s,
-                &raw,
-                false,
+                &delivery(raw, false),
                 None,
                 client.max_bytes,
                 &mut phase,

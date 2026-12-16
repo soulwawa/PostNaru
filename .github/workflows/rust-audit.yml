@@ -1,0 +1,44 @@
+name: Rust dependency audit
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+  schedule:
+    - cron: '17 0 * * 1' # Monday 09:17 KST
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    runs-on: ubuntu-24.04-arm
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
+        with:
+          persist-credentials: false
+      - name: Install verified cargo-audit
+        shell: bash
+        run: |
+          set -euo pipefail
+          cd "$RUNNER_TEMP"
+          asset=cargo-audit-aarch64-unknown-linux-gnu-v0.23.0
+          curl --fail --silent --show-error --location --retry 3 --proto '=https' \
+            "https://github.com/rustsec/rustsec/releases/download/cargo-audit/v0.23.0/$asset.tgz" -o audit.tgz
+          echo '00eff3158429b9629abe8748e971f29f99ee53d4cff54a25072cbb15167bdda8  audit.tgz' | sha256sum --check
+          tar -xzf audit.tgz --strip-components=1 "$asset/cargo-audit"
+      - name: Check Cargo.lock against RustSec and crates.io
+        shell: bash
+        run: |
+          set -euo pipefail
+          log="$RUNNER_TEMP/cargo-audit.log"
+          "$RUNNER_TEMP/cargo-audit" audit --file Cargo.lock --color never --deny unsound --deny yanked 2>&1 | tee "$log"
+          # Some registry lookup errors are logged even when cargo-audit exits successfully.
+          if grep -q '^error:' "$log"; then
+            echo '::error file=Cargo.lock::Dependency check incomplete. Review the registry errors above.'
+            exit 1
+          fi
+          if grep -q '^Warning: *unmaintained' "$log"; then
+            echo '::warning file=Cargo.lock::Review unmaintained dependencies in the audit log.'
+          fi

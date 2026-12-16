@@ -801,7 +801,28 @@ impl State {
         let inserted = self.db.prepare_cached(
             "INSERT INTO copies(folder,epoch,uid,operation,created,internal_date) VALUES(?,?,?,?,?,?) ON CONFLICT(folder,epoch,uid) DO NOTHING"
         )?.execute(params![folder, epoch, uid, uuid::Uuid::new_v4().to_string(), now, received])?;
+        // Older volumes identify historical mail by its date. Record only exceptions,
+        // keyed by the immutable operation (a discarded queue row can reuse its UID).
+        if received > now {
+            self.db.execute(
+                "INSERT OR IGNORE INTO meta(key,value)
+                 SELECT 'initial-ahead:'||operation,'1' FROM copies
+                 WHERE folder=? AND epoch=? AND uid=? AND internal_date=?
+                 AND stage IN ('pending','in_flight','marker_only')",
+                params![folder, epoch, uid, received],
+            )?;
+        }
         Ok(inserted == 1)
+    }
+    pub(crate) fn is_initial(&self, job: &Job, activated: i64) -> Result<bool> {
+        let Some(date) = job.internal_date else {
+            return Ok(false);
+        };
+        Ok(date <= activated
+            || self
+                .get(&format!("initial-ahead:{}", job.operation))?
+                .as_deref()
+                == Some("1"))
     }
     pub fn jobs(&self, condition: &str, now: i64) -> Result<Vec<Job>> {
         self.query_jobs(

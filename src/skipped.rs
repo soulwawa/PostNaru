@@ -18,7 +18,7 @@ pub(crate) struct MailDetail {
     pub naver: Option<String>,
 }
 
-fn screen_text(value: &str) -> String {
+pub(crate) fn screen_text(value: &str) -> String {
     let plain = console::strip_ansi_codes(value);
     let mut chars = plain
         .chars()

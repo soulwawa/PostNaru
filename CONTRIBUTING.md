@@ -17,4 +17,17 @@ Rust를 직접 사용하는 경우 `cargo fmt --check`, `cargo clippy --locked -
 
 PR에는 변경 이유와 실제 실행한 시험을 적어 주세요. 프로젝트 코드는 [MIT](LICENSE)로 배포합니다. 의존성을 변경하면 `Cargo.lock`, [라이선스 목록](docs/dependency-licenses.tsv), [배포 고지](THIRD_PARTY_NOTICES.txt)를 함께 확인하세요.
 
+## Rust 의존성 확인
+
+[Rust dependency audit](.github/workflows/rust-audit.yml)는 푸시와 PR, 매주 월요일 한국 시간 오전 9시 17분에 실행하도록 설정했습니다. 기본 브랜치에 반영되면 Actions에서 수동으로도 실행할 수 있습니다. RustSec 권고와 crates.io의 배포 철회 여부를 조회하므로 외부 연결이 필요합니다. 로컬에서 같은 기준으로 검사하려면 저장소 루트에서 실행하세요.
+
+```sh
+cargo install cargo-audit --version 0.23.0 --locked
+cargo audit --file Cargo.lock --deny unsound --deny yanked
+```
+
+취약점, 메모리 안전성 문제(`unsound`), 배포 철회(`yanked`)가 발견되면 검사에 실패합니다. 유지보수 중단(`unmaintained`)은 경고로 남깁니다. `cargo tree -i 패키지명 --locked`로 어떤 라이브러리가 해당 패키지를 사용하는지 확인하세요. 패키지 조회 오류가 있으면 검사 결과가 불완전하므로 연결을 확인한 뒤 다시 실행하세요.
+
+## 공개 파일 확인
+
 커밋 전에는 공개할 파일을 스테이징한 뒤 `./scripts/check-public.sh`를 실행하세요. Git 제외 규칙에 걸린 파일의 강제 추가를 탐지하고, 스테이징한 내용만 별도로 추출해 Gitleaks로 검사합니다. 검사 후 파일을 수정했다면 다시 스테이징하고 검사해야 합니다.

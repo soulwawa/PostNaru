@@ -2,6 +2,7 @@ use crate::{
     config::{Config, GmailTransport, secret},
     error::{Error, Result},
     hash, now,
+    source::Mail,
     state::Job,
 };
 use base64::{
@@ -71,18 +72,16 @@ pub trait Destination {
     }
     async fn identity(&mut self) -> Result<String>;
     async fn label(&mut self, name: &str) -> Result<String>;
-    async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String>;
+    async fn insert(&mut self, mail: &Mail, label: Option<&str>) -> Result<String> {
+        self.insert_with_intent(mail, label, || Ok(())).await
+    }
     /// Persist the delivery intent immediately before the first possible message write.
     async fn insert_with_intent(
         &mut self,
-        raw: &[u8],
-        seen: bool,
+        mail: &Mail,
         label: Option<&str>,
         before_write: impl FnOnce() -> Result<()>,
-    ) -> Result<String> {
-        before_write()?;
-        self.insert(raw, seen, label).await
-    }
+    ) -> Result<String>;
     async fn get(&mut self, id: &str, raw: bool) -> Result<Option<Message>>;
     fn flag_batch_size(&self) -> usize {
         1
@@ -163,19 +162,15 @@ impl Destination for Backend {
             Self::Imap(g) => g.label(name).await,
         }
     }
-    async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String> {
-        self.insert_with_intent(raw, seen, label, || Ok(())).await
-    }
     async fn insert_with_intent(
         &mut self,
-        raw: &[u8],
-        seen: bool,
+        mail: &Mail,
         label: Option<&str>,
         before_write: impl FnOnce() -> Result<()>,
     ) -> Result<String> {
         match self {
-            Self::Api(g) => g.insert_with_intent(raw, seen, label, before_write).await,
-            Self::Imap(g) => g.insert_with_intent(raw, seen, label, before_write).await,
+            Self::Api(g) => g.insert_with_intent(mail, label, before_write).await,
+            Self::Imap(g) => g.insert_with_intent(mail, label, before_write).await,
         }
     }
     async fn get(&mut self, id: &str, raw: bool) -> Result<Option<Message>> {
@@ -624,26 +619,23 @@ impl Destination for Gmail {
         self.request(Method::POST,"/labels",&[],Some(json!({"name":name,"labelListVisibility":"labelShow","messageListVisibility":"show"}))).await?["id"]
             .as_str().map(str::to_owned).ok_or(Error("invalid-api-response"))
     }
-    async fn insert(&mut self, raw: &[u8], seen: bool, label: Option<&str>) -> Result<String> {
-        self.insert_with_intent(raw, seen, label, || Ok(())).await
-    }
     async fn insert_with_intent(
         &mut self,
-        raw: &[u8],
-        seen: bool,
+        mail: &Mail,
         label: Option<&str>,
         before_write: impl FnOnce() -> Result<()>,
     ) -> Result<String> {
         let mut labels = vec!["INBOX"];
         labels.extend(label);
-        if !seen {
+        if !mail.seen {
             labels.push("UNREAD");
         }
+        // The legacy API can use Gmail's receipt time or the sender's Date header only.
         self.request_with_intent(
             Method::POST,
             "/messages",
             &[("internalDateSource", "receivedTime".into())],
-            Some(json!({"raw":URL_SAFE_NO_PAD.encode(raw),"labelIds":labels})),
+            Some(json!({"raw":URL_SAFE_NO_PAD.encode(&mail.raw),"labelIds":labels})),
             before_write,
         )
         .await?["id"]
@@ -870,6 +862,13 @@ mod tests {
     fn token() -> Option<(u16, Value)> {
         ok(json!({"access_token":"synthetic-access","expires_in":3600}))
     }
+    fn mail(raw: &[u8], seen: bool) -> Mail {
+        Mail {
+            raw: raw.to_vec(),
+            seen,
+            internal_date: 1_800_000_000,
+        }
+    }
 
     #[test]
     fn raw_accepts_padded_and_unpadded_base64url_but_rejects_invalid_encoding() {
@@ -902,7 +901,10 @@ mod tests {
         assert_eq!(gmail.identity().await.unwrap(), "synthetic@gmail.com");
         let label = gmail.label("PostNaru").await.unwrap();
         assert_eq!(
-            gmail.insert(&raw, false, Some(&label)).await.unwrap(),
+            gmail
+                .insert(&mail(&raw, false), Some(&label))
+                .await
+                .unwrap(),
             "abc"
         );
         assert_eq!(
@@ -950,11 +952,14 @@ mod tests {
         ])
         .await;
         assert_eq!(
-            gmail.insert(b"synthetic", true, None).await.unwrap(),
+            gmail.insert(&mail(b"synthetic", true), None).await.unwrap(),
             "read"
         );
         assert_eq!(
-            gmail.insert(b"synthetic", false, None).await.unwrap(),
+            gmail
+                .insert(&mail(b"synthetic", false), None)
+                .await
+                .unwrap(),
             "unread"
         );
         let requests = task.await.unwrap();
@@ -1044,7 +1049,10 @@ mod tests {
         let (mut gmail, task) = server(vec![token(), Some((404, json!({"error":{}}))), None]).await;
         assert!(gmail.get("abc", false).await.unwrap().is_none());
         assert_eq!(
-            gmail.insert(b"synthetic", false, Some("label")).await.err(),
+            gmail
+                .insert(&mail(b"synthetic", false), Some("label"))
+                .await
+                .err(),
             Some(Error("network"))
         );
         assert_eq!(task.await.unwrap().len(), 3);

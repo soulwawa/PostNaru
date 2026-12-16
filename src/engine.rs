@@ -3,11 +3,12 @@ use crate::{
     error::{Error, Result},
     gmail::{Destination, OriginalLocation, marked, owned},
     hash,
-    source::{Snapshot, Source},
+    source::{Mail, Snapshot, Source},
     state::{InitialCopy, Job, State},
 };
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use std::{
     cmp::Reverse,
     collections::{BTreeSet, BinaryHeap, HashSet},
@@ -189,10 +190,14 @@ pub struct FolderPreview {
     resume_cursor: bool,
     pub(crate) retry_uids: BTreeSet<u32>,
     observed_next: u32,
+    // A count alone cannot identify the rows the user just approved.
+    selection: Sha256,
 }
 
 impl FolderPreview {
-    fn count(&mut self, uid: u32, choice: InitialCopy) -> Result<()> {
+    fn count(&mut self, uid: u32, received: i64, choice: InitialCopy) -> Result<()> {
+        self.selection.update(uid.to_be_bytes());
+        self.selection.update(received.to_be_bytes());
         self.in_range += 1;
         match choice {
             InitialCopy::New => self.selected += 1,
@@ -264,6 +269,7 @@ pub(crate) async fn boundaries<S: Source>(
             discarded: 0,
             retry_uids: BTreeSet::new(),
             observed_next: snapshot.next_uid,
+            selection: Sha256::new(),
         });
     }
     Ok(rows)
@@ -279,19 +285,21 @@ async fn scan_initial<S: Source>(
     let mut latest = BinaryHeap::new();
     for (index, row) in rows.iter_mut().enumerate() {
         let boundary = row.snapshot;
-        if boundary.exists == 0 || boundary.next_uid <= 1 {
+        if boundary.exists == 0 {
             continue;
         }
-        let name = row.name.clone();
+        if boundary.next_uid <= boundary.exists {
+            return Err(Error("initial-list-incomplete"));
+        }
+        let mut selected = Vec::new();
         row.observed_next = source
-            .history(&name, boundary, |uid, received, seen| {
+            .history(&row.name, boundary, |uid, received, seen| {
                 if uid == 0 || uid >= boundary.next_uid {
                     return Err(Error("invalid-source-uids"));
                 }
                 row.unread += usize::from(!seen);
-                if received > now {
-                    return Ok(());
-                }
+                // Presence below the approved UID boundary establishes arrival.
+                // The provider's clock may run ahead of the local clock.
                 match mode {
                     InitialImport::NewOnly => return Ok(()),
                     InitialImport::Unread if seen => return Ok(()),
@@ -310,13 +318,26 @@ async fn scan_initial<S: Source>(
                     }
                     _ => (),
                 }
-                row.count(uid, queue(row, uid, received)?)
+                selected.push((uid, received));
+                Ok(())
             })
-            .await?;
+            .await
+            .map_err(|e| match e.0 {
+                "reconciliation-incomplete" | "invalid-source-uids" => {
+                    Error("initial-list-incomplete")
+                }
+                _ => e,
+            })?;
+        // FETCH order can change between preview and confirmation. Canonicalize
+        // one mailbox at a time. The global top-N heap below already sorts its rows.
+        selected.sort_unstable();
+        for (uid, received) in selected {
+            row.count(uid, received, queue(row, uid, received)?)?;
+        }
     }
     for Reverse((received, uid, index)) in latest.into_sorted_vec() {
         let row = &mut rows[index];
-        row.count(uid, queue(row, uid, received)?)?;
+        row.count(uid, received, queue(row, uid, received)?)?;
     }
     Ok(())
 }
@@ -427,9 +448,10 @@ pub(crate) async fn activate_with_preview<S: Source>(
             .filter(|r| r.resume_cursor)
             .map(|r| &r.name)
             .collect();
+        let continuing = serde_json::to_string(&continuing).map_err(|_| Error("state-corrupt"))?;
         tx.execute(
             "DELETE FROM copies WHERE stage IN ('pending','prepared') AND folder NOT IN (SELECT value FROM json_each(?))",
-            [serde_json::to_string(&continuing).map_err(|_| Error("state-corrupt"))?],
+            [&continuing],
         )?;
         // Only explicitly reselected receipts may link unmarked mail under the new boundary.
         let stage = if config.gmail_transport == GmailTransport::Imap {
@@ -437,9 +459,12 @@ pub(crate) async fn activate_with_preview<S: Source>(
         } else {
             "in_flight"
         };
+        // A continued cursor keeps its original delivery intent and saved label.
+        // A one-time resend always needs fresh approval.
         tx.execute(
-            "UPDATE copies SET stage=?1 WHERE stage IN ('in_flight','retry_requested') AND stage<>?1",
-            [stage],
+            "UPDATE copies SET stage=?1 WHERE stage IN ('in_flight','retry_requested') AND stage<>?1
+             AND NOT (stage='in_flight' AND folder IN (SELECT value FROM json_each(?2)))",
+            params![stage, continuing],
         )?;
     }
     for row in &rows {
@@ -495,6 +520,7 @@ pub(crate) async fn activate_with_preview<S: Source>(
                     || preview.linking != actual.linking
                     || preview.continuing_outside != actual.continuing_outside
                     || preview.retry_uids != actual.retry_uids
+                    || preview.selection.clone().finalize() != actual.selection.clone().finalize()
                     || preview.snapshot.epoch != actual.snapshot.epoch
                     || actual.snapshot.next_uid < preview.observed_next
             })
@@ -1043,7 +1069,13 @@ impl<F: FnMut(&State, CycleUpdate<'_>) -> Result<()>> Cycle<'_, F> {
                 Some(crate::trash::Policy::parse(&action)?)
             };
             let historic = job.stage == "trash_pending" && trash_policy.is_some();
-            if folder.blocked || (job.stage != "done" && !historic) {
+            let mapped = job.stage == "done" || historic;
+            if mapped && crate::uidnext::awaiting_trash(state, &folder)? {
+                // Only pending (never dispatched) events reach here. Keep them cancellable
+                // until discovery verifies the mailbox and we recheck both providers.
+                continue;
+            }
+            if folder.blocked || !mapped {
                 state.db.execute(
                     "UPDATE events SET stage='held',error='mapping-unavailable' WHERE id=?",
                     [event_id],
@@ -1182,8 +1214,6 @@ impl<F: FnMut(&State, CycleUpdate<'_>) -> Result<()>> Cycle<'_, F> {
                         "uidvalidity-changed"
                             | "source-missing"
                             | "source-content-changed"
-                            | "naver-trash-unavailable"
-                            | "seen-not-permanent"
                             | "message-too-large"
                     );
                     if !dispatched && !cannot_apply {
@@ -1240,7 +1270,9 @@ impl<F: FnMut(&State, CycleUpdate<'_>) -> Result<()>> Cycle<'_, F> {
                  SELECT id,stage<>'held' OR error IS 'trash-write-uncertain' FROM copies WHERE folder IN (SELECT name FROM scope)
                  AND (stage IN ('held','in_flight','marker_only','retry_requested','linking','label_pending') OR error IS NOT NULL)
                  AND NOT (stage='held' AND (error IS 'existing-mail-in-spam-or-trash' OR error IS 'trash-no-longer-eligible'))
-                 UNION ALL SELECT events.copy_id,events.stage<>'held' FROM events JOIN copies ON copies.id=events.copy_id
+                 UNION ALL SELECT events.copy_id,events.stage<>'held' OR events.error IN ('naver-trash-unavailable','seen-not-permanent')
+                    OR (events.error='mapping-unavailable' AND copies.stage IN ('done','trash_pending'))
+                 FROM events JOIN copies ON copies.id=events.copy_id
                  WHERE copies.folder IN (SELECT name FROM scope) AND (events.stage IN ('uncertain','held')
                     OR (events.stage='pending' AND events.error IS NOT NULL)))
          SELECT count(DISTINCT id),coalesce(max(needs_check),0) FROM outstanding",
@@ -1339,9 +1371,7 @@ async fn copy<S: Source, D: Destination>(
     }
     // Ordinary arrivals after activation keep their own identity, even if an older delivery repeats.
     let historical = config.gmail_transport == GmailTransport::Imap
-        && job
-            .internal_date
-            .is_some_and(|date| date <= folder.activated);
+        && state.is_initial(job, folder.activated)?;
     if job.stage == "in_flight" && config.gmail_transport != GmailTransport::Imap {
         return Err(Error("copy-outcome-unknown"));
     }
@@ -1487,8 +1517,9 @@ async fn copy<S: Source, D: Destination>(
         }
         Ok(())
     };
+    let delivery = Mail { raw, ..mail };
     let id = match dest
-        .insert_with_intent(&raw, mail.seen, label.as_deref(), before_write)
+        .insert_with_intent(&delivery, label.as_deref(), before_write)
         .await
     {
         Err(

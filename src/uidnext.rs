@@ -18,6 +18,19 @@ fn number(state: &State, key: &str) -> Result<Option<u32>> {
         .transpose()
 }
 
+/// Only a gap recorded by verify() below the discovery cursor can recover.
+pub(crate) fn awaiting_trash(state: &State, folder: &Folder) -> Result<bool> {
+    let name = &folder.name;
+    Ok(folder.blocked
+        && folder.epoch == 0
+        && state
+            .get(&format!("folder-block-reason:{name}"))?
+            .as_deref()
+            == Some(REGRESSED.0)
+        && number(state, &format!("uidnext-low:{name}"))?
+            .is_some_and(|low| (1..folder.next_uid).contains(&low)))
+}
+
 pub(crate) fn check_reuse(
     db: &Connection,
     folder: &Folder,
@@ -180,7 +193,8 @@ pub(crate) async fn verify<S: Source>(
             return Err(REGRESSED);
         }
         if uid < floor {
-            if stage != "done"
+            // A missing Gmail copy does not invalidate a verified Naver predecessor.
+            if !matches!(stage.as_str(), "done" | "gone")
                 || !source
                     .fetch(name, 0, uid)
                     .await?

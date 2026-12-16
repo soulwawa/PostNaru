@@ -484,7 +484,7 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                     }
                     if let Some(feed) = &feed {
                         frame.observe(counts, reasons, issue);
-                        frame.update_skip_token(state, folders)?;
+                        frame.refresh_notices(state, folders)?;
                         feed.accept_actions(state, folders, &mut frame, &mut review_requested)?;
                         feed.publish(&frame);
                     }
@@ -579,7 +579,7 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                             };
                             let (counts, reasons) = state.queue_progress_with_reasons(&selected)?;
                             frame.observe(counts, reasons, error);
-                            frame.update_skip_token(&state, &selected)?;
+                            frame.refresh_notices(&state, &selected)?;
                             frame.review_finished(n, error);
                             frame.wait_until(next_check, issue);
                             feed.publish(&frame);

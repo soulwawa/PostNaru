@@ -664,7 +664,7 @@ pub async fn configure<S: Source, D: Destination>(
                 {
                     Err(Error("initial-preview-changed")) => {
                         selected.trash.approved = None;
-                        notice = "메일함이 바뀌었습니다. 새 예상 통수를 확인해 주세요.";
+                        notice = "메일함이 바뀌었습니다. 통수가 같아도 대상 메일이 달라질 수 있습니다. 다시 확인해 주세요.";
                     }
                     Err(Error("trash-preview-changed")) => {
                         selected.trash.approved = None;

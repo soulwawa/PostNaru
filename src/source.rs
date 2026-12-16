@@ -405,9 +405,18 @@ async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     if current.next_uid < boundary.next_uid {
         return Err(Error("uidnext-regressed"));
     }
-    if boundary.next_uid <= 1 || current.exists == 0 {
+    if boundary.exists == 0 {
         return Ok(current.next_uid);
     }
+    if boundary.exists >= boundary.next_uid
+        || current.exists < boundary.exists
+        || current.exists - boundary.exists > current.next_uid - boundary.next_uid
+    {
+        return Err(Error("reconciliation-incomplete"));
+    }
+    // Count distinct FETCH results before filtering deleted/read rows. A delivery
+    // above the original boundary changes current.exists, not the requested set.
+    let mut listed = HashSet::new();
     // The high-level FETCH stream ends on both OK and NO. Only a tagged OK seals the list.
     let command = timed(async {
         session
@@ -425,18 +434,31 @@ async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
             .ok_or(Error("network"))?;
         match row.parsed() {
             Response::Done { tag, status, .. } if tag == &command => {
-                return if *status == Status::Ok {
-                    Ok(current.next_uid)
-                } else {
-                    Err(Error("imap-rejected"))
-                };
+                if *status != Status::Ok {
+                    return Err(Error("imap-rejected"));
+                }
+                if listed.len() != boundary.exists as usize {
+                    return Err(Error("reconciliation-incomplete"));
+                }
+                return Ok(current.next_uid);
             }
             Response::Data {
                 status: Status::Bye,
                 ..
             } => return Err(Error("network")),
             Response::Fetch(_, attrs) => {
-                if let Some((uid, received, seen)) = history_entry(attrs, boundary.next_uid)? {
+                // Unsolicited flag updates do not enumerate the requested metadata.
+                if !attrs
+                    .iter()
+                    .any(|a| matches!(a, AttributeValue::InternalDate(_)))
+                {
+                    continue;
+                }
+                let uid = history_uid(attrs, boundary.next_uid)?;
+                if !listed.insert(uid) || listed.len() > boundary.exists as usize {
+                    return Err(Error("reconciliation-incomplete"));
+                }
+                if let Some((seen, received)) = flags_and_date(attrs)? {
                     visit(uid, received, seen)?;
                 }
             }
@@ -445,16 +467,15 @@ async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     }
 }
 
-fn history_entry(attrs: &[AttributeValue<'_>], next_uid: u32) -> Result<Option<(u32, i64, bool)>> {
-    let uid = attrs
+fn history_uid(attrs: &[AttributeValue<'_>], next_uid: u32) -> Result<u32> {
+    attrs
         .iter()
         .find_map(|attr| match attr {
             AttributeValue::Uid(uid) => Some(*uid),
             _ => None,
         })
         .filter(|&uid| uid > 0 && uid < next_uid)
-        .ok_or(Error("invalid-source-uids"))?;
-    Ok(flags_and_date(attrs)?.map(|(seen, received)| (uid, received, seen)))
+        .ok_or(Error("invalid-source-uids"))
 }
 
 fn flags_and_date(attrs: &[AttributeValue<'_>]) -> Result<Option<(bool, i64)>> {
@@ -1103,7 +1124,7 @@ mod tests {
     async fn history_reads_only_metadata_below_the_original_uid_boundary() {
         let mut examined = selection("EXAMINE", 0);
         examined.1 =
-            b"* 3 EXISTS\r\n* OK [UIDVALIDITY 0] epoch\r\n* OK [UIDNEXT 15] next\r\n".to_vec();
+            b"* 4 EXISTS\r\n* OK [UIDVALIDITY 0] epoch\r\n* OK [UIDNEXT 15] next\r\n".to_vec();
         let (mut s, task) = session(vec![
             login(), examined,
             ("UID FETCH 1:7 (UID FLAGS INTERNALDATE)".into(),
@@ -1112,7 +1133,7 @@ mod tests {
         let boundary = Snapshot {
             epoch: 0,
             next_uid: 8,
-            exists: 2,
+            exists: 3, // Includes the deleted message, not the later delivery.
         };
         let mut selected = Vec::new();
         history_metadata(&mut s, "INBOX", boundary, |uid, received, seen| {
@@ -1139,6 +1160,49 @@ mod tests {
         );
         drop(s);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tagged_success_cannot_seal_a_short_or_repeated_history_list() {
+        let boundary = Snapshot {
+            epoch: 0,
+            next_uid: 8,
+            exists: 2,
+        };
+        for (uids, complete) in [
+            (vec![], false),
+            (vec![6], false),
+            (vec![6, 6], false),
+            (vec![6, 7], true),
+        ] {
+            let mut examined = selection("EXAMINE", 0);
+            examined.1 =
+                b"* 2 EXISTS\r\n* OK [UIDVALIDITY 0] epoch\r\n* OK [UIDNEXT 8] next\r\n".to_vec();
+            let mut reply = String::from("* 1 FETCH (UID 6 FLAGS (\\Seen))\r\n");
+            for (index, uid) in uids.into_iter().enumerate() {
+                reply.push_str(&format!("* {} FETCH (UID {uid} FLAGS () INTERNALDATE \"12-Nov-2026 10:00:00 +0900\")\r\n",index+1));
+            }
+            let (mut s, task) = session(vec![
+                login(),
+                examined,
+                (
+                    "UID FETCH 1:7 (UID FLAGS INTERNALDATE)".into(),
+                    reply.into_bytes(),
+                ),
+            ])
+            .await;
+            let result = history_metadata(&mut s, "INBOX", boundary, |_, _, _| Ok(())).await;
+            assert_eq!(
+                result,
+                if complete {
+                    Ok(8)
+                } else {
+                    Err(Error("reconciliation-incomplete"))
+                }
+            );
+            drop(s);
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]
