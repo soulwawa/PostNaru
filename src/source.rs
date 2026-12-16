@@ -69,6 +69,11 @@ pub trait Source {
         Err(Error("smart-folders-unsupported"))
     }
     async fn snapshot(&mut self, folder: &str) -> Result<Snapshot>;
+    /// Only selectable receiving folders are eligible for discovery and writes.
+    /// Trash receipt checks deliberately use the ordinary read-only snapshot.
+    async fn incoming_snapshot(&mut self, folder: &str) -> Result<Snapshot> {
+        self.snapshot(folder).await
+    }
     async fn unread_count(&mut self, folder: &str) -> Result<usize> {
         let boundary = self.snapshot(folder).await?;
         let mut count = 0;
@@ -156,7 +161,11 @@ pub(crate) async fn connect(
         .login(account, password)
         .await
         .map_err(|(e, _)| match e {
-            async_imap::error::Error::No(_) => Error("authentication"),
+            async_imap::error::Error::No(_) => Error(match host {
+                "imap.gmail.com" => "gmail-authentication",
+                "imap.naver.com" => "naver-authentication",
+                _ => "authentication",
+            }),
             other => imap_error(other),
         })
 }
@@ -305,6 +314,7 @@ async fn select<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     access: Access,
 ) -> Result<Snapshot> {
     let m = if access != Access::Examine {
+        ensure_receiving(s, folder).await?;
         s.select(folder).await
     } else {
         s.examine(folder).await
@@ -323,55 +333,66 @@ async fn select<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     Ok(selected)
 }
 
+fn receiving(attributes: &[NameAttribute<'_>]) -> bool {
+    !attributes.iter().any(|attr| match attr {
+        NameAttribute::NoSelect
+        | NameAttribute::All
+        | NameAttribute::Archive
+        | NameAttribute::Flagged
+        | NameAttribute::Drafts
+        | NameAttribute::Sent
+        | NameAttribute::Trash
+        | NameAttribute::Junk => true,
+        NameAttribute::Extension(name) => ["NonExistent", "Spam", "Important"]
+            .iter()
+            .any(|k| name.trim_start_matches('\\').eq_ignore_ascii_case(k)),
+        _ => false,
+    })
+}
+
+async fn ensure_receiving<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
+    session: &mut Session<S>,
+    folder: &str,
+) -> Result<()> {
+    if folder.eq_ignore_ascii_case("INBOX") {
+        return Ok(());
+    }
+    let mut matched = None;
+    checked_command(session, r#"LIST "" "*""#, |row| {
+        if let Response::MailboxData(MailboxDatum::List(entry)) = row
+            && entry.name.as_ref() == folder
+        {
+            matched = Some(matched.is_none() && receiving(&entry.name_attributes));
+        }
+        Ok(())
+    })
+    .await?;
+    match matched {
+        None => Err(Error("naver-folder-unavailable")),
+        Some(false) => Err(Error("naver-folder-not-receiving")),
+        Some(true) => Ok(()),
+    }
+}
+
 async fn list_smart_folders<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     session: &mut Session<S>,
 ) -> Result<Vec<String>> {
     let known = SMART_FOLDERS.map(mailbox_name);
-    let mut available = Vec::new();
-    let command = session
-        .run_command(r#"LIST "" "*""#)
-        .await
-        .map_err(imap_error)?;
-    loop {
-        let row = session
-            .read_response()
-            .await
-            .map_err(|_| Error("network"))?
-            .ok_or(Error("network"))?;
-        match row.parsed() {
-            Response::Done { tag, status, .. } if tag == &command => {
-                if *status != Status::Ok {
-                    return Err(Error("imap-rejected"));
-                }
-                return Ok(known
-                    .into_iter()
-                    .filter(|name| available.contains(name))
-                    .collect());
-            }
-            Response::Data {
-                status: Status::Bye,
-                ..
-            } => return Err(Error("network")),
-            Response::MailboxData(MailboxDatum::List(entry))
-                if known.iter().any(|wire| wire == entry.name.as_ref())
-                    && !entry.name_attributes.iter().any(|attr| match attr {
-                        NameAttribute::NoSelect
-                        | NameAttribute::All
-                        | NameAttribute::Archive
-                        | NameAttribute::Flagged
-                        | NameAttribute::Drafts
-                        | NameAttribute::Sent
-                        | NameAttribute::Trash
-                        | NameAttribute::Junk => true,
-                        NameAttribute::Extension(name) => name.eq_ignore_ascii_case("NonExistent"),
-                        _ => false,
-                    }) =>
-            {
-                available.push(entry.name.to_string());
-            }
-            _ => (),
+    let mut available = HashSet::new();
+    checked_command(session, r#"LIST "" "*""#, |row| {
+        if let Response::MailboxData(MailboxDatum::List(entry)) = row
+            && known.iter().any(|wire| wire == entry.name.as_ref())
+            && receiving(&entry.name_attributes)
+        {
+            available.insert(entry.name.to_string());
         }
-    }
+        Ok(())
+    })
+    .await?;
+    Ok(known
+        .into_iter()
+        .filter(|name| available.contains(name))
+        .collect())
 }
 
 async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
@@ -384,9 +405,18 @@ async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     if current.next_uid < boundary.next_uid {
         return Err(Error("uidnext-regressed"));
     }
-    if boundary.next_uid <= 1 || current.exists == 0 {
+    if boundary.exists == 0 {
         return Ok(current.next_uid);
     }
+    if boundary.exists >= boundary.next_uid
+        || current.exists < boundary.exists
+        || current.exists - boundary.exists > current.next_uid - boundary.next_uid
+    {
+        return Err(Error("reconciliation-incomplete"));
+    }
+    // Count distinct FETCH results before filtering deleted/read rows. A delivery
+    // above the original boundary changes current.exists, not the requested set.
+    let mut listed = HashSet::new();
     // The high-level FETCH stream ends on both OK and NO. Only a tagged OK seals the list.
     let command = timed(async {
         session
@@ -404,18 +434,31 @@ async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
             .ok_or(Error("network"))?;
         match row.parsed() {
             Response::Done { tag, status, .. } if tag == &command => {
-                return if *status == Status::Ok {
-                    Ok(current.next_uid)
-                } else {
-                    Err(Error("imap-rejected"))
-                };
+                if *status != Status::Ok {
+                    return Err(Error("imap-rejected"));
+                }
+                if listed.len() != boundary.exists as usize {
+                    return Err(Error("reconciliation-incomplete"));
+                }
+                return Ok(current.next_uid);
             }
             Response::Data {
                 status: Status::Bye,
                 ..
             } => return Err(Error("network")),
             Response::Fetch(_, attrs) => {
-                if let Some((uid, received, seen)) = history_entry(attrs, boundary.next_uid)? {
+                // Unsolicited flag updates do not enumerate the requested metadata.
+                if !attrs
+                    .iter()
+                    .any(|a| matches!(a, AttributeValue::InternalDate(_)))
+                {
+                    continue;
+                }
+                let uid = history_uid(attrs, boundary.next_uid)?;
+                if !listed.insert(uid) || listed.len() > boundary.exists as usize {
+                    return Err(Error("reconciliation-incomplete"));
+                }
+                if let Some((seen, received)) = flags_and_date(attrs)? {
                     visit(uid, received, seen)?;
                 }
             }
@@ -424,16 +467,15 @@ async fn history_metadata<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
     }
 }
 
-fn history_entry(attrs: &[AttributeValue<'_>], next_uid: u32) -> Result<Option<(u32, i64, bool)>> {
-    let uid = attrs
+fn history_uid(attrs: &[AttributeValue<'_>], next_uid: u32) -> Result<u32> {
+    attrs
         .iter()
         .find_map(|attr| match attr {
             AttributeValue::Uid(uid) => Some(*uid),
             _ => None,
         })
         .filter(|&uid| uid > 0 && uid < next_uid)
-        .ok_or(Error("invalid-source-uids"))?;
-    Ok(flags_and_date(attrs)?.map(|(seen, received)| (uid, received, seen)))
+        .ok_or(Error("invalid-source-uids"))
 }
 
 fn flags_and_date(attrs: &[AttributeValue<'_>]) -> Result<Option<(bool, i64)>> {
@@ -819,9 +861,18 @@ impl Source for Naver {
         })
         .await
     }
+    async fn incoming_snapshot(&mut self, folder: &str) -> Result<Snapshot> {
+        timed(async {
+            let mut s = self.connect().await?;
+            ensure_receiving(&mut s, folder).await?;
+            snapshot(s.examine(folder).await.map_err(imap_error)?)
+        })
+        .await
+    }
     async fn unread_count(&mut self, folder: &str) -> Result<usize> {
         timed(async {
             let mut session = self.connect().await?;
+            ensure_receiving(&mut session, folder).await?;
             session.examine(folder).await.map_err(imap_error)?;
             Ok(search_uids(&mut session, "UNSEEN UNDELETED", usize::MAX)
                 .await?
@@ -909,23 +960,24 @@ mod tests {
                 .await
                 .unwrap();
             let mut script = script.into_iter().peekable();
-            while let Some((expected, reply)) = script.next() {
+            while let Some((expected, mut reply)) = script.next() {
                 let mut line = String::new();
                 socket.read_line(&mut line).await.unwrap();
                 let (tag, command) = line.trim_end().split_once(' ').unwrap();
                 assert_eq!(command, expected);
-                socket.get_mut().write_all(&reply).await.unwrap();
                 let status = if script.peek().is_some() {
                     Some("OK complete")
                 } else {
                     last_status
                 };
-                let Some(status) = status else { return };
-                socket
-                    .get_mut()
-                    .write_all(format!("{tag} {status}\r\n").as_bytes())
-                    .await
-                    .unwrap();
+                // A client rejecting malformed data can close immediately after the literal.
+                if let Some(status) = status {
+                    reply.extend_from_slice(format!("{tag} {status}\r\n").as_bytes());
+                }
+                socket.get_mut().write_all(&reply).await.unwrap();
+                if status.is_none() {
+                    return;
+                }
             }
             let mut rest = String::new();
             socket.read_line(&mut rest).await.unwrap();
@@ -1005,6 +1057,51 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn explicit_folders_must_be_unique_selectable_receiving_mailboxes() {
+        for (flags, expected) in [
+            ("", Ok(())),
+            (r"\HasNoChildren", Ok(())),
+            (r"\Noselect", Err(Error("naver-folder-not-receiving"))),
+            (r"\Trash", Err(Error("naver-folder-not-receiving"))),
+            (r"\Sent", Err(Error("naver-folder-not-receiving"))),
+            (r"\Junk", Err(Error("naver-folder-not-receiving"))),
+            (r"\Drafts", Err(Error("naver-folder-not-receiving"))),
+            (r"\All", Err(Error("naver-folder-not-receiving"))),
+            (r"\NonExistent", Err(Error("naver-folder-not-receiving"))),
+        ] {
+            let line = format!("* LIST ({flags}) \"/\" \"Personal\"\r\n");
+            let (mut s, task) =
+                session(vec![login(), (r#"LIST "" "*""#.into(), line.into_bytes())]).await;
+            assert_eq!(
+                ensure_receiving(&mut s, "Personal").await,
+                expected,
+                "{flags}"
+            );
+            drop(s);
+            task.await.unwrap();
+        }
+        for (rows, expected) in [
+            (0, "naver-folder-unavailable"),
+            (2, "naver-folder-not-receiving"),
+        ] {
+            let (mut s, task) = session(vec![
+                login(),
+                (
+                    r#"LIST "" "*""#.into(),
+                    b"* LIST () \"/\" Personal\r\n".repeat(rows),
+                ),
+            ])
+            .await;
+            assert_eq!(
+                ensure_receiving(&mut s, "Personal").await,
+                Err(Error(expected))
+            );
+            drop(s);
+            task.await.unwrap();
+        }
+    }
+
+    #[tokio::test]
     async fn smart_folder_list_uses_only_selectable_receiving_folders_and_requires_completion() {
         let list = (r#"LIST "" "*""#.to_string(),
             b"* LIST () \"/\" \"SNS\"\r\n* LIST () \"/\" \"&zK2tbAC3rLDIHA-\"\r\n* LIST (\\Noselect) \"/\" \"&1QS4XLqowVg-\"\r\n* LIST (\\Trash) \"/\" \"&znTTmA-\"\r\n* LIST () \"/\" \"Private\"\r\n* LIST () \"/\" \"Private/SNS\"\r\n".to_vec());
@@ -1027,7 +1124,7 @@ mod tests {
     async fn history_reads_only_metadata_below_the_original_uid_boundary() {
         let mut examined = selection("EXAMINE", 0);
         examined.1 =
-            b"* 3 EXISTS\r\n* OK [UIDVALIDITY 0] epoch\r\n* OK [UIDNEXT 15] next\r\n".to_vec();
+            b"* 4 EXISTS\r\n* OK [UIDVALIDITY 0] epoch\r\n* OK [UIDNEXT 15] next\r\n".to_vec();
         let (mut s, task) = session(vec![
             login(), examined,
             ("UID FETCH 1:7 (UID FLAGS INTERNALDATE)".into(),
@@ -1036,7 +1133,7 @@ mod tests {
         let boundary = Snapshot {
             epoch: 0,
             next_uid: 8,
-            exists: 2,
+            exists: 3, // Includes the deleted message, not the later delivery.
         };
         let mut selected = Vec::new();
         history_metadata(&mut s, "INBOX", boundary, |uid, received, seen| {
@@ -1063,6 +1160,49 @@ mod tests {
         );
         drop(s);
         task.await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn tagged_success_cannot_seal_a_short_or_repeated_history_list() {
+        let boundary = Snapshot {
+            epoch: 0,
+            next_uid: 8,
+            exists: 2,
+        };
+        for (uids, complete) in [
+            (vec![], false),
+            (vec![6], false),
+            (vec![6, 6], false),
+            (vec![6, 7], true),
+        ] {
+            let mut examined = selection("EXAMINE", 0);
+            examined.1 =
+                b"* 2 EXISTS\r\n* OK [UIDVALIDITY 0] epoch\r\n* OK [UIDNEXT 8] next\r\n".to_vec();
+            let mut reply = String::from("* 1 FETCH (UID 6 FLAGS (\\Seen))\r\n");
+            for (index, uid) in uids.into_iter().enumerate() {
+                reply.push_str(&format!("* {} FETCH (UID {uid} FLAGS () INTERNALDATE \"12-Nov-2026 10:00:00 +0900\")\r\n",index+1));
+            }
+            let (mut s, task) = session(vec![
+                login(),
+                examined,
+                (
+                    "UID FETCH 1:7 (UID FLAGS INTERNALDATE)".into(),
+                    reply.into_bytes(),
+                ),
+            ])
+            .await;
+            let result = history_metadata(&mut s, "INBOX", boundary, |_, _, _| Ok(())).await;
+            assert_eq!(
+                result,
+                if complete {
+                    Ok(8)
+                } else {
+                    Err(Error("reconciliation-incomplete"))
+                }
+            );
+            drop(s);
+            task.await.unwrap();
+        }
     }
 
     #[tokio::test]

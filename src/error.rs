@@ -58,6 +58,38 @@ impl Error {
             "monitor-stopped" => {
                 "연동이 중지되었습니다. ./scripts/start.sh 로 이어서 시작할 수 있습니다."
             }
+            "gmail-authentication" => {
+                "Gmail에 로그인하지 못했습니다. .env에서 GMAIL_EMAIL과 GMAIL_APP_PASSWORD를 확인하세요. Google에서 발급한 앱 비밀번호로 로그인해야 합니다."
+            }
+            "naver-authentication" => {
+                "네이버 메일에 로그인하지 못했습니다. 네이버 메일의 IMAP 사용 설정과 .env의 NAVER_EMAIL, NAVER_APP_PASSWORD를 확인하세요."
+            }
+            "gmail-email-missing" => ".env에 Gmail 주소(GMAIL_EMAIL)를 입력하세요.",
+            "naver-email-missing" => ".env에 네이버 주소(NAVER_EMAIL)를 입력하세요.",
+            "gmail-app-password-missing" | "gmail-app-password-invalid" => {
+                ".env의 GMAIL_APP_PASSWORD에 Google 앱 비밀번호 16자리를 입력하세요. 네 글자마다 있는 공백은 그대로 두셔도 됩니다."
+            }
+            "naver-app-password-missing" => {
+                ".env의 NAVER_APP_PASSWORD에 네이버 앱 비밀번호를 입력하세요."
+            }
+            "naver-extra-folders-invalid" => {
+                ".env의 NAVER_EXTRA_FOLDERS에 개인 메일함 이름을 JSON 배열로 입력하세요."
+            }
+            "naver-folder-not-receiving" => {
+                "네이버의 개인 메일함 목록을 확인하세요. 휴지통, 스팸함, 보낸메일함 등 특수 메일함은 연동할 수 없습니다."
+            }
+            "naver-folder-unavailable" => {
+                "네이버에서 선택한 메일함을 찾을 수 없습니다. 메일함 이름과 IMAP 공개 설정을 확인하세요."
+            }
+            "gmail-imap-special-folders-missing" => {
+                "Gmail 전체보관함, 스팸함, 휴지통 중 확인할 수 없는 메일함이 있습니다. Gmail 설정에서 각 라벨의 IMAP 표시를 확인하세요."
+            }
+            "config-invalid" => {
+                "계정 주소와 설정 형식을 확인하세요. 네이버 주소는 @naver.com까지 입력하세요."
+            }
+            "initial-import-invalid" => {
+                ".env의 INITIAL_IMPORT 값을 확인하세요. 새 메일부터 받으려면 값을 비워 두세요."
+            }
             "authentication" => {
                 "메일 계정에 로그인하지 못했습니다. 계정 주소와 인증 정보를 확인해 주세요."
             }
@@ -66,7 +98,7 @@ impl Error {
             }
             "capacity" => "Gmail 저장 공간이 가득 찼습니다. 여유 공간을 확보해 주세요.",
             "rate-limit" => "메일 서버의 요청 한도에 도달했습니다.",
-            "network" => "메일 서버에 연결하지 못했습니다.",
+            "network" => "메일 서버에 연결하지 못했습니다. 인터넷 연결을 확인하세요.",
             "network-timeout" => "메일 서버가 제한 시간 안에 응답하지 않았습니다.",
             "provider-transient" => "메일 서버에서 일시적인 오류가 발생했습니다.",
             "tls" => "메일 서버와 보안 연결을 맺지 못했습니다.",
@@ -106,7 +138,16 @@ impl Error {
                 "네이버 원본을 확인하다 시간이 초과됐습니다. 변경 요청을 보내기 전이어서 자동으로 다시 시도합니다."
             }
             "naver-trash-unavailable" => {
-                "네이버의 휴지통 또는 안전한 메일 이동 기능을 확인하지 못했습니다."
+                "네이버에서 휴지통이나 메일 이동 기능을 사용할 수 없습니다."
+            }
+            "seen-not-permanent" => {
+                "네이버가 이 메일함에 읽음 상태를 저장할 수 없다고 응답했습니다."
+            }
+            "reconciliation-incomplete" => {
+                "메일 목록을 끝까지 확인하지 못했습니다. 잠시 뒤 다시 시도해 주세요."
+            }
+            "initial-list-incomplete" => {
+                "네이버 메일 목록을 모두 확인하지 못해 이번 설정을 저장하지 않았습니다. 잠시 뒤 다시 시작해 주세요."
             }
             "naver-trash-timeout" | "trash-write-uncertain" => {
                 "네이버에서 휴지통 처리 결과를 확인하지 못했습니다. 원본 상태를 확인해 주세요."
@@ -138,9 +179,13 @@ impl Error {
             "copy-label-outside-inbox" => {
                 "Gmail 받은편지함에서 메일이 이동했습니다. 다음 확인에서 전체보관함을 조회합니다."
             }
-            "uidvalidity-changed" | "uidnext-regressed" | "source-uid-reused" => {
-                "네이버 메일함의 메일 번호가 바뀌어 기존 기록과 대조할 수 없습니다."
+            "uidnext-regressed" => {
+                "최근 메일이 어디로 이동했는지 확인할 수 없어 이 메일함의 연동을 멈췄습니다. 네이버 휴지통을 비우거나 연동 이력을 지우지 마세요."
             }
+            "uidvalidity-changed" | "source-uid-reused" => {
+                "네이버 메일 번호가 바뀌거나 재사용되어 이 메일함의 연동을 멈췄습니다. 연동 이력을 보존하고 메일함 복원 여부를 확인하세요."
+            }
+            "imap-missing-date" => "네이버에서 메일을 받은 시각을 확인할 수 없습니다.",
             "source-missing" => "네이버 메일함에서 원본 메일을 찾을 수 없습니다.",
             "source-content-changed" => "네이버 원본 메일이 이전에 확인한 기록과 다릅니다.",
             _ => return None,
@@ -149,7 +194,12 @@ impl Error {
     pub fn blocks_account(self) -> bool {
         matches!(
             self.0,
-            "authentication" | "permission" | "rate-limit" | "capacity"
+            "authentication"
+                | "gmail-authentication"
+                | "naver-authentication"
+                | "permission"
+                | "rate-limit"
+                | "capacity"
         )
     }
     pub fn fatal(self) -> bool {
@@ -159,7 +209,7 @@ impl Error {
         )
     }
     pub fn delay(self, attempts: u32) -> i64 {
-        if matches!(self.0, "authentication" | "permission" | "capacity") {
+        if self.blocks_account() && self.0 != "rate-limit" {
             3600
         } else {
             (30_i64 * 2_i64.pow(attempts.min(7))).min(3600)

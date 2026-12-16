@@ -5,11 +5,11 @@
 네이버와 Gmail의 주소·앱 비밀번호는 저장소 루트의 `.env`에 넣습니다. 이 파일을 수정한 뒤 새로 실행하는 컨테이너부터 변경값이 적용됩니다. 기본 설정은 이미지에 포함되며 상태는 Compose 프로젝트의 `state` 볼륨에 저장합니다. [클론 후 설정](../README.md#클론-후-설정하기)
 
 ```sh
-docker compose run --build --rm bridge check-config
+./scripts/check-platform.sh && docker compose run --build --rm bridge check-config
 docker compose run --rm bridge check
 ```
 
-위 명령은 필요할 때 개별적으로 실행하는 검사입니다. `check-config`는 두 주소와 앱 비밀번호 형식을 로컬에서 검사합니다. `check`는 두 메일 서버에 로그인한 뒤 대상 네이버 메일함별로 안 읽은 통수와 설정 기본값으로 처음 가져올 통수를 표시합니다. 본문을 열거나 메일·라벨·상태 DB를 쓰지 않습니다. 메일함이 크면 플래그와 수신 시각 조회에 시간이 걸릴 수 있습니다.
+위 명령은 필요할 때 개별적으로 실행하는 검사입니다. `check-config`는 두 주소와 앱 비밀번호 형식을 로컬에서 검사합니다. `check`는 두 메일 서버에 로그인한 뒤 대상 네이버 메일함별로 안 읽은 통수와 설정 기본값으로 처음 가져올 통수를 표시합니다. 본문을 열거나 메일·라벨·상태 DB를 쓰지 않습니다. 기본 범위에서는 `EXAMINE`으로 시작점을 확인하고 `UID SEARCH UNSEEN UNDELETED`로 안 읽은 통수를 셉니다. 과거 메일을 가져오는 범위에서만 각 메일의 읽음 상태와 수신 시각을 조회합니다.
 
 `docker compose run --rm -T bridge check`는 JSON을 출력합니다. `unread_total`은 안 읽은 통수, `initial_total`은 새 설치의 최초 가져오기 대상 통수, `zero_uidvalidity_folders`는 UIDVALIDITY 0을 반환한 메일함 수입니다. 미리보기는 검사 시점의 네이버 상태를 기준으로 합니다. 이미 운영 중인 설치의 대기열은 `status`로 확인합니다.
 
@@ -19,7 +19,7 @@ UIDVALIDITY 0은 허용하되, 실행 시 UIDNEXT 관측 최댓값과 각 메시
 
 실제 복사 시험은 비어 있는 전용 폴더와 별도 상태 볼륨을 사용합니다. 운영 INBOX로 바로 실행하면 그사이 도착한 다른 새 메일도 복사될 수 있습니다. [제한 시험 명령과 정리 순서](gmail-imap-test.md)
 
-`./scripts/start.sh`는 첫 실행에서 두 계정의 연결을 검사하고, 선택한 메일함과 범위로 예상 통수를 계산합니다. 이때 서버에는 읽기 전용으로 접근합니다. 마지막 화면에서 **이 설정으로 시작**을 선택하고 Enter를 누르면 각 폴더의 UIDNEXT와 대상 메일의 UID·서버 수신 시각을 저장하고 서비스를 시작합니다. `activate`를 단독으로 호출하는 제한 시험은 설정 파일의 메일함과 `INITIAL_IMPORT` 값을 사용합니다. [선택 가능한 범위](../README.md#처음에-과거-메일도-가져오기)
+`./scripts/start.sh`는 첫 실행에서 두 계정의 연결을 검사하고, 선택한 메일함과 범위로 예상 통수를 계산합니다. 이때 서버에는 읽기 전용으로 접근합니다. 마지막 화면에서 **이 설정으로 시작**을 선택하고 Enter를 누르면 각 폴더의 UIDNEXT와 대상 메일의 UID·서버 수신 시각을 저장하고 서비스를 시작합니다. 빈 볼륨에 `activate`만 실행하면 `onboarding-confirmation-required`로 중단합니다. 시험용 `activate --interactive`도 반드시 사람이 마지막 화면에서 시작을 확정해야 합니다. `--if-needed`는 이미 활성화된 볼륨만 확인 없이 재개할 수 있습니다. [선택 가능한 범위](../README.md#처음에-과거-메일도-가져오기)
 
 활성화가 끝난 뒤 재시작하면 저장한 목록에서 이어갑니다. 새로 발견한 메일은 대기 중인 과거 메일보다 먼저 처리합니다. `add-folder`는 새 폴더를 추가한 시점 이후의 메일부터 받습니다. 첫 활성화 도중 연결이 끊겨 폴더와 작업이 모두 롤백됐다면 같은 볼륨에서 `./scripts/start.sh`를 다시 실행하세요. 이때는 성공한 활성화의 시각이 기준이 됩니다. 기존에 일부 폴더가 저장된 불완전 상태나 손상된 상태는 보존하고 원인을 확인하세요.
 
@@ -52,7 +52,7 @@ docker compose exec bridge postnaru health
 docker compose stop bridge
 ```
 
-진행 화면의 **전체**는 선택한 네이버 메일함에서 추적한 메일 수입니다. **연동 완료**, **재확인 필요**, **건너뛴 메일**, **처리 대기**에는 1통 이상인 항목만 표시합니다. 알림을 닫은 뒤 **표시 중**은 화면에 남은 항목의 합계입니다.
+진행 화면의 **전체**는 선택한 네이버 메일함에서 추적한 메일 수입니다. **연동 완료**, **자동 재확인**, **건너뛴 메일**, **처리 대기**에는 1통 이상인 항목만 표시합니다. 알림을 닫은 뒤 **표시 중**은 화면에 남은 항목의 합계입니다.
 
 Gmail 스팸함·휴지통 때문에 건너뛴 메일은 진행 화면에서 한 통씩 조회합니다. **제목**, **Gmail**, **네이버** 행은 각각 메일 제목과 조회 시점의 위치입니다. 네이버에서는 원래 메일함과 휴지통을 확인합니다. 다른 폴더로 옮겼거나 삭제한 메일처럼 현재 위치를 확인할 수 없는 경우에는 해당 계정에 **위치 확인 안 됨**이 표시됩니다. `←`·`→`로 다른 메일을 보고, `Enter`로 상세를 열면 위치를 다시 확인합니다. 조회는 읽음 상태에 영향을 주지 않으며 제목은 터미널에만 표시합니다.
 
@@ -68,7 +68,15 @@ Gmail 스팸함·휴지통 때문에 건너뛴 메일은 진행 화면에서 한
 
 `docker compose logs bridge`에는 시간 순서대로 처리 결과가 남습니다. **이번에 마치지 못한 확인**은 방금 끝내지 못한 작업이고, **동기화 기록에 남은 확인 항목**에는 이전 실행에서 남은 메일이나 읽음 반영 문제도 들어갑니다.
 
-`status.running`/`health --liveness`는 OS 잠금 소유를 확인합니다. `last_success`는 최근 정상 주기, `last_cycle`은 최근 주기 시작 시각입니다. Docker는 실행 중인 서비스에서 최근 동기화가 성공했거나, Gmail 계정을 확인한 뒤 최근 60초 안에 메일 처리 신호가 들어오면 정상으로 표시합니다. 따라서 첫 동기화가 오래 걸려도 진행 상황을 확인할 수 있습니다. 저장된 처리 오류가 있으면 계속 장애로 표시합니다. 마지막 성공이 오래됐고 작업 신호도 끊겼다면 `./scripts/start.sh`에서 마지막 작업을 확인하세요. Gmail 스팸함·휴지통에서 같은 메일 ID를 찾으면 해당 네이버 메일은 자동 가져오기에서 제외됩니다. Gmail 휴지통 메일은 온보딩에서 별도로 승인한 경우 선택한 동작을 적용합니다. 이 사유만 남으면 주기는 성공입니다. 계정 오류, 그 밖의 미해결 건, 읽음 반영 결과 불확실 등은 상태 점검에 계속 표시됩니다. `last_*` 값은 Unix 초이고 `copies`, `events`, `issues`, `blocked_folders`는 처리 상태를 나타냅니다.
+### Docker 상태 읽기
+
+`health --liveness`와 `status.running`은 연동 프로세스가 실행 잠금을 갖고 있는지 확인합니다. `health`는 실제 동기화 진행 상황도 확인합니다.
+
+- **메일 한 통을 건너뛴 경우** 크기 초과나 원문 불일치 때문에 그 메일만 처리할 수 없어도 다른 메일을 정상적으로 확인했다면 `health`는 성공합니다. `status`와 진행 화면에는 건너뛴 이유가 남습니다. `once`는 확인할 문제가 남으면 계속 종료 코드 1을 반환합니다.
+- **점검이 필요한 경우** 계정 오류, 메일함 조회 실패, 전송이나 네이버 변경 결과를 확인하지 못한 경우 등에는 `health`가 실패합니다. 연동 중 작업 신호가 60초 이상 끊겨도 실패합니다. Docker의 `unhealthy` 표시는 컨테이너에 설정된 연속 실패 횟수와 검사 간격을 따릅니다.
+- **정상 대기 중**에는 최근 동기화에 성공한 기록을 확인합니다. 첫 동기화가 길어져도 Gmail 계정을 확인한 뒤 작업 신호가 계속 오면 정상입니다.
+
+`last_success`는 메일함 확인을 정상적으로 마친 최근 시각이고 `last_cycle`은 최근 확인을 시작한 시각입니다. 두 값은 Unix 초입니다. `copies`, `events`, `issues`, `blocked_folders`에서 개별 메일과 메일함의 상태를 확인할 수 있습니다. 오류가 나더라도 연동 이력이 담긴 볼륨을 삭제하지 마세요.
 
 잠금은 같은 상태 디렉터리를 공유하는 실행을 막습니다. 계정 쌍마다 하나의 운영 상태를 사용하며, DB 복제본을 다른 경로에 두고 동시에 실행하지 않습니다. 전용 시험 상태는 운영 전 별도로 종료합니다.
 
@@ -78,16 +86,75 @@ SIGTERM/SIGINT는 현재 대기를 취소하고 종료합니다. 진행 중 원�
 
 ## 백업, 복원, 업데이트
 
-운영 서비스와 같은 상태를 쓰는 일회성 명령을 모두 중지한 뒤, 볼륨을 통째로 백업합니다. SQLite DB와 WAL, 계정 결합 정보가 같은 정지 시점에 보존됩니다. 보관 파일에는 메일 식별 정보가 포함됩니다.
+아래 명령은 기본 Compose 구성에서 사용합니다. 실행 중인 설치의 중지, 업데이트, 연동 재개는 사용자가 해당 작업을 요청했을 때만 진행하세요. 작업 전에 운영 폴더와 Compose 프로젝트 이름을 확인하세요. 같은 Docker 엔진에서 다른 폴더도 같은 볼륨을 쓸 수 있습니다.
+
+### 연동 이력 백업
+
+첫 명령 묶음은 서비스를 중지하고 다른 컨테이너가 볼륨을 쓰고 있으면 중단합니다. 백업에는 SQLite, 계정 연결 정보, 메일 식별자가 들어 있습니다. 계정 비밀번호가 있는 `.env`는 따로 보관하세요.
 
 ```sh
-docker compose stop bridge
-umask 077
-mkdir -p backups
-docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/state-$(date +%Y%m%d-%H%M%S).tar"
+(
+  set -eu
+  umask 077
+  volume="${COMPOSE_PROJECT_NAME:-postnaru}_state"
+  docker volume inspect "$volume" >/dev/null
+  docker compose --profile live stop bridge
+  users=$(docker ps -q --filter "volume=$volume")
+  test -z "$users" || { echo '다른 컨테이너가 연동 이력을 사용 중입니다.' >&2; exit 1; }
+  mkdir -p backups
+  archive="backups/state-$(date +%Y%m%d-%H%M%S)-$$.tar"
+  docker compose run --no-deps --rm -T --entrypoint tar bridge -C /state -cf - . > "$archive.part"
+  tar -tf "$archive.part" | grep -Fx './identity' >/dev/null
+  tar -tf "$archive.part" | grep -Fx './postnaru.db' >/dev/null
+  mv "$archive.part" "$archive"
+  echo "$archive"
+)
 ```
 
-복원할 때는 원래 볼륨을 보존하고 같은 계정·전송 방식의 **새 빈 볼륨**에 최신 정지 시점 백업을 풉니다. 그 볼륨에서 `status`로 계정 결합을 확인한 후 재개합니다. 예전 백업 뒤 Gmail에 새 쓰기가 있었다면 먼저 기록을 대조해야 합니다. 과거 시점으로 되돌리면 복사가 중복될 수 있습니다. 프로그램의 `backup --output`도 쓰기 가능한 새 경로에 SQLite 백업과 identity를 함께 생성합니다.
+완료되면 백업 파일 경로가 출력됩니다. 오류가 나면 중지된 상태로 원인을 확인하세요. `.part`는 복원에 사용하지 마세요.
+
+### 같은 이력으로 업데이트
+
+위에서 백업이 완료된 뒤, 적용하려는 버전의 소스와 기존 `.env`가 있는 폴더에서 실행하세요. 다음 명령은 이미 활성화한 설치를 다시 시작합니다. 첫 설치라면 [처음 시작하는 방법](../README.md#클론-후-설정하기)을 따르세요.
+
+```sh
+(
+  set -eu
+  ./scripts/check-platform.sh
+  docker compose --profile live build bridge
+  docker compose run --rm --no-deps -T bridge check-config
+  docker compose run --rm --no-deps -T bridge status
+  POSTNARU_RESTART=unless-stopped docker compose --profile live up -d --no-build bridge
+  docker compose --profile live ps bridge
+)
+```
+
+첫 주기가 끝난 뒤 `docker compose exec bridge postnaru health`와 `docker compose exec bridge postnaru status`로 새 동기화가 성공했는지 확인하세요. 시작 직후에는 첫 확인까지 시간이 걸립니다.
+
+### 원래 볼륨을 보존하며 복원
+
+복원은 백업 시점 이후 양쪽 메일함의 작업을 대조한 뒤 진행하세요. 오래된 이력으로 연동하면 이미 가져온 메일을 다시 전달할 수 있습니다. 원래 서비스는 중지해 두고, 신뢰하는 본인 백업 파일의 실제 경로를 첫 줄에 넣으세요. 새 프로젝트의 빈 볼륨에서 복원과 계정 일치 여부만 확인합니다.
+
+```sh
+archive='backups/백업파일명.tar'
+restore="postnaru-restore-$(date +%Y%m%d-%H%M%S)-$$"
+(
+  set -eu
+  test -s "$archive"
+  if docker volume inspect "${restore}_state" >/dev/null 2>&1; then exit 1; fi
+  docker compose -p "$restore" run --rm --no-deps -T --entrypoint tar bridge -C /state -xf - < "$archive"
+  docker compose -p "$restore" run --rm --no-deps -T bridge status
+  echo "복원한 프로젝트 이름 $restore"
+)
+```
+
+`status`가 성공하고 이력이 맞는지 확인하세요. 복원한 이력으로 운영하기로 결정했다면 원래 설치가 계속 중지되어 있는지 확인하고, 같은 터미널에서 `export COMPOSE_PROJECT_NAME="$restore"` 후 `./scripts/start.sh`를 실행하세요. 이후 새 터미널에서도 위에서 출력한 이름을 `COMPOSE_PROJECT_NAME`에 지정해야 같은 이력을 사용합니다. 두 설치를 동시에 켜지 마세요.
+
+### 컨테이너 제거
+
+현재 프로젝트에서 `docker compose --profile live down`을 실행하면 컨테이너와 프로젝트 네트워크를 제거하고 이력은 보존합니다. 다시 운영할 때는 `./scripts/start.sh`를 실행하세요. 이력도 영구 삭제하기로 명시적으로 결정한 경우에만 프로젝트 이름과 백업을 확인한 뒤 `docker compose --profile live down -v`를 사용하세요. 양쪽 메일함과 로컬 `.env`는 그대로 남습니다.
+
+### 기존 설정과 이력 유지
 
 온보딩에서 정한 Gmail 라벨은 같은 상태 볼륨에 저장합니다. 업그레이드 전 이미 활성화한 볼륨은 첫 실행 시 이전 라벨 설정을 한 번 이관합니다. 구형 계정 결합 형식에서 별도 이름을 썼다면 개인 TOML의 `gmail_label`에 당시 이름이 있어야 합니다. 전송 결과 확인 중인 메일은 각 작업에 기록된 원래 라벨로 대조합니다.
 
@@ -95,13 +162,15 @@ docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/
 
 일반 재시작은 이전 전송 표식과 원문이 일치하는 메일을 먼저 복구합니다. 최초 범위의 과거 메일을 IMAP으로 처리할 때는 날짜 제한 없이 Gmail 원본도 찾습니다. 전체보관함에서 원문이 일치하는 한 통을 찾으면 해당 Gmail ID와 읽음 상태를 저장하고 선택한 라벨을 붙입니다. 중지된 기존 설치도 같은 볼륨에서 `./scripts/start.sh`를 실행하면 미확정 건과 대기 건을 이 방식으로 처리합니다.
 
-이미 전송 결과가 불확실한 메일은 일반 재시작에서 조회만으로 대상을 확정할 수 있으면 연결합니다. 재설정에서 **미확정 N통 포함**을 확인하고 시작한 건은 모든 Gmail 조회가 성공한 뒤에도 메일을 찾지 못하면 네이버 원문과 수신 시각을 검증하고 한 번 다시 전송합니다. 검색에 실패하면 재전송하지 않습니다. 여러 후보가 있거나 원문이 다를 때도 새 메일을 보내지 않습니다. `once` 명령과 터미널 없이 직접 실행한 `run` 명령의 JSON 요약에서 `linked`는 기존 원본과 연결한 통수, `copied`는 새로 복사한 통수, `recovered`는 이전 전송 표식으로 복구한 통수입니다. Docker 서비스는 `run --human`으로 시작해 한국어로 표시합니다.
+이미 전송 결과가 불확실한 메일은 일반 재시작에서 조회만으로 대상을 확정할 수 있으면 연결합니다. 재설정에서 **Gmail 도착 확인이 남은 N통 포함**을 확인하고 시작한 건은 모든 Gmail 조회가 성공한 뒤에도 메일을 찾지 못하면 네이버 원문과 수신 시각을 검증하고 한 번 다시 전송합니다. 검색에 실패하면 재전송하지 않습니다. 여러 후보가 있거나 원문이 다를 때도 새 메일을 보내지 않습니다. `once` 명령과 터미널 없이 직접 실행한 `run` 명령의 JSON 요약에서 `linked`는 기존 원본과 연결한 통수, `copied`는 새로 복사한 통수, `recovered`는 이전 전송 표식으로 복구한 통수입니다. Docker 서비스는 `run --human`으로 시작해 한국어로 표시합니다.
 
 이전 버전에서 호스트 `./state`에 실제 이력이 있다면 새 Compose가 이를 자동으로 가져오지 않습니다. 이전 서비스를 중지하고 원본을 보존한 상태에서 같은 방식의 계정에 맞는 상태를 복원해야 합니다. 기존 Gmail API 이력과 새 IMAP 이력은 분리합니다. 비어 있지 않은 이전 설치에서 이력을 복구하는 용도로 `activate`를 실행하지 마세요.
 
-업데이트 순서는 정지, 백업, 이미지 빌드, `check-config`와 `status` 확인, 재시작입니다. `docker compose --profile live down`은 서비스 컨테이너를 제거하고 상태 볼륨을 보존합니다. 여기에 `-v`를 추가하면 볼륨 속 동기화 이력까지 삭제됩니다.
-
 운영 이미지 이름은 `postnaru:local`입니다. 개발·검증에는 `./scripts/verify.sh`와 `./scripts/container-test.sh`를 사용하세요. 첫 명령은 빌드 캐시만 쓰고 두 번째 명령은 자기 시험 이미지를 종료 시 정리합니다. 업데이트 도중 이전 이미지가 필요하면 빌드 전에 `docker image tag postnaru:local postnaru:rollback`으로 한 자리만 사용하세요. 새 컨테이너가 기존 이력에서 첫 동기화를 마치면 `./scripts/clean-images.sh`로 업데이트를 마칩니다. 이 명령은 예전에 쓰던 날짜별 작업 태그와 복구용 태그를 정리합니다. 실행 중이거나 중지된 컨테이너가 참조하는 이미지, 사용자 지정 태그, 볼륨은 보존합니다. 복구용 `postnaru:rollback`은 현재 운영 서비스가 새 이미지로 실행 중이고 Docker 상태가 `healthy`일 때만 정리합니다. `docker image ls --filter 'reference=postnaru:*'`에서 남은 태그를 확인할 수 있습니다.
+
+## 기존 Gmail API 설치의 인증
+
+앱 비밀번호를 쓰는 기본 설치에서는 `authorize`를 실행할 필요가 없습니다. 기존 Gmail API 설치에서 다시 인증해야 한다면 브라우저가 있는 컴퓨터에서 `postnaru authorize`를 직접 실행하세요. 인증 응답은 `127.0.0.1`에서만 받습니다. 컨테이너 안에서 실행하면 호스트의 브라우저가 일반적인 Docker 포트 전달로는 연결할 수 없습니다.
 
 ## 이전 Google Cloud 프로젝트 정리
 
@@ -113,8 +182,24 @@ docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/
 
 ## 장애 대응
 
+### 네이버에서 최신 메일을 이동한 뒤 새 메일이 오지 않을 때
+
+네이버가 최신 메일을 옮긴 뒤에 다음 메일 번호를 낮춰서 알려 주는 경우가 있습니다. v0.1.0에서는 첫 연동 이전의 메일만 남거나 사용자가 직접 이동했을 때 해당 메일함이 계속 멈출 수 있습니다.
+
+1. 서비스가 실행 중이면 `./scripts/start.sh`로 진행 화면을 엽니다. **연동 멈춤** 아래에 메일함 이름과 다른 메일함의 진행 여부가 나옵니다. `Enter`로 멈춘 메일함별 안내와 진단 코드를 확인하세요. `docker compose exec bridge postnaru status`로 `blocked_folders`가 1 이상인지 확인하세요. 서비스가 중지되어 있으면 `docker compose run --rm --no-deps -T bridge status`를 사용하세요.
+2. 네이버 휴지통을 비우거나 연동 볼륨을 지우지 마세요. 이전 버전을 사용 중이면 [백업 후 업데이트](#백업-복원-업데이트) 절차를 따르세요.
+3. 수정판에서는 다음 확인 때 이동한 메일의 원문과 받은 시각을 대조합니다. 같은 메일이라는 근거가 충분하면 연동을 이어갑니다. 앞선 메일을 Gmail에서 영구 삭제했어도 네이버 원본을 확인할 수 있으면 재개할 수 있습니다. Gmail에서 삭제한 메일은 다시 가져오지 않습니다. 이 확인 과정에서 메일을 다시 옮기거나 읽음으로 표시하지 않습니다.
+4. 영구 삭제, 원문 불일치, 번호 재사용 등으로 확인할 수 없으면 해당 메일함의 연동은 멈춘 상태로 남습니다. 직접 이동한 메일이 휴지통에서 새 번호를 받은 경우도 여기에 해당합니다. 다른 메일함은 계속 처리합니다. 지원을 요청할 때는 버전과 오류 코드만 공유하세요.
+
+예를 들어 네이버에서 최신 메일 한 통을 휴지통으로 이동한 뒤 연동이 잠시 멈췄다고 가정해 보겠습니다. 그동안 Gmail에서 다른 메일을 읽으면 **네이버 읽음 반영 대기**에 표시됩니다. 연동이 재개되면 그 메일이 Gmail에서 여전히 읽음 상태이고 네이버 원본도 일치할 때 읽음을 반영합니다. **네이버도 휴지통**을 선택한 경우에도 Gmail에서 휴지통에 넣었다가 복원한 메일은 네이버에서 옮기지 않습니다.
+
+### 상태와 오류별 대응
+
 | 상태/오류 | 행동 |
 |---|---|
+| `gmail-authentication` | .env의 GMAIL_EMAIL과 Google 앱 비밀번호 확인 |
+| `naver-authentication` | 네이버 IMAP 사용 여부와 .env의 NAVER_EMAIL, 네이버 앱 비밀번호 확인 |
+| `naver-folder-not-receiving`, `naver-folder-unavailable` | NAVER_EXTRA_FOLDERS에는 IMAP에서 사용할 수 있는 개인 수신 메일함만 지정하세요. 특수 메일함과 선택할 수 없는 폴더를 제외하세요. |
 | `authentication`, `permission` | 대상 계정의 IMAP 허용 여부와 앱 비밀번호를 확인. 변경한 뒤 새 컨테이너로 실행 |
 | `gmail-label-invalid` | 기본 IMAP 방식은 영문·숫자·하이픈·밑줄로 된 사용자 라벨을 사용. 온보딩에서 **라벨 끄기**를 선택하거나 중지 후 `label --off`를 실행 |
 | `account-or-transport-changed`, `account-or-label-changed` | 상태 볼륨을 만들 때 사용한 계정 쌍과 전송 방식을 확인. 예전 형식의 볼륨은 당시 라벨 이름도 확인 |
@@ -128,15 +213,19 @@ docker compose run --rm -T --entrypoint tar bridge -C /state -cf - . > "backups/
 | `existing-original-mismatch`, `existing-multiple-matches`, `existing-already-linked`, `existing-mail-in-spam-or-trash` | 같은 Message-ID의 후보가 원본과 다르거나 여러 통이거나, 이미 다른 네이버 원본과 연결됐거나 스팸함·휴지통에 있습니다. 자동 처리에서 제외된 건은 다시 시도하지 않습니다. |
 | `retry_requested` | 확정한 안 읽은 범위에 포함된 미확정 메일. 완전한 Gmail 조회에서 찾지 못한 경우 한 번만 다시 전송합니다. |
 | 네이버 읽음 반영 대기 / 휴지통 이동 대기 (`pending`) | 아직 변경 요청을 보내지 않았습니다. 연결이 복구되면 같은 Gmail 메일의 현재 상태와 네이버 원본을 대조해 자동으로 시도합니다. |
+| `mapping-unavailable` | 메일을 연결한 기록을 확인하지 못해 변경을 보류했습니다. 이전 버전에서 이 상태로 남은 읽음·이동 작업은 자동 실행하지 않습니다. 현재 연동 대상에 이런 작업이 남아 있으면 `health`가 실패합니다. Gmail과 네이버에서 해당 메일의 읽음 상태와 위치를 확인하세요. |
 | 네이버 반영 확인 필요 (`held` 또는 `uncertain`) | 휴지통 이동 결과는 자동 조회하거나 진행 화면에서 `R`로 확인합니다. 읽음 반영 결과가 불확실하면 네이버에서 해당 메일의 읽음 상태를 확인하세요. |
-| `uidvalidity-changed`, `uidnext-regressed` / blocked folder | 0을 포함한 UIDVALIDITY 변경 또는 UIDNEXT가 저장된 관측 최댓값보다 후퇴함. 해당 폴더를 동결하고 UID 재추정·Message-ID 매칭으로 해제하지 않음 |
+| `uidnext-regressed` | 최근 메일 번호가 작아졌습니다. 위의 안내대로 휴지통과 이력을 보존하세요. |
+| `uidvalidity-changed`, `source-uid-reused` | 메일함 식별 값이 바뀌었거나 이전 메일 번호가 재사용되어 해당 메일함을 중지했습니다. 이력을 지우거나 임의로 차단을 해제하지 마세요. |
 | `trash-preview-changed`, `trash-no-longer-eligible` | 미리보기 이후 복원·상태 변경 등으로 대상에서 빠졌습니다. 필요한 경우 설정에서 다시 미리보세요. |
-| `naver-trash-unavailable`, `trash-write-uncertain` | 이동 기능·대상 폴더 또는 네이버 쓰기 결과를 확인할 수 없습니다. 자동 재전송을 멈추므로 해당 원본의 위치와 읽음 상태를 확인하세요. |
+| `initial-list-incomplete` | 처음 가져올 메일 목록이 불완전해 이번 설정을 저장하지 않았습니다. 잠시 뒤 설정을 다시 시작하세요. |
+| `seen-not-permanent`, `naver-trash-unavailable` | 네이버가 읽음 저장을 허용하지 않거나 휴지통 이동 기능을 확인할 수 없습니다. 변경 요청을 보내기 전이라면 Gmail의 현재 상태와 네이버 원본을 대조한 뒤 재시도합니다. 복구될 때까지 `health`는 실패합니다. 이전 버전에서 이미 보류한 작업은 자동 실행하지 않습니다. |
+| `trash-write-uncertain` | 휴지통 이동 요청을 보냈지만 결과를 확인하지 못했습니다. 다시 옮기지 않고 원래 메일함과 휴지통을 조회합니다. |
 | `source-missing`, `source-content-changed` | 일반 읽음 반영 전에 네이버 원본이 사라졌음을 확인하면 해당 요청을 끝냅니다. 원문·수신 시각이 달라졌거나 쓰기 결과가 불확실한 경우에는 확인이 필요합니다. |
 | `incomplete-source-body` | RFC822.SIZE와 받은 바이트 불일치. 원문 복사 없이 대기열에서 재시도 |
 | `imap-missing-uid-metadata` | UIDVALIDITY/UIDNEXT 누락 또는 UIDNEXT 0. 명시적인 UIDVALIDITY 0은 호환 처리하지만, 누락을 0으로 대신하지 않음 |
 | `copy-content-unverified` | Gmail에서 해당 전송의 표식과 원문을 함께 확인하지 못했습니다. IMAP 과거 메일은 다음 조회에서 정확히 일치하는 기존 원본이 발견되면 연결합니다. |
-| `copy-label-unverified` | Gmail에서 메일을 찾았고 지정한 라벨 확인이 남아 있습니다. 해당 메일은 **재확인 필요**에 집계되며 다른 메일은 계속 처리합니다. 선택 범위 안에서 전송 표식과 원문이 일치하는 유일한 메시지를 찾으면 Gmail ID를 저장하고 라벨 적용을 이어갑니다. |
+| `copy-label-unverified` | Gmail에서 메일을 찾았고 지정한 라벨 확인이 남아 있습니다. 해당 메일은 **자동 재확인**에 집계되며 다른 메일은 계속 처리합니다. 선택 범위 안에서 전송 표식과 원문이 일치하는 유일한 메시지를 찾으면 Gmail ID를 저장하고 라벨 적용을 이어갑니다. |
 | `label_pending` | Gmail에 메일이 도착했고 라벨 확인이 남았습니다. 다음 시도에서 전체보관함의 같은 메일에 당시 라벨을 적용합니다. 보관한 메일은 그 위치를 유지합니다. 라벨을 지웠거나 메일이 전체보관함을 떠났으면 이미 확인한 Gmail ID로 연결을 마무리합니다. |
 | `state-missing-restore-required`, `state-corrupt`, `activation-incomplete` | 해당 디렉터리를 보존하고 백업/활성화 경계를 조사. 조용한 재초기화 없음 |
 | `instance-locked` | 다른 작업이 실행 중. 잠금 파일 삭제로 우회하지 않음 |

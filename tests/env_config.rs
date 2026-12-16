@@ -52,10 +52,17 @@ async fn health_distinguishes_a_long_sync_from_a_stalled_worker() {
     frame.working(Work::GmailRead, now() - 60);
     feed.publish(&frame);
     assert!(!healthy());
+    state.set("last_success", &now().to_string()).unwrap();
+    assert!(!healthy()); // Even a recent success cannot hide a new stalled operation.
     frame.working(Work::NaverRead, now());
     feed.publish(&frame);
-    state.set("last_error", "network").unwrap();
-    assert!(!healthy());
+    for code in ["network", "authentication"] {
+        state.set("last_error", code).unwrap();
+        assert!(!healthy());
+    }
+    state
+        .set("last_success", &(now() - 3600).to_string())
+        .unwrap();
     state.set("last_error", "").unwrap();
     frame.wait_until(now() + 60, None);
     feed.publish(&frame);
@@ -66,6 +73,34 @@ async fn health_distinguishes_a_long_sync_from_a_stalled_worker() {
     assert!(healthy());
     drop(lock);
     assert!(!healthy());
+}
+
+#[test]
+fn activation_requires_operator_confirmation_before_credentials_or_new_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config: postnaru::config::Config =
+        toml::from_str(include_str!("../config.example.toml")).unwrap();
+    config.state_dir = dir.path().join("state");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    for args in [vec!["activate"], vec!["activate", "--if-needed"]] {
+        let result = Command::new(env!("CARGO_BIN_EXE_postnaru"))
+            .arg("--config")
+            .arg(&path)
+            .args(args)
+            .env_clear()
+            .env("NAVER_EMAIL", "source@naver.com")
+            .env("GMAIL_EMAIL", "dest@gmail.com")
+            .output()
+            .unwrap();
+        assert!(!result.status.success());
+        let error = String::from_utf8(result.stderr).unwrap();
+        assert!(
+            error.contains("onboarding-confirmation-required"),
+            "{error}"
+        );
+        assert!(!config.state_dir.exists());
+    }
 }
 
 #[test]

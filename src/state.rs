@@ -126,7 +126,7 @@ impl std::fmt::Display for QueueProgress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         write!(
             f,
-            "완료 {}통 · 재확인 필요 {}통 · 자동 처리 제외 {}통 · 처리 대기 {}통",
+            "완료 {}통 · 자동 재확인 {}통 · 자동 처리 제외 {}통 · 처리 대기 {}통",
             self.completed, self.retrying, self.held, self.waiting
         )?;
         for (label, count) in self.naver.rows() {
@@ -775,16 +775,8 @@ impl State {
             .transpose()?
             .unwrap_or(0);
         let tx = self.db.transaction()?;
+        crate::uidnext::check_reuse(&tx, folder, uids, ceiling)?;
         for uid in uids {
-            if *uid < ceiling
-                && tx.query_row(
-                    "SELECT EXISTS(SELECT 1 FROM copies WHERE folder=? AND epoch=? AND uid=?)",
-                    params![folder.name, folder.epoch, uid],
-                    |row| row.get::<_, bool>(0),
-                )?
-            {
-                return Err(Error("source-uid-reused"));
-            }
             tx.execute("INSERT OR IGNORE INTO copies(folder,epoch,uid,operation,created) VALUES(?,?,?,?,?)",
                 params![folder.name, folder.epoch, uid, uuid::Uuid::new_v4().to_string(), now])?;
         }
@@ -809,7 +801,28 @@ impl State {
         let inserted = self.db.prepare_cached(
             "INSERT INTO copies(folder,epoch,uid,operation,created,internal_date) VALUES(?,?,?,?,?,?) ON CONFLICT(folder,epoch,uid) DO NOTHING"
         )?.execute(params![folder, epoch, uid, uuid::Uuid::new_v4().to_string(), now, received])?;
+        // Older volumes identify historical mail by its date. Record only exceptions,
+        // keyed by the immutable operation (a discarded queue row can reuse its UID).
+        if received > now {
+            self.db.execute(
+                "INSERT OR IGNORE INTO meta(key,value)
+                 SELECT 'initial-ahead:'||operation,'1' FROM copies
+                 WHERE folder=? AND epoch=? AND uid=? AND internal_date=?
+                 AND stage IN ('pending','in_flight','marker_only')",
+                params![folder, epoch, uid, received],
+            )?;
+        }
         Ok(inserted == 1)
+    }
+    pub(crate) fn is_initial(&self, job: &Job, activated: i64) -> Result<bool> {
+        let Some(date) = job.internal_date else {
+            return Ok(false);
+        };
+        Ok(date <= activated
+            || self
+                .get(&format!("initial-ahead:{}", job.operation))?
+                .as_deref()
+                == Some("1"))
     }
     pub fn jobs(&self, condition: &str, now: i64) -> Result<Vec<Job>> {
         self.query_jobs(
@@ -944,13 +957,12 @@ impl State {
         Ok(())
     }
     pub(crate) fn observe(
-        &mut self,
+        tx: &rusqlite::Transaction<'_>,
         job: &Job,
         mail: &crate::gmail::Message,
         policy: crate::trash::Policy,
         now: i64,
     ) -> Result<()> {
-        let tx = self.db.transaction()?;
         if !mail.discarded() && !job.last_seen && mail.seen {
             tx.execute(
                 "INSERT INTO events(copy_id,created) VALUES(?,?)",
@@ -982,8 +994,8 @@ impl State {
         // The poll was due. Keep the backoff level if an unsent Naver action still needs a retry.
         tx.execute("UPDATE copies SET last_seen=?2,retry_at=0,error=NULL,
             attempts=CASE WHEN attempts>0 AND EXISTS(SELECT 1 FROM events WHERE copy_id=?1 AND stage='pending' AND error IS NOT NULL)
-            THEN attempts ELSE 0 END WHERE id=?1", params![job.id, mail.seen])?;
-        tx.commit()?;
+            THEN attempts ELSE 0 END WHERE id=?1
+            AND (last_seen<>?2 OR retry_at<>0 OR error IS NOT NULL OR attempts>0)", params![job.id, mail.seen])?;
         Ok(())
     }
     pub fn recover_events(&self) -> Result<()> {

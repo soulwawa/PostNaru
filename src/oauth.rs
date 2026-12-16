@@ -6,7 +6,7 @@ use crate::{
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
-use std::{path::Path, time::Duration};
+use std::{net::Ipv4Addr, path::Path, time::Duration};
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt},
     net::TcpListener,
@@ -20,6 +20,10 @@ struct ClientFile {
 struct DesktopClient {
     client_id: String,
     client_secret: String,
+}
+
+async fn callback_listener(port: u16) -> Result<TcpListener> {
+    Ok(TcpListener::bind((Ipv4Addr::LOCALHOST, port)).await?)
 }
 
 pub async fn authorize(client_file: &Path, output: &Path, port: u16) -> Result<()> {
@@ -36,7 +40,7 @@ pub async fn authorize(client_file: &Path, output: &Path, port: u16) -> Result<(
     let challenge = URL_SAFE_NO_PAD.encode(Sha256::digest(verifier.as_bytes()));
     let state = uuid::Uuid::new_v4().to_string();
     let redirect = format!("http://127.0.0.1:{port}/callback");
-    let listener = TcpListener::bind(("0.0.0.0", port)).await?;
+    let listener = callback_listener(port).await?;
     let mut url = reqwest::Url::parse("https://accounts.google.com/o/oauth2/v2/auth")
         .map_err(|_| Error("oauth-url"))?;
     url.query_pairs_mut().extend_pairs([
@@ -113,4 +117,15 @@ pub async fn authorize(client_file: &Path, output: &Path, port: u16) -> Result<(
     private_write_new(output, &bytes)?;
     println!("OAuth 파일 저장 완료. 메일·라벨 쓰기 또는 동기화는 시작하지 않았습니다.");
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn callback_only_listens_on_loopback() {
+        let listener = callback_listener(0).await.unwrap();
+        assert_eq!(listener.local_addr().unwrap().ip(), Ipv4Addr::LOCALHOST);
+    }
 }

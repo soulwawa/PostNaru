@@ -1,5 +1,5 @@
 use crate::{
-    config::Config,
+    config::{Config, SMART_FOLDERS, mailbox_name},
     engine::{Report, Work},
     error::{Error, GMAIL_SKIPPED, Result, UNCONFIRMED_MOVE, UNCONFIRMED_TRASH_READ},
     menu::{Layout, bar, segment, terminal_key},
@@ -29,7 +29,16 @@ const SOCKET: &str = "progress.sock";
 const CONTROL: &str = "monitor-actions.sock";
 const QUIET_SECONDS: i64 = 60;
 
-// Frames contain counts, fixed application text and an opaque digest of the visible skip notices.
+// Resolve the folder name only in the interactive terminal, never in logs or on the socket.
+#[derive(Clone, Serialize, Deserialize)]
+struct PausedFolder {
+    key: String,
+    recheck_trash: bool,
+    code: String,
+    #[serde(skip)]
+    name: String,
+}
+
 #[derive(Clone, Default, Serialize, Deserialize)]
 pub struct Frame {
     counts: Option<QueueProgress>,
@@ -46,6 +55,10 @@ pub struct Frame {
     retry_wait: bool,
     #[serde(default)]
     skip_token: Option<String>,
+    #[serde(default)]
+    paused: Vec<PausedFolder>,
+    #[serde(default)]
+    folder_count: usize,
     // Populated only by the attached terminal, never by the daemon or its progress socket.
     #[serde(skip)]
     current_skip: Option<(usize, Option<MailDetail>)>,
@@ -81,6 +94,8 @@ impl Notice {
     fn new(error: Error, waiting: bool) -> Self {
         let follow_up = match error.0 {
             "authentication"
+            | "gmail-authentication"
+            | "naver-authentication"
             | "permission"
             | "capacity"
             | "naver-read-timeout"
@@ -102,6 +117,8 @@ impl Notice {
             | "gmail-read-timeout"
             | "naver-fetch-timeout"
             | "naver-before-write-timeout"
+            | "seen-not-permanent"
+            | "naver-trash-unavailable"
             | "copy-outcome-unknown"
             | "copy-label-unverified" => FollowUp::RetryMail,
             _ => FollowUp::Info,
@@ -258,6 +275,8 @@ impl Frame {
             previous_held: self.counts.map_or(0, |counts| counts.held),
             reasons: std::mem::take(&mut self.reasons),
             skip_token: self.skip_token.take(),
+            paused: std::mem::take(&mut self.paused),
+            folder_count: self.folder_count,
             action_reply: std::mem::take(&mut self.action_reply),
             action_serial: self.action_serial,
             reply_until: self.reply_until,
@@ -280,25 +299,79 @@ impl Frame {
     }
 
     fn has_details(&self) -> bool {
-        self.notice.is_some()
+        !self.paused.is_empty()
+            || self.notice.is_some()
             || self.counts.is_some_and(|c| {
                 c.held > 0 || c.completed_moves > 0 || c.naver.rows().next().is_some()
             })
     }
 
-    fn naver_lines(&self, layout: &Layout) -> Vec<String> {
-        self.counts
-            .into_iter()
-            .flat_map(|c| c.naver.outside_exclusions(&self.reasons).rows())
-            .flat_map(|(label, count)| {
-                let amount = format!("{count}통");
-                if measure_text_width(label) + measure_text_width(&amount) + 2 <= layout.width {
-                    vec![layout.columns(label, &amount)]
-                } else {
-                    layout.wrap(label.split_whitespace().chain([amount.as_str()]), " ")
+    fn naver_lines(&self, layout: &Layout, details: bool) -> Vec<String> {
+        let mut lines = Vec::new();
+        for (i, folder) in self.paused.iter().enumerate() {
+            let extra = if !details && self.paused.len() > 1 {
+                format!(" 외 {}개", self.paused.len() - 1)
+            } else {
+                String::new()
+            };
+            let title = format!("연동 멈춤 · {}{extra}", folder.name);
+            if i > 0 {
+                lines.push(String::new());
+            }
+            if details {
+                lines.extend(
+                    layout
+                        .wrap(title.split_whitespace(), " ")
+                        .into_iter()
+                        .map(|s| style(s).yellow().bold().to_string()),
+                );
+            } else {
+                lines.push(style(layout.clip(&title)).yellow().bold().to_string());
+            }
+            let reason = if folder.recheck_trash {
+                "최근 메일을 찾는 동안 새 메일을 가져오지 않습니다. 다음 확인 때 네이버 휴지통을 다시 살펴봅니다."
+            } else {
+                "네이버 메일 번호가 바뀌어 원래 메일을 구별할 수 없습니다."
+            };
+            lines.extend(layout.wrap(reason.split_whitespace(), " "));
+            if !details {
+                break;
+            }
+            lines.extend(layout.wrap(
+                format!("진단 코드 · {}", folder.code).split_whitespace(),
+                " ",
+            ));
+        }
+        if !self.paused.is_empty() {
+            let other = self.folder_count.saturating_sub(self.paused.len());
+            if other > 0 {
+                lines.extend(layout.wrap(
+                    format!("나머지 메일함 {other}개는 계속 확인합니다.").split_whitespace(),
+                    " ",
+                ));
+            }
+            if details {
+                lines.extend(layout.wrap("네이버 휴지통과 연동 이력을 지우지 마세요. 최근 메일을 이동하거나 메일함을 복원했다면 네이버에서 원본 위치를 확인하세요.".split_whitespace(), " "));
+                if self.paused.iter().any(|f| f.recheck_trash) {
+                    lines.extend(layout.wrap("같은 메일로 확인되면 자동으로 재개합니다. 직접 이동한 메일의 번호가 바뀌면 연동을 재개할 수 없습니다.".split_whitespace(), " "));
                 }
-            })
-            .collect()
+                lines.push(String::new());
+            }
+        }
+        lines.extend(
+            self.counts
+                .into_iter()
+                .flat_map(|c| c.naver.outside_exclusions(&self.reasons).rows())
+                .flat_map(|(label, count)| {
+                    let amount = format!("{count}통");
+                    if measure_text_width(label) + measure_text_width(&amount) + 2 <= layout.width {
+                        vec![layout.columns(label, &amount)]
+                    } else {
+                        layout.wrap(label.split_whitespace().chain([amount.as_str()]), " ")
+                    }
+                }),
+        );
+        lines
     }
 
     pub fn observe(
@@ -330,13 +403,61 @@ impl Frame {
         }
     }
 
-    pub fn update_skip_token(&mut self, state: &State, folders: &[String]) -> Result<()> {
+    pub fn refresh_notices(&mut self, state: &State, folders: &[String]) -> Result<()> {
+        self.folder_count = folders.len();
+        let mut stmt = state.db.prepare_cached(
+            "SELECT f.name, f.epoch=0 AND m.value IS 'uidnext-regressed', m.value
+             FROM folders f LEFT JOIN meta m ON m.key='folder-block-reason:'||f.name
+             WHERE f.blocked=1 ORDER BY f.name",
+        )?;
+        let mut rows = stmt.query([])?;
+        self.paused.clear();
+        while let Some(row) = rows.next()? {
+            let name: String = row.get(0)?;
+            if folders.contains(&name) {
+                self.paused.push(PausedFolder {
+                    key: crate::hash(name.as_bytes()),
+                    recheck_trash: row.get(1)?,
+                    code: match row.get::<_, Option<String>>(2)?.as_deref() {
+                        Some("uidnext-regressed") => "uidnext-regressed",
+                        Some("source-uid-reused") => "source-uid-reused",
+                        _ => "uidvalidity-changed",
+                    }
+                    .to_owned(),
+                    name: String::new(),
+                });
+            }
+        }
+        if !self.paused.is_empty()
+            && self.notice.as_ref().is_some_and(|n| {
+                matches!(
+                    n.code.as_str(),
+                    "uidnext-regressed" | "uidvalidity-changed" | "source-uid-reused"
+                )
+            })
+        {
+            self.notice = None;
+            self.issue.clear();
+        }
         self.skip_token = if self.reasons.contains_key(GMAIL_SKIPPED) {
             state.skip_notice_token(folders)?
         } else {
             None
         };
         Ok(())
+    }
+
+    fn resolve_paused_names(&mut self, config: &Config) {
+        for folder in &mut self.paused {
+            let smart = SMART_FOLDERS.map(mailbox_name);
+            folder.name = config
+                .folders
+                .iter()
+                .chain(&smart)
+                .find(|wire| crate::hash(wire.as_bytes()) == folder.key)
+                .map(|wire| skipped::screen_text(config.display_folder(wire)))
+                .unwrap_or_else(|| "이전에 선택한 개인 메일함".into());
+        }
     }
 
     pub fn reply(&mut self, message: String) {
@@ -534,7 +655,7 @@ impl Frame {
             return self.detail_page(layout, page, can_stop, &badge, time);
         }
         let excluded = self.counts.is_some_and(|c| c.held > 0);
-        let mut naver = self.naver_lines(layout);
+        let mut naver = self.naver_lines(layout, false);
         let detail_key = if naver.is_empty() {
             match (self.notice.is_some(), excluded) {
                 (true, true) => Some("Enter 알림·제외 사유"),
@@ -574,7 +695,11 @@ impl Frame {
         let available = room.saturating_sub(panel.len());
         if naver.len() > available.saturating_sub(3) {
             naver = if available > 1 {
-                vec![layout.clip("네이버 반영 상태 · Enter로 확인")]
+                vec![layout.clip(if self.paused.is_empty() {
+                    "네이버 반영 상태 · Enter로 확인"
+                } else {
+                    "메일함 연동 멈춤 · Enter로 확인"
+                })]
             } else {
                 Vec::new()
             };
@@ -632,7 +757,7 @@ impl Frame {
             if layout.height >= 18 {
                 lines.push(String::new());
             }
-            let labels = ["연동 완료", "재확인 필요", "건너뛴 메일", "처리 대기"];
+            let labels = ["연동 완료", "자동 재확인", "건너뛴 메일", "처리 대기"];
             let metrics: Vec<_> = labels
                 .into_iter()
                 .zip(values)
@@ -673,7 +798,7 @@ impl Frame {
                 && lines[header_len..].iter().filter(|r| !r.is_empty()).count() + metrics.len()
                     > summary_room
             {
-                let short = ["완료", "재확인 필요", "건너뜀", "대기"];
+                let short = ["완료", "자동 재확인", "건너뜀", "대기"];
                 let groups = metrics
                     .iter()
                     .map(|&(i, (_, n))| format!("{} {n}통", short[i]))
@@ -756,7 +881,7 @@ impl Frame {
         if layout.height >= 14 {
             lines.push(layout.rule(true));
         }
-        let naver = self.naver_lines(layout);
+        let naver = self.naver_lines(layout, true);
         let title = if !naver.is_empty() {
             "처리 상세"
         } else if self.notice.is_some() {
@@ -1020,7 +1145,7 @@ impl Feed {
                     };
                     let (counts, reasons) = state.queue_progress_with_reasons(folders)?;
                     frame.observe(counts, reasons, None);
-                    frame.update_skip_token(state, folders)?;
+                    frame.refresh_notices(state, folders)?;
                     frame.reply(reply);
                 }
                 None => continue,
@@ -1046,17 +1171,19 @@ async fn read_frame(path: &Path) -> io::Result<Frame> {
 }
 
 /// Read the running worker's last operation without contacting either mail provider.
-pub async fn sync_is_progressing(dir: &Path) -> bool {
+pub async fn sync_is_healthy(dir: &Path, recent_success: bool) -> bool {
     let Ok(Ok(frame)) =
         tokio::time::timeout(Duration::from_secs(1), read_frame(&dir.join(SOCKET))).await
     else {
-        return false;
+        // Progress reporting is optional. A completed poll can still establish health.
+        return recent_success;
     };
-    frame.next_check.is_none()
-        && frame.work.is_some_and(|work| {
-            !matches!(work.step, Work::DiscoverMailboxes | Work::Account)
-                && (0..QUIET_SECONDS).contains(&now().saturating_sub(work.at))
-        })
+    let Some(work) = frame.work.filter(|_| frame.next_check.is_none()) else {
+        return recent_success;
+    };
+    // A past successful poll cannot vouch for a stalled operation in the current poll.
+    (0..QUIET_SECONDS).contains(&now().saturating_sub(work.at))
+        && (recent_success || !matches!(work.step, Work::DiscoverMailboxes | Work::Account))
 }
 
 fn connection_error(dir: &Path, fallback: Error) -> Error {
@@ -1183,6 +1310,7 @@ pub async fn monitor(config: &Config, can_stop: bool) -> Result<MonitorExit> {
         }
         let layout = Layout::terminal();
         let mut display = frame.clone();
+        display.resolve_paused_names(config);
         display.current_skip = shown_skips.as_ref().map(|_| (index, mail.clone()));
         if let Some((serial, text)) = pending_action {
             if serial == frame.action_serial {
@@ -1380,6 +1508,82 @@ mod tests {
     }
 
     #[test]
+    fn paused_mailboxes_stay_visible_without_publishing_their_names() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut config: Config = toml::from_str(include_str!("../config.example.toml")).unwrap();
+        config.state_dir = dir.path().join("state");
+        crate::state::prepare_dir(&config.state_dir).unwrap();
+        let state = State::create(&config.state_dir, &config).unwrap();
+        let private = mailbox_name("개인 보관함");
+        config.extra_folders.push("개인 보관함".into());
+        config.folders.push(private.clone());
+        config.folders.push("SNS".into());
+        for name in ["INBOX", &private, "SNS", "retired"] {
+            state.add_folder(name, 0, 3, 100).unwrap();
+        }
+        state
+            .db
+            .execute("UPDATE folders SET blocked=1 WHERE name<>'SNS'", [])
+            .unwrap();
+        state
+            .set("folder-block-reason:INBOX", "uidnext-regressed")
+            .unwrap();
+        state
+            .set(
+                &format!("folder-block-reason:{private}"),
+                "source-uid-reused",
+            )
+            .unwrap();
+        let mut frame = Frame::default();
+        frame.observe(
+            QueueProgress::default(),
+            BTreeMap::new(),
+            Some(Error("uidnext-regressed")),
+        );
+        frame.refresh_notices(&state, &config.folders).unwrap();
+        frame.begin_cycle();
+        frame.wait_until(200, None);
+        let wire = serde_json::to_string(&frame).unwrap();
+        assert!(!wire.contains(&private) && !wire.contains("개인 보관함"));
+        let mut display: Frame = serde_json::from_str(&wire).unwrap();
+        display.resolve_paused_names(&config);
+        assert!(display.has_details());
+        for (width, height) in [(76, 24), (38, 16)] {
+            let layout = Layout { width, height };
+            let overview = display.lines(&layout, None, 100, true).0;
+            assert!(screen_text(&overview).contains("연동 멈춤"));
+            let mut all = String::new();
+            for i in 0..10 {
+                let (lines, pages) = display.lines(&layout, Some(i), 100, true);
+                assert!(
+                    lines.len() <= height
+                        && lines.iter().all(|line| measure_text_width(line) <= width)
+                );
+                all.push_str(&screen_text(&lines));
+                if i + 1 >= pages {
+                    break;
+                }
+            }
+            for text in [
+                "받은메일함",
+                "개인 보관함",
+                "나머지 메일함 1개",
+                "uidnext-regressed",
+                "source-uid-reused",
+                "자동으로 재개",
+            ] {
+                assert!(all.contains(text), "{width} {text} {all}");
+            }
+        }
+        state
+            .db
+            .execute("UPDATE folders SET blocked=0", [])
+            .unwrap();
+        frame.refresh_notices(&state, &config.folders).unwrap();
+        assert!(!frame.has_details());
+    }
+
+    #[test]
     fn skipped_mail_shows_provider_locations_and_keeps_private_fields_off_the_feed() {
         let mut frame = Frame::default();
         frame.observe(
@@ -1498,7 +1702,7 @@ mod tests {
             );
             assert!(
                 text.contains("60초")
-                    && text.contains("재확인 필요")
+                    && text.contains("자동 재확인")
                     && text.contains("Enter 건너뛴 이유")
             );
             assert!(
@@ -1585,7 +1789,7 @@ mod tests {
             }
             assert_eq!(text.matches("129통").count(), 1);
             assert!(
-                !text.contains("재확인 필요")
+                !text.contains("자동 재확인")
                     && !text.contains("처리 대기")
                     && !text.contains("(외")
             );

@@ -14,6 +14,7 @@ mod skipped;
 pub mod source;
 pub mod state;
 pub mod trash;
+mod uidnext;
 
 use sha2::{Digest, Sha256};
 

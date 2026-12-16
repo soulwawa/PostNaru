@@ -528,9 +528,15 @@ pub async fn configure<S: Source, D: Destination>(
         if let Some(saved) = state.confirmed_folders()? {
             for name in &saved {
                 if !names.contains(name) {
-                    match source.snapshot(name).await {
+                    match source.incoming_snapshot(name).await {
                         Ok(_) => names.push(name.clone()),
-                        Err(Error("imap-rejected")) => (),
+                        // A former selection may have disappeared or become a special folder.
+                        // Keep the editor usable without accepting it as a receiving folder.
+                        Err(Error(
+                            "imap-rejected"
+                            | "naver-folder-unavailable"
+                            | "naver-folder-not-receiving",
+                        )) => (),
                         Err(e) => return Err(e),
                     }
                 }
@@ -658,7 +664,7 @@ pub async fn configure<S: Source, D: Destination>(
                 {
                     Err(Error("initial-preview-changed")) => {
                         selected.trash.approved = None;
-                        notice = "메일함이 바뀌었습니다. 새 예상 통수를 확인해 주세요.";
+                        notice = "메일함이 바뀌었습니다. 통수가 같아도 대상 메일이 달라질 수 있습니다. 다시 확인해 주세요.";
                     }
                     Err(Error("trash-preview-changed")) => {
                         selected.trash.approved = None;

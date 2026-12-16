@@ -4,6 +4,7 @@ cd "$(dirname "$0")/.."
 mkdir -p evidence/local-checks
 export COMPOSE_DISABLE_ENV_FILE=1
 bash tests/clean_images.sh
+bash tests/platform.sh
 project="postnaru-test-$(date -u +%Y%m%d%H%M%S)-$$"
 compose=(docker compose -p "$project" -f compose.test.yaml)
 volume="${project}_synthetic-state"
@@ -37,6 +38,11 @@ trap 'cleanup || exit 1' EXIT
     exit 1
   fi
   [[ "$result" == *'"onboarding-terminal-required"'* ]] || { echo "$result"; exit 1; }
+  if result=$("${compose[@]}" run -T --rm --entrypoint postnaru synthetic activate </dev/null 2>&1); then
+    echo 'ERROR: bare activate must not establish an activation boundary'
+    exit 1
+  fi
+  [[ "$result" == *'"onboarding-confirmation-required"'* ]] || { echo "$result"; exit 1; }
   "${compose[@]}" run --rm synthetic sqlite_can_spill_to_disk --exact --ignored
   "${compose[@]}" run --rm synthetic seed --exact --ignored
   COMPOSE_FILE="$PWD/compose.test.yaml" COMPOSE_PROJECT_NAME="$project" ./scripts/start.sh
@@ -75,7 +81,7 @@ trap 'cleanup || exit 1' EXIT
   test "$(docker inspect --format '{{.State.ExitCode}}' "$runtime_id")" = 0
   runtime_log=$(docker logs "$runtime_id" 2>&1)
   echo "$runtime_log"
-  [[ "$runtime_log" == *'전체 2통 · 완료 1통 · 재확인 필요 0통 · 자동 처리 제외 0통 · 처리 대기 1통'* ]]
+  [[ "$runtime_log" == *'전체 2통 · 완료 1통 · 자동 재확인 0통 · 자동 처리 제외 0통 · 처리 대기 1통'* ]]
   [[ "$runtime_log" == *'메일 서버에 연결하지 못했습니다.'*'60초 뒤에 다시 시도합니다.'* ]]
   [[ "$runtime_log" == *'동기화를 중지했습니다.'* && "$runtime_log" != *'{"'* ]]
   COMPOSE_FILE="$PWD/compose.test.yaml" COMPOSE_PROJECT_NAME="$project" ./scripts/start.sh </dev/null
