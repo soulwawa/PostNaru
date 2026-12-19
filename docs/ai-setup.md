@@ -56,4 +56,4 @@ docker compose run --rm --no-deps -T bridge check-config &&
 - **실패한 경우** 어느 쪽에서 문제가 생겼는지, 오류 코드와 [확인할 설정](faq.md#로그인이-거부되면-어떻게-하나요)을 알려 주세요. 계정이 이력과 다르거나 이력이 손상된 경우에는 볼륨을 보존하고 [오류별 대응](operations.md#상태와-오류별-대응)을 따르세요.
 - **성공한 경우** 검사 결과와 설치 폴더 경로를 알려 주세요. 사용자가 터미널에서 그 폴더로 이동해 `./scripts/start.sh`를 실행하도록 안내하세요.
 
-**여기서 멈추세요.** `./scripts/start.sh`와 `docker compose up`, PostNaru의 `activate`·`once`·`run`은 실행하지 마세요. 이전에 쓰던 설치에서는 연동이 바로 재개될 수 있습니다.
+**여기서 멈추세요.** `./scripts/start.sh`와 `docker compose up`, PostNaru의 `activate`·`once`·`run`은 실행하지 마세요. 이전에 쓰던 설치에서는 연동이 바로 재개될 수 있습니다. `recover`로 메일을 다시 보내도록 예약하거나 기존 이력을 삭제하지 마세요.

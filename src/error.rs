@@ -48,7 +48,58 @@ impl Error {
         }
     }
     pub(crate) fn description(self) -> Option<&'static str> {
-        Some(match self.0 {
+        Self::explain(self.0)
+    }
+    /// Saved codes may predate this binary. Never print arbitrary database text.
+    pub fn explain(code: &str) -> Option<&'static str> {
+        Some(match code {
+            "recovery-terminal-required" => {
+                "터미널에서 docker compose run --rm bridge recover 를 실행하세요."
+            }
+            "recovery-imap-only" => {
+                "한 통씩 복구하는 기능은 Gmail IMAP 연결에서만 사용할 수 있습니다."
+            }
+            "recovery-invalid-choice" => "목록에서 복구할 메일의 번호를 하나만 선택하세요.",
+            "recovery-file-too-large" => {
+                "원문을 첨부한 메일이 크기 제한을 넘습니다. 네이버에서 원본을 확인하세요."
+            }
+            "source-missing" => "네이버의 원래 메일함에서 이 메일을 찾지 못했습니다.",
+            "source-content-changed" => {
+                "네이버 메일의 원문 또는 수신 시각이 바뀌어 처리를 멈췄습니다."
+            }
+            "state-missing-restore-required" => {
+                "연동 이력을 찾을 수 없습니다. 처음이라면 ./scripts/start.sh를 실행하세요. 기존 설치라면 사용하던 볼륨과 백업을 확인하세요."
+            }
+            "account-or-transport-changed" | "account-or-label-changed" => {
+                "저장된 연동 설정과 현재 계정 또는 연결 방식이 다릅니다. 기존 이력을 지우지 말고 이전 설정을 확인하세요."
+            }
+            "state-identity-mismatch" => {
+                "연동 기록과 설치 정보가 서로 다릅니다. 같은 백업에서 두 파일을 함께 복원하세요."
+            }
+            "activation-incomplete" | "onboarding-confirmation-required" => {
+                "연동 설정이 끝나지 않았습니다. ./scripts/start.sh에서 시작을 확인하세요."
+            }
+            "cycle-has-pending-problems" => {
+                "처리 결과를 확인하지 못한 작업이 있습니다. 진행 화면에서 Enter를 눌러 확인하세요."
+            }
+            "local-io" => {
+                "로컬 파일을 열거나 저장할 수 없습니다. 파일 경로와 접근 권한을 확인하세요."
+            }
+            "state-directory-permissions" | "secret-permissions-or-size" => {
+                "설정 파일이나 연동 이력 폴더의 소유자와 접근 권한을 확인하세요."
+            }
+            "gmail-label-invalid" => {
+                "Gmail 라벨에는 영문, 숫자, 하이픈, 밑줄을 사용할 수 있습니다. INBOX는 사용할 수 없습니다."
+            }
+            "gmail-append-not-sent" => {
+                "Gmail이 메일을 받을 준비가 되기 전에 전송이 중단됐습니다. 자동으로 다시 보냅니다."
+            }
+            "gmail-append-rejected" => {
+                "Gmail이 메일 저장을 거절했습니다. 자동으로 다시 보냅니다. 계속 실패하면 Gmail 저장 공간을 확인하세요."
+            }
+            "imap-rejected" | "imap-protocol" => {
+                "메일 서버가 요청을 처리하지 못했습니다. 연결 상태와 메일함 설정을 확인하세요."
+            }
             "naver-review-timeout" => {
                 "네이버 휴지통 조회 시간이 길어졌습니다. 다음 확인 때 다시 조회합니다."
             }
@@ -156,7 +207,7 @@ impl Error {
                 "미리보기 이후 메일 상태나 적용 범위가 달라 해당 메일을 건너뛰었습니다."
             }
             "naver-read-timeout" | "read-write-outcome-unknown" => {
-                "네이버에 보낸 읽음 요청의 결과를 확인하지 못했습니다. 네이버에서 해당 메일의 읽음 상태를 확인해 주세요."
+                "읽음 요청의 응답을 받지 못했습니다. 다음 동기화 때 네이버 원본이 읽음 상태인지 확인합니다."
             }
             "gmail-account-check-timeout" => "Gmail 응답이 늦어 계정 연결을 확인하지 못했습니다.",
             "naver-mailbox-timeout" => "네이버 응답이 늦어 메일함을 확인하지 못했습니다.",
@@ -168,7 +219,7 @@ impl Error {
                 "Gmail에 같은 메일 ID가 여러 개 있어 어느 메일과 연결할지 확인할 수 없습니다."
             }
             "copy-outcome-unknown" => {
-                "이전에 보낸 메일이 Gmail에 도착했는지 아직 확인할 수 없습니다."
+                "Gmail에 메일이 도착했는지 확인 중입니다. 중복을 막기 위해 자동으로 다시 보내지 않습니다."
             }
             "copy-label-unverified" => {
                 "Gmail에서 찾은 메일 1통의 라벨을 확인하지 못했습니다. 재전송 없이 이 메일만 다시 확인합니다."
@@ -186,8 +237,6 @@ impl Error {
                 "네이버 메일 번호가 바뀌거나 재사용되어 이 메일함의 연동을 멈췄습니다. 연동 이력을 보존하고 메일함 복원 여부를 확인하세요."
             }
             "imap-missing-date" => "네이버에서 메일을 받은 시각을 확인할 수 없습니다.",
-            "source-missing" => "네이버 메일함에서 원본 메일을 찾을 수 없습니다.",
-            "source-content-changed" => "네이버 원본 메일이 이전에 확인한 기록과 다릅니다.",
             _ => return None,
         })
     }
@@ -212,7 +261,8 @@ impl Error {
         if self.blocks_account() && self.0 != "rate-limit" {
             3600
         } else {
-            (30_i64 * 2_i64.pow(attempts.min(7))).min(3600)
+            let cap = if self.0 == "rate-limit" { 3600 } else { 300 };
+            (30_i64 * 2_i64.pow(attempts.min(7))).min(cap)
         }
     }
 }

@@ -490,12 +490,18 @@ impl Layout {
     fn resume_paragraphs(&self, saved: &ResumeOverview) -> [Vec<String>; 2] {
         let history = &saved.history;
         let counts = history.counts;
-        let linked = counts.completed - history.trash_done;
+        let linked = counts.completed - history.trash_done - history.files_saved;
         let mut previous = vec![style("지난번 처리 결과").bold().to_string()];
         if linked > 0 {
             previous.push(format!(
                 "네이버 메일 {}을 Gmail과 연결했습니다.",
                 style(format!("{linked}통")).bold()
+            ));
+        }
+        if history.files_saved > 0 {
+            previous.push(format!(
+                "Gmail에 원문 파일로 저장한 {}통은 네이버에 읽음이나 휴지통 이동을 반영하지 않습니다.",
+                history.files_saved
             ));
         }
         if history.trash_done > 0 {
@@ -526,10 +532,16 @@ impl Layout {
                 counts.waiting
             ));
         }
-        if counts.retrying > 0 {
+        if counts.unconfirmed > 0 {
+            previous.push(format!(
+                "{}통은 Gmail에 도착했는지만 확인합니다. 자동으로 다시 보내지 않습니다.",
+                counts.unconfirmed
+            ));
+        }
+        if counts.retrying > counts.unconfirmed {
             previous.push(format!(
                 "지난번에 처리를 마치지 못한 {}통은 다시 확인합니다.",
-                counts.retrying
+                counts.retrying - counts.unconfirmed
             ));
         }
 
@@ -1688,6 +1700,14 @@ mod tests {
                 && frame.join(" ").contains("31통 · 다른 사유")
                 && !frame.join(" ").contains("이어서 처리할 메일은 없습니다")
         );
+        saved.history.counts.unconfirmed = 1;
+        saved.history.files_saved = 2;
+        let [previous, _] = layout.resume_paragraphs(&saved);
+        let text = previous.join("\n");
+        assert!(text.contains("72통을 Gmail과 연결했습니다"));
+        assert!(text.contains("원문 파일로 저장한 2통"));
+        assert!(text.contains("1통은 Gmail에 도착했는지만 확인합니다"));
+        assert!(!text.contains("마치지 못한 1통"));
     }
 
     #[test]

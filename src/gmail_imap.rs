@@ -631,7 +631,16 @@ async fn append<S: AsyncRead + AsyncWrite + Unpin + Debug + Send>(
         raw,
     )
     .await
-    .map_err(imap_error)?;
+    .map_err(|e| match e {
+        // async-imap 0.12 returns Append before sending the literal if it never
+        // receives a continuation. No/Bad are the tagged result of this APPEND.
+        // A rejection from a subsequent SELECT, FETCH or STORE is NOT equivalent.
+        async_imap::error::Error::Append => Error("gmail-append-not-sent"),
+        async_imap::error::Error::No(_) | async_imap::error::Error::Bad(_) => {
+            Error("gmail-append-rejected")
+        }
+        other => imap_error(other),
+    })?;
     *phase = "gmail-appended-lookup-timeout";
     let after = s.select("INBOX").await.map_err(imap_error)?;
     if after.uid_validity != Some(epoch) {
@@ -2195,6 +2204,48 @@ mod tests {
         for value in ["", "a\"b", "\r\nUID STORE 1", "한글"] {
             assert!(operation(value).is_err());
         }
+    }
+
+    #[tokio::test]
+    async fn only_a_refusal_of_append_or_missing_continuation_allows_a_fresh_delivery() {
+        let raw = marked(MIME, "test-1").unwrap();
+        let mail = delivery(raw.clone(), false);
+        for status in ["NO", "BAD"] {
+            for sent in [false, true] {
+                let mut write = append_step(&raw, false, false);
+                write.status = Some(status);
+                if !sent {
+                    write.literal = None;
+                }
+                let (mut s, server) = session(vec![step("SELECT \"INBOX\"", SELECT), write]).await;
+                let mut phase = "before";
+                let result = append(&mut s, &mail, None, 25000128, &mut phase, || Ok(())).await;
+                assert_eq!(
+                    result,
+                    Err(Error(if sent {
+                        "gmail-append-rejected"
+                    } else {
+                        "gmail-append-not-sent"
+                    }))
+                );
+                drop(s);
+                server.await.unwrap();
+            }
+        }
+        let mut after = step("SELECT \"INBOX\"", []);
+        after.status = Some("NO");
+        let (mut s, server) = session(vec![
+            step("SELECT \"INBOX\"", SELECT),
+            append_step(&raw, false, false),
+            after,
+        ])
+        .await;
+        let mut phase = "before";
+        let result = append(&mut s, &mail, None, 25000128, &mut phase, || Ok(())).await;
+        assert_eq!(result, Err(Error("imap-rejected")));
+        assert_eq!(phase, "gmail-appended-lookup-timeout");
+        drop(s);
+        server.await.unwrap();
     }
 
     #[tokio::test]

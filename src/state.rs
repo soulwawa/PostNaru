@@ -38,6 +38,12 @@ pub(crate) enum InitialCopy {
 pub struct QueueProgress {
     pub completed: usize,
     pub retrying: usize,
+    /// Subset of retrying. We can search again, but have no permission to resend.
+    #[serde(default)]
+    pub unconfirmed: usize,
+    /// Subset of held. The operator can request a one-way .eml recovery.
+    #[serde(default)]
+    pub recoverable_files: usize,
     pub held: usize,
     pub waiting: usize,
     #[serde(default)]
@@ -88,10 +94,20 @@ impl NaverUpdates {
 pub(crate) struct QueueHistory {
     pub counts: QueueProgress,
     pub trash_done: usize,
+    pub files_saved: usize,
     pub reasons: BTreeMap<String, usize>,
 }
 
 impl QueueProgress {
+    pub(crate) fn retry_label(self) -> &'static str {
+        if self.unconfirmed == 0 {
+            "자동 재확인"
+        } else if self.unconfirmed == self.retrying {
+            "도착 확인 중"
+        } else {
+            "처리 확인 중"
+        }
+    }
     pub fn total_label(self) -> String {
         let total = self.completed + self.retrying + self.held + self.waiting;
         let label = if self.dismissed > 0 {
@@ -124,13 +140,25 @@ impl QueueProgress {
 
 impl std::fmt::Display for QueueProgress {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let sep = if f.alternate() { "\n  " } else { " · " };
         write!(
             f,
-            "완료 {}통 · 자동 재확인 {}통 · 자동 처리 제외 {}통 · 처리 대기 {}통",
-            self.completed, self.retrying, self.held, self.waiting
+            "완료 {}통{sep}{} {}통{sep}자동 처리 제외 {}통{sep}처리 대기 {}통",
+            self.completed,
+            self.retry_label(),
+            self.retrying,
+            self.held,
+            self.waiting
         )?;
+        if self.unconfirmed > 0 {
+            write!(
+                f,
+                "{sep}Gmail 도착 여부만 조회 중인 {}통은 자동으로 다시 보내지 않습니다.",
+                self.unconfirmed
+            )?;
+        }
         for (label, count) in self.naver.rows() {
-            write!(f, " · {label} {count}통")?;
+            write!(f, "{sep}{label} {count}통")?;
         }
         Ok(())
     }
@@ -183,10 +211,23 @@ pub fn lock(dir: &Path) -> Result<File> {
 }
 
 pub fn is_running(dir: &Path) -> Result<bool> {
-    let file = OpenOptions::new()
+    let file = match OpenOptions::new()
         .read(true)
         .write(true)
-        .open(dir.join("instance.lock"))?;
+        .open(dir.join("instance.lock"))
+    {
+        Ok(file) => file,
+        // Older stopped backups only contain the DB and identity. A read-only
+        // status check must not create the lock file in the backup.
+        Err(e)
+            if e.kind() == std::io::ErrorKind::NotFound
+                && dir.join("postnaru.db").is_file()
+                && dir.join("identity").is_file() =>
+        {
+            return Ok(false);
+        }
+        Err(e) => return Err(e.into()),
+    };
     match file.try_lock() {
         Ok(()) => Ok(false),
         Err(std::fs::TryLockError::WouldBlock) => Ok(true),
@@ -473,6 +514,7 @@ impl State {
         let mut query = self.db.prepare_cached(
             "SELECT CASE WHEN stage='held' AND error='existing-mail-in-spam-or-trash' THEN 'discarded' ELSE stage END,
                     gmail_id IS NULL AND digest<>'' AND internal_date IS ?4
+                    AND NOT EXISTS(SELECT 1 FROM meta WHERE key='recovery-file:'||copies.operation)
              FROM copies WHERE folder=?1 AND epoch=?2 AND uid=?3",
         )?;
         let entry = query
@@ -488,7 +530,7 @@ impl State {
                 None => InitialCopy::New,
                 Some(("pending" | "prepared", _)) => InitialCopy::Queued,
                 Some(("linking" | "label_pending", _)) => InitialCopy::Linking,
-                Some(("done" | "gone" | "trash_done", _)) => InitialCopy::Completed,
+                Some(("done" | "gone" | "trash_done" | "file_saved", _)) => InitialCopy::Completed,
                 Some(("trash_pending", _)) => InitialCopy::Held,
                 Some(("held", _)) => InitialCopy::Held,
                 Some(("discarded", _)) => InitialCopy::Discarded,
@@ -561,6 +603,10 @@ impl State {
             match row.get::<_, String>(0)?.as_str() {
                 "dismissed" => counts.dismissed += n,
                 "done" | "gone" => counts.completed += n,
+                "file_saved" => {
+                    counts.completed += n;
+                    history.files_saved += n;
+                }
                 stage @ ("trash_done" | "moved") => {
                     counts.completed += n;
                     history.trash_done += n;
@@ -571,6 +617,9 @@ impl State {
                 "held" => {
                     counts.held += n;
                     let code = row.get::<_, Option<String>>(2)?;
+                    if code.as_deref().is_some_and(crate::recovery::file_candidate) {
+                        counts.recoverable_files += n;
+                    }
                     let reason = match row.get::<_, Option<bool>>(3)? {
                         Some(true) => UNCONFIRMED_MOVE,
                         Some(false) => UNCONFIRMED_TRASH_READ,
@@ -578,9 +627,11 @@ impl State {
                     };
                     *history.reasons.entry(reason.to_owned()).or_default() += n;
                 }
-                "in_flight" | "marker_only" | "retry_requested" | "label_pending" => {
-                    counts.retrying += n
+                "in_flight" | "marker_only" => {
+                    counts.unconfirmed += n;
+                    counts.retrying += n;
                 }
+                "retry_requested" | "label_pending" => counts.retrying += n,
                 "pending" | "prepared" | "linking" | "trash_pending" if row.get(1)? => {
                     counts.retrying += n
                 }
@@ -886,6 +937,18 @@ impl State {
         )?;
         Ok(())
     }
+    /// Wake scheduled work without changing the outcome or consent of any operation.
+    pub(crate) fn wake_retries(&self, folders: &[String]) -> Result<()> {
+        let scope = serde_json::to_string(folders).map_err(|_| Error("state-corrupt"))?;
+        self.db.execute(
+            "UPDATE copies SET retry_at=0 WHERE folder IN (SELECT value FROM json_each(?))
+             AND retry_at>0 AND error IS NOT NULL AND error<>'rate-limit'
+             AND stage IN ('prepared','pending','retry_requested','linking','label_pending',
+                           'in_flight','marker_only','done','trash_pending')",
+            [scope],
+        )?;
+        Ok(())
+    }
     pub(crate) fn retry_event(
         &self,
         event_id: i64,
@@ -911,7 +974,10 @@ impl State {
         gmail_id: &str,
         in_trash: bool,
     ) -> Result<()> {
-        self.db.execute("UPDATE copies SET stage='done',gmail_id=?1,last_seen=initial_seen,retry_at=0,error=NULL,
+        // An explicitly saved .eml is a one-way archive. Never enqueue a
+        // read or trash action against its Naver source.
+        self.db.execute("UPDATE copies SET stage=CASE WHEN EXISTS(SELECT 1 FROM meta WHERE key='recovery-file:'||copies.operation)
+            THEN 'file_saved' ELSE 'done' END,gmail_id=?1,last_seen=initial_seen,retry_at=0,error=NULL,
             trash_state=CASE WHEN gmail_id IS NOT NULL THEN trash_state WHEN NOT ?3 THEN 0
             ELSE max(trash_state, EXISTS(SELECT 1 FROM json_each((SELECT value FROM meta WHERE key='trash_baseline')) WHERE value=?1)) END
             WHERE id=?2", params![gmail_id,job.id,in_trash])?;
@@ -999,9 +1065,40 @@ impl State {
         Ok(())
     }
     pub fn recover_events(&self) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        // A read triggered by Trash may belong to a live link or to a one-off
+        // historical import. Only the former may resume tracking after review.
+        tx.execute(
+            "INSERT OR IGNORE INTO meta(key,value) SELECT 'read-link:'||operation,'1'
+            FROM copies WHERE stage='done' AND id IN (SELECT copy_id FROM events
+                WHERE stage='in_flight' AND action IN ('trash-read','trash-if-read'))",
+            [],
+        )?;
         self.db.execute("UPDATE events SET stage='skipped' WHERE action='read' AND stage='held' AND error='source-missing'", [])?;
         self.db.execute("UPDATE events SET stage='uncertain',error=CASE WHEN action='read' THEN 'read-write-outcome-unknown' ELSE 'trash-write-uncertain' END WHERE stage='in_flight'", [])?;
         self.db.execute("UPDATE copies SET stage='held',error='trash-write-uncertain' WHERE stage IN ('done','trash_pending') AND id IN (SELECT copy_id FROM events WHERE stage='uncertain' AND action<>'read')", [])?;
+        tx.commit()?;
+        Ok(())
+    }
+    pub(crate) fn confirm_read(&self, job: &Job) -> Result<()> {
+        let tx = self.db.unchecked_transaction()?;
+        let trash_reads = tx.execute(
+            "UPDATE events SET stage='done',error=NULL WHERE copy_id=? AND stage='uncertain'
+             AND action IN ('trash-read','trash-if-read')",
+            [job.id],
+        )?;
+        tx.execute("UPDATE events SET stage='done',error=NULL WHERE copy_id=? AND stage='uncertain' AND action='read'", [job.id])?;
+        if trash_reads > 0 {
+            let linked = tx.execute(
+                "DELETE FROM meta WHERE key=?",
+                [format!("read-link:{}", job.operation)],
+            )? == 1;
+            tx.execute("UPDATE copies SET stage=?1,error=NULL,retry_at=0,attempts=0
+                        WHERE id=?2 AND stage='held' AND error='trash-write-uncertain'
+                        AND NOT EXISTS (SELECT 1 FROM events WHERE copy_id=?2 AND stage='uncertain')",
+                        params![if linked { "done" } else { "trash_done" }, job.id])?;
+        }
+        tx.commit()?;
         Ok(())
     }
     fn cancel_trash_in(db: &Connection) -> Result<()> {

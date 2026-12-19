@@ -194,7 +194,7 @@ pub(crate) async fn verify<S: Source>(
         }
         if uid < floor {
             // A missing Gmail copy does not invalidate a verified Naver predecessor.
-            if !matches!(stage.as_str(), "done" | "gone")
+            if !matches!(stage.as_str(), "done" | "gone" | "file_saved")
                 || !source
                     .fetch(name, 0, uid)
                     .await?
@@ -204,7 +204,10 @@ pub(crate) async fn verify<S: Source>(
             }
             continue;
         }
-        if !matches!(stage.as_str(), "done" | "trash_done" | "in_flight" | "held") {
+        if !matches!(
+            stage.as_str(),
+            "done" | "trash_done" | "in_flight" | "held" | "file_saved"
+        ) {
             return Err(REGRESSED);
         }
         if !source

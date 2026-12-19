@@ -21,6 +21,8 @@
 - `check-config`는 이메일 주소와 앱 비밀번호의 형식만 검사합니다.
 - `check`는 두 계정에 로그인한 뒤 네이버 메일함별로 안 읽은 메일이 몇 통인지, 처음 설치한다면 몇 통을 가져올지 보여 줍니다. 본문을 열거나 메일, 라벨, 상태 DB를 바꾸지 않습니다.
 
+`check-config`와 `status`는 터미널에서 한국어로 안내합니다. 스크립트에서는 `docker compose run --rm -T bridge status`처럼 `-T`를 쓰면 JSON을 받습니다. 명령 뒤에 `--human` 또는 `--json`을 붙여 출력 형식을 지정할 수도 있습니다.
+
 기본 설정에서는 `EXAMINE`으로 시작점을 확인하고 `UID SEARCH UNSEEN UNDELETED`로 안 읽은 메일을 셉니다. 이전 메일까지 가져오도록 설정했을 때만 메일별 읽음 상태와 수신 시각을 조회합니다.
 
 `docker compose run --rm -T bridge check`의 JSON 결과는 검사 시점의 네이버 메일함을 기준으로 합니다.
@@ -57,7 +59,7 @@ UIDVALIDITY가 0이어도 연동할 수 있습니다. PostNaru는 기록해 둔 
 
 별도로 처리를 승인하지 않은 기존 스팸함·휴지통 메일은 `held`에 집계합니다. 다른 오류가 남아 있으면 `once`는 종료 코드 1을 반환합니다. 문제가 없는 메일은 이미 처리했을 수 있습니다.
 
-**실제 받은메일함에서 `once --max-copies 3`을 실행하면 개인 메일까지 가져올 수 있습니다.** 대신 별도 볼륨에서 `tests/inbox_canary.rs`를 사용하세요. 시험 목록에 등록한 최대 3통의 UID, 원문 해시, 수신 시각을 대조하고 일반 동기화 엔진으로 처리합니다. 목록의 지문도 DB에 저장합니다.
+**실제 받은메일함에서 `once --max-copies 3`을 실행하면 개인 메일까지 가져올 수 있습니다.** [개발자용 INBOX 시험](../tests/inbox_canary.rs)에는 별도 볼륨과 시험 목록이 필요합니다. 목록에 등록한 최대 3통의 UID, 원문 해시, 수신 시각을 대조하고 일반 동기화 엔진으로 처리합니다. 목록의 지문도 DB에 저장합니다.
 
 이 시험은 다른 새 메일을 의도적으로 건너뜁니다. 시험 이력을 일반 `once`나 `run`에 사용하거나 운영용으로 전환하지 마세요.
 
@@ -68,11 +70,11 @@ UIDVALIDITY가 0이어도 연동할 수 있습니다. PostNaru는 기록해 둔 
 | 목적 | 명령 |
 | --- | --- |
 | 연동 시작 또는 진행 화면 다시 열기 | `./scripts/start.sh` |
-| 최근 로그 50줄 보기 | `docker compose logs --tail 50 bridge` |
+| 최근 로그 50줄 보기 | `docker compose --profile live logs --tail 50 bridge` |
 | 저장된 처리 현황 보기 | `docker compose run --rm bridge status` |
-| 프로세스 실행 여부 확인 | `docker compose exec bridge postnaru health --liveness` |
-| 동기화가 정상적으로 진행되는지 확인 | `docker compose exec bridge postnaru health` |
-| 연동 중지 | `docker compose stop bridge` |
+| 프로세스 실행 여부 확인 | `docker compose --profile live exec bridge postnaru health --liveness` |
+| 동기화가 정상적으로 진행되는지 확인 | `docker compose --profile live exec bridge postnaru health` |
+| 연동 중지 | `docker compose --profile live stop bridge` |
 
 진행 화면에서 `Ctrl+C`를 누르면 화면만 닫힙니다. 연동까지 멈추려면 `S`를 누르세요. 처음에는 **계속 연동**이 선택되어 있습니다. `→`로 **연동 종료**를 선택하고 Enter를 누르면 중지합니다. `Esc`로 취소할 수 있습니다.
 
@@ -94,11 +96,12 @@ UIDVALIDITY가 0이어도 연동할 수 있습니다. PostNaru는 기록해 둔 
 
 #### 메일 수 읽기
 
-**전체**는 선택한 메일함에서 PostNaru가 추적하는 메일 수입니다. **연동 완료**, **자동 재확인**, **건너뛴 메일**, **처리 대기** 중 1통 이상인 항목만 보입니다. 알림을 닫으면 **표시 중**에는 화면에 남은 메일만 집계합니다.
+**전체**는 선택한 메일함에서 PostNaru가 추적하는 메일 수입니다. 한 통 이상인 항목만 보입니다. 알림을 닫으면 **표시 중**에는 화면에 남은 메일만 집계합니다.
 
 - **연동 완료 1통**과 **네이버 읽음 반영 대기 1통**은 같은 한 통일 수 있습니다. Gmail에 도착했고, 네이버에 읽음 표시를 하는 일만 남았습니다. **네이버 휴지통 이동 대기**도 마찬가지입니다. 아직 네이버에 변경을 요청하기 전이므로 연동이 재개되면 Gmail을 다시 확인합니다. 그사이 취소한 변경은 반영하지 않습니다.
 - **기존 2통 + 이번 25통**은 지금까지 건너뛴 메일이 총 27통이라는 뜻입니다. 다시 시작해도 이전 기록이 남습니다.
-- **자동 재확인**이 보이면 PostNaru가 Gmail에 메일이 도착했는지, 라벨이 붙었는지 등을 다시 확인합니다. **확인 필요**가 보이면 Enter로 안내를 확인하세요.
+- **자동 재확인**은 저장을 거절당한 메일을 다시 보내거나 라벨을 확인하는 등 PostNaru가 다시 시도할 작업입니다.
+- **도착 확인 중**은 보내는 도중 응답이 끊긴 경우입니다. Gmail에 이미 도착했는지만 조회합니다. 자동으로 다시 보내면 두 통이 생길 수 있습니다. 두 종류가 섞여 있으면 **처리 확인 중**으로 표시하고, 그중 도착 여부만 조회하는 통수를 따로 알려 줍니다.
 
 Enter를 누르면 읽음 반영 결과, 네이버 휴지통으로 옮긴 메일 수, 최근 오류 코드와 사유별로 건너뛴 메일 수를 볼 수 있습니다. Enter로 다음 쪽을 보고 마지막 쪽에서 접으세요.
 
@@ -115,7 +118,7 @@ Enter를 누르면 읽음 반영 결과, 네이버 휴지통으로 옮긴 메일
 
 원래 메일함으로 복원했거나 같은 메일이 여럿이면 결과를 확정할 수 없습니다. 알림은 계속 표시되며 15분 뒤부터 다시 확인합니다. 기다리지 않으려면 **`R` 지금 다시 확인**을 누르세요. 요청을 보내기 전에 실패했다면 설정과 양쪽 메일 상태를 확인한 뒤 이동을 다시 시도합니다.
 
-`docker compose logs bridge`에서 처리 결과를 시간순으로 볼 수 있습니다. **이번에 마치지 못한 확인**은 방금 끝내지 못한 작업만, **동기화 기록에 남은 확인 항목**은 이전 실행에서 남은 메일과 읽음 처리 문제까지 보여 줍니다.
+`docker compose --profile live logs bridge`에서 처리 결과를 시간순으로 볼 수 있습니다. **이번에 마치지 못한 확인**은 방금 끝내지 못한 작업만, **동기화 기록에 남은 확인 항목**은 이전 실행에서 남은 메일과 읽음 처리 문제까지 보여 줍니다.
 
 ### Docker 상태 읽기
 
@@ -125,7 +128,7 @@ Enter를 누르면 읽음 반영 결과, 네이버 휴지통으로 옮긴 메일
 - **일부 메일만 건너뛰면** 나머지 메일을 정상적으로 처리하는 동안 `health`는 성공할 수 있습니다. 크기 제한이나 원문 불일치 등 사유는 `status`와 진행 화면에 남습니다. `once`는 확인할 문제가 남으면 종료 코드 1을 반환합니다.
 - **계정이나 메일함에 문제가 있거나** 전송이나 네이버 변경 결과를 확인할 수 없으면 `health`가 실패합니다. 동기화 도중 60초 이상 작업 신호가 없어도 마찬가지입니다. 설정한 검사 간격과 연속 실패 횟수에 따라 Docker에 `unhealthy`가 표시됩니다.
 
-`last_cycle`은 최근에 메일함 확인을 시작한 시각이고, `last_success`는 마지막으로 확인을 정상 완료한 시각입니다. 둘 다 Unix 시간(초)입니다. 메일별·메일함별 상태는 `copies`, `events`, `issues`, `blocked_folders`에서 확인하세요.
+`docker compose run --rm bridge status --json`에서 `last_cycle`은 최근에 메일함 확인을 시작한 시각이고, `last_success`는 마지막으로 확인을 정상 완료한 시각입니다. 둘 다 Unix 시간(초)입니다. 메일별·메일함별 상태는 `copies`, `events`, `issues`, `blocked_folders`에서 확인하세요.
 
 **오류가 나도 연동 이력이 담긴 볼륨을 삭제하지 마세요.** 같은 디렉터리에서는 잠금이 중복 실행을 막지만 다른 경로에 복사한 DB까지 보호하지는 못합니다. 두 계정에 연결된 서비스는 하나만 실행하세요. 운영 전에 시험용 서비스도 종료하세요.
 
@@ -134,8 +137,28 @@ Enter를 누르면 읽음 반영 결과, 네이버 휴지통으로 옮긴 메일
 ### 종료와 재시도
 
 - `SIGTERM`이나 `SIGINT`를 받으면 대기를 취소하고 종료합니다. Docker가 기다리는 시간(`stop_grace_period`)은 20초입니다. 메일 서버에 변경을 요청한 뒤 응답을 받지 못했다면 다음 실행에서 결과를 확인합니다.
-- 인증·권한·용량 오류는 재시도 간격을 최대 1시간까지 늘립니다. 그 밖의 오류는 30초부터 간격을 늘립니다. 서버 연결 자체가 실패해도 같은 방식으로 기다리고 DB에 기록합니다.
-- 읽음 표시에는 다음 확인까지의 대기 시간 외에도 통신, 처리, 재시도 시간이 걸립니다.
+- 일시적인 연결 오류가 반복되면 기본 설정에서 1분, 2분, 4분, 이후 5분 간격으로 다시 시도합니다. 직접 설정한 조회 간격이 더 길면 그 간격을 따릅니다. 인증·권한·용량 오류나 서버의 요청 횟수 제한이 걸리면 최대 1시간 기다립니다.
+- 진행 화면에 **`T` 지금 재시도**가 보이면 대기를 끝내고 바로 확인할 수 있습니다. 서버의 요청 횟수 제한은 유지됩니다. `T`를 눌러도 도착 여부가 불분명한 메일을 다시 보내지는 않습니다.
+- 읽음 요청에 대한 응답을 받지 못하면 다음 동기화 때 네이버 원본을 조회합니다. 원문과 수신 시각이 같고 이미 읽음이면 완료로 기록합니다. 안 읽음으로 되돌렸거나 원본을 확인할 수 없으면 같은 요청을 반복하지 않습니다.
+
+### 메일 한 통 복구
+
+Gmail IMAP을 쓰고 있고, 네이버에는 원본이 남아 있는데 Gmail에서 메일을 찾을 수 없을 때 사용하세요. **두 계정의 메일은 확인 단계에서 바뀌지 않습니다.**
+
+1. 진행 화면에서 `S`를 누르고 **연동 종료**를 선택하세요. 화면을 닫았다면 `docker compose --profile live stop bridge`를 실행하세요.
+2. 설치 폴더에서 `docker compose run --rm bridge recover`를 실행하세요.
+3. 목록에서 한 통의 번호를 입력하고 제목과 받은 시각(한국 시간)을 확인하세요. 그냥 Enter를 누르면 취소됩니다.
+4. 진행하려면 `복구`를 입력한 뒤 Enter를 누르세요. `./scripts/start.sh`에서 **이어서 시작**을 선택하면 예약한 메일을 처리합니다.
+
+| 복구하는 이유 | 다음 연동에서 하는 일 |
+| --- | --- |
+| Gmail 도착 여부를 알 수 없음 | 전체보관함·스팸함·휴지통을 검색합니다. 같은 메일을 한 통 찾으면 기존 메일을 확인합니다. 검색이 모두 성공했고 찾지 못했을 때만 한 번 더 보냅니다. Gmail 검색에서 빠진 메일은 중복될 수 있습니다. |
+| 연동 시작 시각과 겹치거나 원문과 수신 시각이 같은 메일이 여럿임 | 선택한 네이버 원문을 `original.eml` 파일로 첨부해 Gmail에 저장합니다. |
+| 원문에 PostNaru가 사용하는 헤더가 이미 있거나 줄바꿈 형식이 다름 | 같은 방식으로 원문 파일을 첨부합니다. |
+
+원문 파일로 복구한 메일을 Gmail에서 읽거나 휴지통에 넣어도 네이버 원본은 그대로입니다. 첨부용으로 변환한 뒤 크기 제한(기본 25,000,000바이트)을 넘으면 저장하지 않습니다.
+
+이전 버전에서 전송을 마치지 못한 경우, 당시 기록만으로 Gmail이 저장을 거절했는지 알 수 없으면 **도착 확인 중**에 남습니다. Gmail 스팸함이나 휴지통에서 같은 메일을 찾아 건너뛴 경우는 복구 목록에서 제외합니다.
 
 ## 백업, 복원, 업데이트
 
@@ -166,6 +189,16 @@ Enter를 누르면 읽음 반영 결과, 네이버 휴지통으로 옮긴 메일
 
 백업에 성공하면 파일 경로가 나옵니다. 실패했다면 연동을 멈춘 채 원인을 확인하세요. `.part` 파일로 복원하지 마세요.
 
+#### Docker 없이 실행하는 경우
+
+로컬에 `postnaru` 실행 파일과 기존 `config.toml`이 있고 계정 환경 변수가 설정되어 있다면, 연동을 중지한 뒤 아래 명령으로 이력만 백업할 수 있습니다.
+
+```sh
+postnaru --config ./config.toml backup --output "$PWD/backups/state-$(date +%Y%m%d-%H%M%S)-$$"
+```
+
+새 폴더에 `postnaru.db`, `identity`, `instance.lock`이 저장됩니다. 기존 폴더에는 덮어쓰지 않습니다. 설정 파일을 `config.backup.toml`로 복사하고 복사본의 `state_dir`만 새 폴더의 절대 경로로 바꾼 뒤 `postnaru --config ./config.backup.toml status`로 확인하세요. 잠금 파일이 없는 이전 버전의 백업도 조회할 수 있습니다. 아래 Docker 복원 절차에는 위에서 만든 `.tar` 파일을 사용하세요.
+
 ### 같은 이력으로 업데이트
 
 백업을 마친 뒤 새 버전의 소스와 기존 `.env`가 있는 폴더에서 실행하세요. **이 명령은 기존 연동을 다시 시작합니다.** 처음 설치한다면 [설치 안내](installation.md#처음-시작하기)를 따르세요.
@@ -182,19 +215,21 @@ Enter를 누르면 읽음 반영 결과, 네이버 휴지통으로 옮긴 메일
 )
 ```
 
-첫 동기화가 끝나면 `docker compose exec bridge postnaru health`와 `docker compose exec bridge postnaru status`로 결과를 확인하세요.
+첫 동기화가 끝나면 `docker compose --profile live exec bridge postnaru health`와 `docker compose --profile live exec bridge postnaru status`로 결과를 확인하세요.
 
 ### 원래 볼륨을 보존하며 복원
 
 백업 이후 두 메일함에서 무엇이 바뀌었는지 먼저 확인하세요. 오래된 이력으로 시작하면 같은 메일을 두 번 가져올 수 있습니다.
 
-기존 서비스는 멈춰 두세요. 첫 줄에 직접 만든 백업 파일의 경로를 넣으세요. 아래 명령은 새 프로젝트의 빈 볼륨에 복원한 뒤 계정을 확인합니다. 연동은 시작하지 않습니다.
+기존 서비스는 멈춰 두세요. 경로를 물으면 직접 만든 백업 파일의 경로를 입력하세요. 아래 명령은 새 프로젝트의 빈 볼륨에 복원한 뒤 계정을 확인합니다. 연동은 시작하지 않습니다.
 
 ```sh
-archive='backups/백업파일명.tar'
 restore="postnaru-restore-$(date +%Y%m%d-%H%M%S)-$$"
 (
   set -eu
+  printf '복원할 .tar 파일 경로  › '
+  IFS= read -r archive
+  case "$archive" in *.tar) ;; *) exit 1 ;; esac
   test -s "$archive"
   if docker volume inspect "${restore}_state" >/dev/null 2>&1; then exit 1; fi
   docker compose -p "$restore" run --rm --no-deps -T --entrypoint tar bridge -C /state -xf - < "$archive"
@@ -213,7 +248,15 @@ restore="postnaru-restore-$(date +%Y%m%d-%H%M%S)-$$"
 
 `docker compose --profile live down`은 현재 프로젝트의 컨테이너와 네트워크를 제거합니다. 이력은 남으므로 `./scripts/start.sh`로 다시 시작할 수 있습니다.
 
-**`docker compose --profile live down -v`는 연동 이력까지 영구 삭제합니다.** 삭제를 명시적으로 결정한 경우에만 프로젝트 이름과 백업을 확인하고 실행하세요. 양쪽 메일함과 로컬 `.env`는 그대로 남습니다.
+### 완전히 제거하기
+
+**삭제해도 네이버와 Gmail에 있는 메일과 라벨은 그대로 남습니다.** 이력을 지우면 재설치할 때 같은 메일을 다시 가져올 수 있습니다. 나중에 이어서 쓸 계획이라면 [이력을 백업](#연동-이력-백업)하고 위의 컨테이너 제거까지만 진행하세요.
+
+1. 설치 폴더에서 `docker compose --profile live ps -a`와 `docker compose --profile live config --volumes`로 대상 프로젝트와 볼륨을 확인하세요. 기본 프로젝트는 `postnaru`이고 이력 볼륨은 `postnaru_state`입니다. 다른 설치와 공유 중이라면 삭제하지 마세요.
+2. **이력도 영구 삭제할 때만** `docker compose --profile live down -v`를 실행하세요. 해당 프로젝트의 컨테이너, 네트워크, 연동 이력 볼륨이 삭제됩니다.
+3. `docker image ls --filter 'reference=postnaru:*'`로 이미지를 확인하세요. 다른 설치에서 쓰지 않는다면 `docker image rm postnaru:local`로 제거하세요. 직접 만든 `postnaru:rollback`이 남아 있다면 같은 방법으로 정리하세요.
+4. [네이버와 Google의 앱 비밀번호 관리 화면](installation.md#앱-비밀번호-준비)에서 PostNaru 전용으로 만든 비밀번호를 각각 취소하세요.
+5. 보관할 변경사항과 백업을 다른 곳으로 옮긴 뒤 설치 폴더를 삭제하세요. 숨김 파일 `.env`와 별도로 보관한 설정·백업 파일도 확인하세요.
 
 ### 기존 설정과 이력 유지
 
@@ -250,7 +293,7 @@ restore="postnaru-restore-$(date +%Y%m%d-%H%M%S)-$$"
 
 ## 기존 Gmail API 설치의 인증
 
-앱 비밀번호로 연결한다면 `authorize`는 필요 없습니다. 기존 Gmail API 사용자가 다시 인증할 때는 브라우저가 있는 컴퓨터에서 `postnaru authorize`를 직접 실행하세요. 인증 응답은 `127.0.0.1`에서만 받습니다. 컨테이너 안에서 실행하면 일반적인 Docker 포트 전달로는 호스트 브라우저가 연결할 수 없습니다.
+앱 비밀번호로 연결한다면 `authorize`는 필요 없습니다. 기존 Gmail API 사용자가 다시 인증할 때는 브라우저가 있는 컴퓨터에 `postnaru` 실행 파일을 준비하세요. `postnaru authorize --help`에서 `--client-file`(기존 OAuth 클라이언트 파일)과 `--output`(새 토큰 파일) 지정 방법을 확인하세요. 인증 응답은 `127.0.0.1`에서만 받습니다. 컨테이너 안에서 실행하면 일반적인 Docker 포트 전달로는 호스트 브라우저가 연결할 수 없습니다.
 
 ## 이전 Google Cloud 프로젝트 정리
 
@@ -269,7 +312,7 @@ restore="postnaru-restore-$(date +%Y%m%d-%H%M%S)-$$"
 **네이버 휴지통과 연동 이력을 지우지 마세요.** 두 기록이 있어야 PostNaru가 옮긴 메일을 확인할 수 있습니다.
 
 1. 실행 중이라면 `./scripts/start.sh`로 진행 화면을 여세요. **연동 멈춤** 아래에 멈춘 메일함과 다른 메일함의 진행 여부가 나옵니다. Enter로 이유와 진단 코드를 확인하세요.
-2. `docker compose exec bridge postnaru status`에서 `blocked_folders`가 1 이상인지 확인하세요. 중지한 상태라면 `docker compose run --rm --no-deps -T bridge status`를 쓰세요.
+2. `docker compose --profile live exec -T bridge postnaru status`에서 `blocked_folders`가 1 이상인지 확인하세요. 중지한 상태라면 `docker compose run --rm --no-deps -T bridge status`를 쓰세요.
 3. 이전 버전이라면 [백업 후 업데이트](#백업-복원-업데이트)하세요.
 
 업데이트 후에는 옮긴 메일의 원문과 받은 시각을 대조합니다. 이전 메일을 Gmail에서 영구 삭제했더라도 네이버 원본을 확인할 수 있으면 연동을 재개합니다. Gmail에서 지운 메일은 다시 가져오지 않습니다. 대조하는 동안 메일을 옮기거나 읽음 상태를 바꾸지도 않습니다.
@@ -288,7 +331,7 @@ restore="postnaru-restore-$(date +%Y%m%d-%H%M%S)-$$"
 | `naver-authentication` | 네이버에서 IMAP을 켰는지, `.env`의 `NAVER_EMAIL`과 네이버 앱 비밀번호가 맞는지 확인하세요. |
 | `naver-folder-not-receiving`, `naver-folder-unavailable` | `NAVER_EXTRA_FOLDERS`에는 IMAP에서 메일을 받을 수 있는 개인 메일함만 남기세요. |
 | `authentication`, `permission` | 해당 계정의 IMAP 설정과 앱 비밀번호를 확인하세요. 설정을 바꿨다면 새 컨테이너에서 실행하세요. |
-| `gmail-label-invalid` | 영문, 숫자, 하이픈, 밑줄로 이름을 지으세요. 시작 화면에서 **라벨 끄기**를 선택하거나 중지한 뒤 `label --off`를 실행해도 됩니다. |
+| `gmail-label-invalid` | 영문, 숫자, 하이픈, 밑줄로 이름을 지으세요. 시작 화면에서 **라벨 끄기**를 선택하거나 중지한 뒤 `docker compose run --rm bridge label --off`를 실행해도 됩니다. |
 | `account-or-transport-changed`, `account-or-label-changed` | 이력을 처음 만들 때 쓴 두 계정과 연결 방식을 확인하세요. 구형 볼륨이라면 당시 라벨 이름도 확인하세요. |
 | `rate-limit`, `provider-transient`, `network` | 다음 시도까지 남은 시간, 조회 간격과 메일 수를 확인하세요. 서버가 보낸 오류 본문은 로그에 저장하지 않습니다. |
 | `gmail-imap-capability-unconfirmed` | Gmail에 다시 연결했지만 메일 ID와 라벨 기능을 지원하는지 확인하지 못했습니다. |
@@ -299,7 +342,9 @@ restore="postnaru-restore-$(date +%Y%m%d-%H%M%S)-$$"
 
 | 상태 또는 오류 | 의미와 다음 동작 |
 | --- | --- |
-| `held / ambiguous-arrival` | 예전에 옮긴 메일이거나 시작 시각과 같은 초에 도착했거나 원문과 수신 시각이 같은 메일이 있습니다. 자동으로 다시 가져오지 않습니다. |
+| `gmail-append-rejected`, `gmail-append-not-sent` | Gmail이 저장을 거절했거나 본문을 보내기 전에 작업이 끊겼습니다. 자동으로 전송을 재시도합니다. |
+| `ambiguous-arrival`, `non-crlf-mime`, `reserved-header-present` | 수신 시각이나 원문 형식 때문에 건너뛰었습니다. [한 통씩 복구](#메일-한-통-복구)하면 Gmail에 원문 파일로 저장합니다. |
+| `file_saved` | Gmail에 원문 파일을 저장했습니다. 이 메일의 읽음과 휴지통 이동은 네이버에 반영하지 않습니다. |
 | `in_flight` | 보낸 메일이 Gmail에 도착했는지 확인 중입니다. 이전 전송 표식을 찾고, IMAP으로 과거 메일을 가져올 때는 기존 Gmail 원문도 비교합니다. |
 | `marker_only` | 도착을 확인하지 못한 메일이 이번에 고른 범위에서 빠졌습니다. 이전 전송 표식만 계속 조회합니다. |
 | `linking`, `existing-link-unavailable` | 원문이 같은 Gmail 메일의 ID를 저장했습니다. 다음 시도에 ID와 원문을 다시 확인하고 라벨을 붙입니다. |
@@ -307,7 +352,7 @@ restore="postnaru-restore-$(date +%Y%m%d-%H%M%S)-$$"
 | `existing-multiple-matches` | 같은 Message-ID를 가진 메일이 여러 통이라 한 통을 고를 수 없습니다. |
 | `existing-already-linked` | 이 Gmail 메일은 이미 다른 네이버 원본과 연결돼 있습니다. |
 | `existing-mail-in-spam-or-trash` | Gmail 스팸함이나 휴지통에 같은 Message-ID를 가진 메일이 있어 건너뛰었습니다. |
-| `retry_requested` | 처음 가져올 안 읽은 메일 중 도착을 확인하지 못한 메일입니다. Gmail 검색을 모두 마치고도 찾지 못할 때만 한 번 다시 보냅니다. |
+| `retry_requested` | 사용자가 복구를 선택한 메일입니다. Gmail 조회가 끝나고 이전 전송을 찾지 못해야 보냅니다. |
 
 #### 네이버 원본과 메일함
 
@@ -315,7 +360,7 @@ restore="postnaru-restore-$(date +%Y%m%d-%H%M%S)-$$"
 | --- | --- |
 | 네이버 읽음 반영 대기 / 휴지통 이동 대기 (`pending`) | 아직 변경 요청을 보내지 않았습니다. 연결이 복구되면 같은 Gmail 메일의 현재 상태와 네이버 원본을 대조해 자동으로 시도합니다. |
 | `mapping-unavailable` | 두 계정에서 어떤 메일이 서로 연결됐는지 확인할 수 없습니다. 양쪽에서 위치와 읽음 상태를 확인하세요. 이전에 멈춘 읽음·이동 요청은 자동으로 실행하지 않습니다. 현재 연동하는 메일에 이런 요청이 남으면 `health`가 실패합니다. |
-| 네이버 반영 확인 필요 (`held` 또는 `uncertain`) | 휴지통 이동 결과는 자동 조회하거나 진행 화면에서 `R`로 확인합니다. 읽음 반영 결과가 불확실하면 네이버에서 해당 메일의 읽음 상태를 확인하세요. |
+| 네이버 반영 확인 필요 (`held` 또는 `uncertain`) | 휴지통 이동 결과는 자동 조회하거나 진행 화면에서 `R`로 확인합니다. 읽음 요청에 대한 응답이 끊기면 같은 원본이 네이버에서 읽음인지 다시 확인합니다. |
 | `uidnext-regressed` | 최근 메일 번호가 작아졌습니다. 위의 안내대로 휴지통과 이력을 보존하세요. |
 | `uidvalidity-changed`, `source-uid-reused` | 메일함 식별 값이 바뀌었거나 이전 메일 번호가 재사용되어 해당 메일함을 중지했습니다. 이력을 지우거나 임의로 차단을 해제하지 마세요. |
 | `trash-preview-changed`, `trash-no-longer-eligible` | 미리보기 뒤 메일을 복원했거나 상태가 바뀌어 제외했습니다. 필요하면 설정에서 다시 미리보세요. |
@@ -341,6 +386,6 @@ restore="postnaru-restore-$(date +%Y%m%d-%H%M%S)-$$"
 | `state-missing-restore-required`, `state-corrupt`, `activation-incomplete` | 이력 폴더를 그대로 두고 백업과 마지막으로 저장한 시작점을 확인하세요. 자동으로 초기화하지 않습니다. |
 | `instance-locked` | 다른 작업이 실행 중입니다. 잠금 파일을 지우지 마세요. |
 
-**건너뛴 메일은 Gmail에서 복원하거나 서비스를 재시작해도 자동으로 다시 가져오지 않습니다.** 강제로 다시 보내거나 제외를 해제하는 명령은 없습니다. DB를 직접 수정하지 말고 백업한 뒤 해당 메일의 기록을 확인하세요. 이전 전송 결과가 불분명한 동안에는 새로 복사하지 않습니다. 다른 메일과 메일함은 계속 처리할 수 있습니다.
+**건너뛴 메일은 서비스를 재시작해도 자동으로 다시 가져오지 않습니다.** [복구할 수 있는 경우](#메일-한-통-복구)를 먼저 확인하세요. DB를 직접 수정하거나 삭제하지 마세요. 다른 메일과 메일함은 계속 처리할 수 있습니다.
 
 이전 실계정 시험과 현재 IMAP 방식의 검증 범위는 별도로 기록했습니다. [검증 기록](verification.md)
