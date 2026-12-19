@@ -83,6 +83,15 @@ if __name__ == "__main__":
     ], 38)
     assert running_bridge() == original_bridge, "Closing the screen must leave the same worker running"
     session([
+        ("T 지금 재시도", b"t"),
+        ("대기를 끝내고 지금 다시 확인합니다.", None),
+        ("T 지금 재시도", b"\x03"),
+        ("다시 보려면 ./scripts/start.sh", None),
+    ], 82)
+    assert running_bridge() == original_bridge, "Retry must wake the same worker"
+    logs = subprocess.check_output(["docker", "compose", "logs", "--no-color", "bridge"], text=True)
+    assert "120초 뒤에 다시 시도합니다." in logs, "Retry did not advance the network-isolated worker"
+    session([
         ("S 연동 종료", b"s"),
         ("[ › 계속 연동 ]", b"\x1b[C"),
         ("[ › 연동 종료 ]", b"\r"),

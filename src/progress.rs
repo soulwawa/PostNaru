@@ -53,6 +53,8 @@ pub struct Frame {
     work: Option<ReportedWork>,
     #[serde(default)]
     retry_wait: bool,
+    #[serde(skip)]
+    poll_now: bool,
     #[serde(default)]
     skip_token: Option<String>,
     #[serde(default)]
@@ -93,7 +95,8 @@ enum FollowUp {
 impl Notice {
     fn new(error: Error, waiting: bool) -> Self {
         let follow_up = match error.0 {
-            "authentication"
+            "copy-outcome-unknown"
+            | "authentication"
             | "gmail-authentication"
             | "naver-authentication"
             | "permission"
@@ -119,7 +122,8 @@ impl Notice {
             | "naver-before-write-timeout"
             | "seen-not-permanent"
             | "naver-trash-unavailable"
-            | "copy-outcome-unknown"
+            | "gmail-append-not-sent"
+            | "gmail-append-rejected"
             | "copy-label-unverified" => FollowUp::RetryMail,
             _ => FollowUp::Info,
         };
@@ -132,10 +136,20 @@ impl Notice {
     fn presentation(&self) -> (&'static str, &'static str, Style) {
         match self.follow_up {
             FollowUp::RetryMail => (
-                "자동 재확인",
                 if matches!(
                     self.code.as_str(),
-                    "copy-label-unverified" | "gmail-append-response-timeout"
+                    "gmail-append-not-sent" | "gmail-append-rejected"
+                ) {
+                    "재전송 대기"
+                } else {
+                    "자동 재확인"
+                },
+                if matches!(
+                    self.code.as_str(),
+                    "copy-label-unverified"
+                        | "gmail-append-response-timeout"
+                        | "gmail-append-not-sent"
+                        | "gmail-append-rejected"
                 ) {
                     "다른 메일은 계속 처리합니다."
                 } else {
@@ -302,12 +316,48 @@ impl Frame {
         !self.paused.is_empty()
             || self.notice.is_some()
             || self.counts.is_some_and(|c| {
-                c.held > 0 || c.completed_moves > 0 || c.naver.rows().next().is_some()
+                c.held > 0
+                    || c.unconfirmed > 0
+                    || c.completed_moves > 0
+                    || c.naver.rows().next().is_some()
             })
     }
 
     fn naver_lines(&self, layout: &Layout, details: bool) -> Vec<String> {
         let mut lines = Vec::new();
+        if let Some(c) = self.counts.filter(|c| c.unconfirmed > 0) {
+            let msg = format!(
+                "{}통은 Gmail에 도착했는지만 확인합니다. 자동으로 다시 보내지 않습니다.",
+                c.unconfirmed
+            );
+            lines.extend(layout.wrap(msg.split_whitespace(), " "));
+        }
+        if details
+            && self
+                .counts
+                .is_some_and(|c| c.unconfirmed + c.recoverable_files > 0)
+        {
+            if self.counts.is_some_and(|c| c.recoverable_files > 0) {
+                lines.extend(
+                    layout.wrap(
+                        "형식이나 수신 시각 때문에 건너뛴 메일은 원문 파일로 가져올 수 있습니다."
+                            .split_whitespace(),
+                        " ",
+                    ),
+                );
+            }
+            lines.extend(
+                layout.wrap(
+                    "Gmail IMAP에서 한 통씩 복구하려면 연동을 멈추고 아래 명령을 실행하세요."
+                        .split_whitespace(),
+                    " ",
+                ),
+            );
+            lines.extend(layout.wrap(
+                "docker compose run --rm bridge recover".split_whitespace(),
+                " ",
+            ));
+        }
         for (i, folder) in self.paused.iter().enumerate() {
             let extra = if !details && self.paused.len() > 1 {
                 format!(" 외 {}개", self.paused.len() - 1)
@@ -389,6 +439,8 @@ impl Frame {
         }
         self.reasons = reasons;
         if self.notice.as_ref().is_some_and(|n| match n.code.as_str() {
+            "copy-outcome-unknown" => counts.unconfirmed == 0,
+            "naver-read-timeout" | "read-write-outcome-unknown" => counts.naver.read_check == 0,
             "trash-write-uncertain" | "naver-trash-timeout" => {
                 counts.naver.move_check + counts.naver.read_check == 0
             }
@@ -582,6 +634,20 @@ impl Frame {
         }
     }
 
+    fn can_retry(&self) -> bool {
+        self.next_check.is_some()
+            && !self.notice.as_ref().is_some_and(|n| n.code == "rate-limit")
+            && (self.retry_wait
+                || self.counts.is_some_and(|c| {
+                    c.retrying + c.naver.read_pending + c.naver.move_pending + c.naver.read_check
+                        > 0
+                }))
+    }
+
+    pub fn take_retry(&mut self) -> bool {
+        std::mem::take(&mut self.poll_now)
+    }
+
     fn live_status(&self, time: i64) -> (String, String, String) {
         if let Some(at) = self.next_check {
             let left = at.saturating_sub(time);
@@ -695,10 +761,12 @@ impl Frame {
         let available = room.saturating_sub(panel.len());
         if naver.len() > available.saturating_sub(3) {
             naver = if available > 1 {
-                vec![layout.clip(if self.paused.is_empty() {
-                    "네이버 반영 상태 · Enter로 확인"
-                } else {
+                vec![layout.clip(if !self.paused.is_empty() {
                     "메일함 연동 멈춤 · Enter로 확인"
+                } else if self.counts.is_some_and(|c| c.unconfirmed > 0) {
+                    "Gmail 도착 확인 중 · Enter로 확인"
+                } else {
+                    "네이버 반영 상태 · Enter로 확인"
                 })]
             } else {
                 Vec::new()
@@ -757,7 +825,12 @@ impl Frame {
             if layout.height >= 18 {
                 lines.push(String::new());
             }
-            let labels = ["연동 완료", "자동 재확인", "건너뛴 메일", "처리 대기"];
+            let labels = [
+                "연동 완료",
+                counts.retry_label(),
+                "건너뛴 메일",
+                "처리 대기",
+            ];
             let metrics: Vec<_> = labels
                 .into_iter()
                 .zip(values)
@@ -798,7 +871,7 @@ impl Frame {
                 && lines[header_len..].iter().filter(|r| !r.is_empty()).count() + metrics.len()
                     > summary_room
             {
-                let short = ["완료", "자동 재확인", "건너뜀", "대기"];
+                let short = ["완료", counts.retry_label(), "건너뜀", "대기"];
                 let groups = metrics
                     .iter()
                     .map(|&(i, (_, n))| format!("{} {n}통", short[i]))
@@ -918,8 +991,11 @@ impl Frame {
             if updates.read_pending + updates.move_pending > 0 {
                 details.extend(layout.wrap("대기 중인 작업은 Gmail 상태와 네이버 원본을 다시 확인한 뒤 자동으로 시도합니다.".split_whitespace(), " "));
             }
-            if updates.read_check + updates.move_check > 0 {
-                details.extend(layout.wrap("확인 필요 항목은 자동으로 다시 실행하지 않습니다. 네이버에서 읽음 상태나 원본의 위치를 확인해 주세요.".split_whitespace(), " "));
+            if updates.read_check > 0 {
+                details.extend(layout.wrap("읽음 요청의 응답이 끊기면 네이버 원본을 다시 확인합니다. 원본이 아직 안 읽은 상태라면 네이버에서 직접 읽음으로 표시해 주세요. 같은 요청은 자동으로 다시 실행하지 않습니다.".split_whitespace(), " "));
+            }
+            if updates.move_check > 0 {
+                details.extend(layout.wrap("휴지통 이동 요청은 자동으로 다시 실행하지 않습니다. 네이버에서 원본의 위치를 확인해 주세요.".split_whitespace(), " "));
             }
         }
         if let Some(notice) = &self.notice {
@@ -958,10 +1034,13 @@ impl Frame {
                 details.extend(layout.wrap(GMAIL_SKIPPED.split_whitespace(), " "));
             }
             if self.reasons.contains_key(UNCONFIRMED_TRASH_READ) {
-                details.extend(layout.wrap(
-                    "읽음 표시가 바뀌었는지는 네이버에서 확인할 수 있습니다.".split_whitespace(),
-                    " ",
-                ));
+                details.extend(
+                    layout.wrap(
+                        "네이버 원본을 다시 조회해 읽음으로 확인되면 완료로 표시합니다."
+                            .split_whitespace(),
+                        " ",
+                    ),
+                );
             }
         }
         if self
@@ -1009,6 +1088,7 @@ impl Frame {
             .contains_key(UNCONFIRMED_MOVE)
             .then_some("R 지금 다시 확인")
             .into_iter()
+            .chain(self.can_retry().then_some("T 지금 재시도"))
             .chain(
                 (self.current_skip.is_some()
                     && self.reasons.get(GMAIL_SKIPPED).copied().unwrap_or(0) > 1)
@@ -1048,6 +1128,7 @@ pub struct Feed {
 
 enum Action {
     Review,
+    Retry,
     Dismiss(String),
 }
 
@@ -1055,6 +1136,7 @@ impl Action {
     fn parse(data: &[u8]) -> Option<Self> {
         match data {
             b"R" => Some(Self::Review),
+            b"T" => Some(Self::Retry),
             [b'D', token @ ..] if token.len() == 64 && token.iter().all(u8::is_ascii_hexdigit) => {
                 Some(Self::Dismiss(std::str::from_utf8(token).ok()?.to_owned()))
             }
@@ -1065,6 +1147,7 @@ impl Action {
     async fn send(&self, dir: &Path) -> io::Result<()> {
         let wire = match self {
             Self::Review => "R".to_owned(),
+            Self::Retry => "T".to_owned(),
             Self::Dismiss(token) => format!("D{token}"),
         };
         UnixDatagram::unbound()?
@@ -1132,6 +1215,15 @@ impl Feed {
                 Err(e) => return Err(e.into()),
             };
             match Action::parse(&data[..n]) {
+                Some(Action::Retry) => {
+                    if frame.can_retry() && !frame.poll_now {
+                        state.wake_retries(folders)?;
+                        frame.poll_now = true;
+                        frame.reply("대기를 끝내고 지금 다시 확인합니다.".into());
+                    } else {
+                        frame.reply("지금은 재시도 대기 중인 작업이 없습니다.".into());
+                    }
+                }
                 Some(Action::Review) => {
                     *review_requested = true;
                     frame.reply("네이버 휴지통 재확인을 요청했습니다.".into());
@@ -1354,6 +1446,10 @@ pub async fn monitor(config: &Config, can_stop: bool) -> Result<MonitorExit> {
                     other => other?,
                 };
                 match (confirm, key) {
+                    (None, Key::Char('t' | 'T')) if pending_action.is_none() && frame.can_retry() => {
+                        Action::Retry.send(dir).await?;
+                        pending_action = Some((frame.action_serial, "재시도를 요청했습니다."));
+                    }
                     (None, Key::Char('r' | 'R')) if pending_action.is_none() && frame.reasons.contains_key(UNCONFIRMED_MOVE) => {
                         Action::Review.send(dir).await?;
                         pending_action = Some((frame.action_serial, "재확인을 요청했습니다. 진행 중인 작업이 끝나면 확인합니다."));
@@ -1807,6 +1903,52 @@ mod tests {
     }
 
     #[test]
+    fn recovery_detail_separates_arrival_search_from_automatic_retries() {
+        for (retrying, label) in [(1, "도착 확인 중"), (2, "처리 확인 중")] {
+            let mut frame = Frame::default();
+            frame.observe(
+                QueueProgress {
+                    retrying,
+                    unconfirmed: 1,
+                    held: 1,
+                    recoverable_files: 1,
+                    ..Default::default()
+                },
+                exclusions("non-crlf-mime", 1),
+                None,
+            );
+            frame.wait_until(160, None);
+            for (width, height) in [(76, 24), (38, 15)] {
+                let layout = Layout { width, height };
+                let (rows, _) = frame.lines(&layout, None, 100, true);
+                let text = screen_text(&rows);
+                assert!(
+                    text.contains(label) && text.contains("T 지금 재시도"),
+                    "{text}"
+                );
+                let pages = frame.lines(&layout, Some(0), 100, true).1;
+                let detail = (0..pages)
+                    .map(|page| {
+                        let lines = frame.lines(&layout, Some(page), 100, true).0;
+                        assert!(
+                            lines.len() <= height
+                                && lines.iter().all(|l| measure_text_width(l) <= width)
+                        );
+                        screen_text(&lines)
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                assert!(
+                    detail.contains("자동으로 다시 보내지 않습니다.")
+                        && detail.contains("원문 파일로")
+                        && detail.contains("docker compose run --rm bridge recover"),
+                    "{detail}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn older_frames_only_attribute_exclusions_with_a_recorded_reason() {
         let saved = r#"{"counts":{"completed":0,"retrying":0,"held":5,"waiting":0},"previous_held":3,"reasons":{"네이버 원본 없음":2},"activity":"","issue":"","next_check":null}"#;
         let frame: Frame = serde_json::from_str(saved).unwrap();
@@ -2008,7 +2150,10 @@ mod tests {
             height: 24,
         };
         for (error, expected) in [
-            (Error("naver-read-timeout"), "읽음 상태를 확인해 주세요."),
+            (
+                Error("naver-read-timeout"),
+                "네이버 원본이 읽음 상태인지 확인합니다.",
+            ),
             (Error("permission"), "메일 접근 권한을 확인해 주세요."),
             (Error("future-mail-error"), "이번 작업을 마치지 못했습니다."),
         ] {

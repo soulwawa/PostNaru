@@ -36,11 +36,17 @@ pub(crate) fn screen_text(value: &str) -> String {
     text.trim().to_owned()
 }
 
-fn subject(raw: &[u8]) -> Option<String> {
+pub(crate) fn subject(raw: &[u8]) -> Option<String> {
     // A malformed message must not make the terminal parse a whole attachment as headers.
     let prefix = &raw[..raw.len().min(MAX_TRACE_BYTES)];
-    let end = prefix.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let (headers, _) = mailparse::parse_headers(&prefix[..end + 4]).ok()?;
+    let end = prefix
+        .windows(4)
+        .position(|w| w == b"\r\n\r\n")
+        .map(|i| i + 4)
+        .into_iter()
+        .chain(prefix.windows(2).position(|w| w == b"\n\n").map(|i| i + 2))
+        .min()?;
+    let (headers, _) = mailparse::parse_headers(&prefix[..end]).ok()?;
     match headers.get_all_headers("Subject").as_slice() {
         [] => Some("(제목 없음)".into()),
         [header] => {

@@ -4,10 +4,10 @@
 
 ## 새 메일 최대 3통으로 시험하기
 
-**네이버에 빈 시험용 폴더를 만들고 Gmail에서 쓰지 않는 라벨 이름을 정하세요.** `--max-copies`는 복사를 시도할 횟수만 제한합니다. 받은메일함에서 시험하면 그사이 도착한 개인 메일까지 가져올 수 있습니다.
+**네이버에 빈 시험용 폴더를 만드세요.** 아래 명령이 시험용 라벨 이름을 정합니다. `--max-copies`는 시험 메일을 구별하지 못합니다. 받은메일함에서 시험하면 그사이 도착한 개인 메일까지 가져올 수 있습니다.
 
 1. `config.example.toml`을 비공개 파일 `config.trial.toml`로 복사하세요. `folders = ["PostNaruTrial"]`처럼 시험 폴더 하나만 지정하고 `smart_folders = false`로 설정하세요. 계정 정보는 `.env`에서 읽습니다.
-2. 아래 명령은 시험마다 별도의 Compose 프로젝트와 Gmail 라벨을 만듭니다. 마지막 정리까지 같은 터미널을 쓰세요. `check`가 통과하면 시험 폴더와 **새 메일부터**를 고르세요. 예상 통수가 **0통**인지 확인하고 **이 설정으로 시작**을 선택하세요. 이 단계에서는 시험 볼륨에 시작점만 저장합니다. 상시 연동은 켜지지 않습니다.
+2. 아직 이미지가 없다면 설치 폴더에서 `docker compose --profile live build bridge`를 실행하세요. 아래 명령은 매번 새 Compose 프로젝트에 시험용 설정을 저장합니다. 마지막 정리까지 같은 터미널을 쓰세요. `check`가 통과하면 시험 폴더와 **새 메일부터**를 고르세요. 예상 통수가 **0통**인지 확인하고 **이 설정으로 시작**을 선택하세요. 이 단계에서는 상시 연동이 켜지지 않습니다.
 
 ```sh
 trial_project="postnaru-trial-$(date +%Y%m%d%H%M%S)-$$"
@@ -29,7 +29,7 @@ trial check && trial activate --interactive && trial label "$trial_project"
 - 시험용 Gmail 라벨과 새로 만든 빈 네이버 폴더를 지우세요.
 - 시험 이력도 지우려면 같은 터미널에서 `docker compose -p "${trial_project:?}" --profile live down -v`를 실행하세요. 이 명령은 이번 시험 프로젝트의 볼륨을 삭제합니다.
 
-실제 받은메일함에서 `UIDVALIDITY=0`을 시험할 때는 [INBOX 전용 시험](../tests/inbox_canary.rs)을 사용하세요. `folders = ["INBOX"]`와 `smart_folders = false`를 지정하고, 시험 목록에 등록한 UID·원문 해시·서버 수신 시각이 모두 일치하는 메일만 허용하세요.
+개발자용 [INBOX 전용 시험](../tests/inbox_canary.rs)은 운영 이미지에 포함되지 않습니다. 별도 볼륨의 시작점과 시험 전용 라벨, `/run/canary/config.toml`과 `/run/canary/scope.json`이 필요합니다. 시험 목록에 등록한 UID·원문 해시·서버 수신 시각이 일치하는 메일만 허용합니다. 일반 설치에서는 위의 빈 폴더로 시험하세요.
 
 ## IMAP에서 확인할 한계
 

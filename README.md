@@ -48,6 +48,8 @@ git clone https://github.com/soulwawa/PostNaru.git &&
 
 ## 도움말
 
+네이버에 있는 메일이 Gmail에 오지 않았다면 [한 통씩 복구하는 방법](docs/operations.md#메일-한-통-복구)을 확인하세요.
+
 v0.1.0에서 새 메일이 오지 않나요? 연동 이력과 네이버 휴지통을 지우지 말고 [메일함을 먼저 점검하세요](docs/operations.md#네이버에서-최신-메일을-이동한-뒤-새-메일이-오지-않을-때).
 
 [설치 안내](docs/installation.md) · [메일함·라벨·휴지통 설정](docs/settings.md) · [자주 묻는 질문](docs/faq.md) · [운영과 백업](docs/operations.md) · [변경 내역](CHANGELOG.md)

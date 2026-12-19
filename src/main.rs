@@ -18,10 +18,26 @@ struct Cli {
     #[command(subcommand)]
     command: Command,
 }
+
+#[derive(clap::Args, Clone, Copy)]
+struct Output {
+    /// 터미널이 아닌 곳에서도 한국어로 안내합니다.
+    #[arg(long, conflicts_with = "json")]
+    human: bool,
+    /// 터미널에서도 자동화용 JSON을 출력합니다.
+    #[arg(long)]
+    json: bool,
+}
+impl Output {
+    fn human(self) -> bool {
+        self.human || (!self.json && std::io::stdout().is_terminal())
+    }
+}
+
 #[derive(Subcommand)]
 enum Command {
     /// Validate local configuration only; never connect or create state.
-    CheckConfig,
+    CheckConfig(Output),
     /// Preview unread and first-import counts per mailbox, without writing mail or state.
     Check,
     /// Confirm the first activation in a terminal. Does not copy mail.
@@ -59,8 +75,10 @@ enum Command {
     },
     /// 실행 중인 동기화의 진행 화면을 엽니다.
     Monitor,
+    /// 연동을 멈춘 뒤 도착을 확인하지 못했거나 형식 문제로 건너뛴 한 통을 복구합니다.
+    Recover,
     /// Read local counts, errors, process lock and last success.
-    Status,
+    Status(Output),
     /// Check recent success or active sync progress; --liveness checks only the process lock.
     Health {
         #[arg(long)]
@@ -89,10 +107,14 @@ async fn main() {
     let human_logs =
         matches!(cli.command, Command::Run { human } if human || std::io::stdout().is_terminal());
     let monitor = matches!(cli.command, Command::Monitor);
-    let setup_terminal = matches!(
-        cli.command,
-        Command::Activate { .. } | Command::Check | Command::CheckConfig
-    ) && std::io::stdout().is_terminal();
+    let diagnostic = match &cli.command {
+        Command::Recover => Some("메일을 복구할 수 없습니다"),
+        Command::CheckConfig(out) if out.human() => Some("설정을 확인해 주세요"),
+        Command::Status(out) if out.human() => Some("연동 상태를 확인할 수 없습니다"),
+        _ => None,
+    };
+    let setup_terminal = matches!(cli.command, Command::Activate { .. } | Command::Check)
+        && std::io::stdout().is_terminal();
     if let Err(error) = execute(cli, human_logs).await {
         if monitor {
             eprintln!("{}", error.progress_message());
@@ -108,7 +130,13 @@ async fn main() {
         ) {
             eprintln!("첫 연동은 터미널에서 ./scripts/start.sh 를 실행해 선택하고 시작하세요.");
         }
-        if setup_terminal {
+        if let Some(title) = diagnostic {
+            eprintln!(
+                "{title}\n  {}\n  진단 코드 · {}",
+                error.progress_message(),
+                error.0
+            );
+        } else if setup_terminal {
             if !matches!(
                 error.0,
                 "onboarding-terminal-required" | "onboarding-confirmation-required"
@@ -138,6 +166,22 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
     }
     let mut config = Config::load(&cli.config)?;
     match cli.command {
+        Command::Recover => {
+            if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+                return Err(Error("recovery-terminal-required"));
+            }
+            let _lock = state::lock(&config.state_dir)?;
+            let state = State::open(&config.state_dir, &config, false)?;
+            let mut source = Naver::new(&config)?;
+            postnaru::recovery::choose(
+                &state,
+                &config,
+                &mut source,
+                &mut std::io::stdin().lock(),
+                &mut std::io::stdout(),
+            )
+            .await
+        }
         Command::Monitor => {
             let can_stop =
                 std::env::var("POSTNARU_MONITOR_CONTROL").as_deref() == Ok("docker-stop");
@@ -149,12 +193,16 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
             }
             Ok(())
         }
-        Command::CheckConfig => {
+        Command::CheckConfig(out) => {
             if config.uses_env_credentials() {
                 Naver::new(&config)?;
                 Backend::new(&config)?;
             }
-            println!("{{\"config\":\"valid\"}}");
+            if out.human() {
+                println!("설정 형식을 확인했습니다. 메일 서버 로그인은 check로 확인하세요.");
+            } else {
+                println!("{{\"config\":\"valid\"}}");
+            }
             Ok(())
         }
         Command::Check => {
@@ -195,7 +243,7 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
             }
             Ok(())
         }
-        Command::Status | Command::Health { .. } => {
+        Command::Status(_) | Command::Health { .. } => {
             let state = State::open(&config.state_dir, &config, true)?;
             let running = state::is_running(&config.state_dir)?;
             if let Command::Health { liveness } = cli.command {
@@ -215,6 +263,52 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                     {
                         return Err(Error("unhealthy"));
                     }
+                }
+            } else if matches!(cli.command, Command::Status(out) if out.human()) {
+                let status = state.status(running)?;
+                let folders = match state.confirmed_folders()? {
+                    Some(selected) => selected,
+                    None => engine::known_folders(&state, &config)?,
+                };
+                let (counts, reasons) = state.queue_progress_with_reasons(&folders)?;
+                let phase = if status.onboarding_required {
+                    "설정 대기"
+                } else if running {
+                    "실행 중"
+                } else {
+                    "중지됨"
+                };
+                let summary = state::QueueProgress {
+                    naver: counts.naver.outside_exclusions(&reasons),
+                    ..counts
+                };
+                println!(
+                    "PostNaru  ·  {phase}  ·  {}\n\n  {summary:#}",
+                    counts.total_label()
+                );
+                if status.blocked_folders > 0 {
+                    println!(
+                        "  연동이 멈춘 메일함 {}개 · 진행 화면에서 이유를 확인하세요.",
+                        status.blocked_folders
+                    );
+                }
+                for (reason, n) in counts.exclusion_reasons(&reasons) {
+                    println!("  {n}통 · {reason}");
+                }
+                if let Some(code) = status.last_error.as_deref().filter(|code| !code.is_empty()) {
+                    println!(
+                        "\n{}",
+                        Error::explain(code).unwrap_or(
+                            "마지막 동기화를 마치지 못했습니다. 진행 화면을 확인하세요."
+                        )
+                    );
+                }
+                if config.gmail_transport == postnaru::config::GmailTransport::Imap
+                    && counts.unconfirmed + counts.recoverable_files > 0
+                {
+                    println!(
+                        "\n한 통씩 복구하려면 연동을 멈춘 뒤 다음 명령을 실행하세요.\n  docker compose run --rm bridge recover"
+                    );
                 }
             } else {
                 println!(
@@ -369,6 +463,7 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                 return Err(Error("backup-output-exists"));
             }
             state::prepare_dir(&output)?;
+            private_write_new(&output.join("instance.lock"), &[])?;
             private_write_new(&output.join("postnaru.db"), &[])?;
             state.db.backup(
                 rusqlite::MAIN_DB,
@@ -555,6 +650,9 @@ async fn execute(cli: Cli, human_logs: bool) -> Result<()> {
                 loop {
                     if let Some(feed) = &feed {
                         feed.accept_actions(&state, &selected, &mut frame, &mut review_requested)?;
+                        if frame.take_retry() {
+                            break;
+                        }
                         if std::mem::take(&mut review_requested) {
                             let review = postnaru::trash::recheck_moves(
                                 &state,

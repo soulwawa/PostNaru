@@ -10,6 +10,7 @@ mod menu;
 pub mod oauth;
 pub mod onboarding;
 pub mod progress;
+pub mod recovery;
 mod skipped;
 pub mod source;
 pub mod state;

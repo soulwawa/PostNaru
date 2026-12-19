@@ -287,3 +287,57 @@ fn imap_setup_uses_both_env_accounts_and_passwords_without_contacting_mailboxes(
         }
     }
 }
+
+#[test]
+fn diagnostics_offer_human_messages_without_breaking_automation_or_showing_secrets() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut config: postnaru::config::Config =
+        toml::from_str(include_str!("../config.example.toml")).unwrap();
+    config.state_dir = dir.path().join("empty");
+    let path = dir.path().join("config.toml");
+    std::fs::write(&path, toml::to_string(&config).unwrap()).unwrap();
+    let run = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_postnaru"))
+            .arg("--config")
+            .arg(&path)
+            .args(args)
+            .env_clear()
+            .env("NAVER_EMAIL", "source@naver.com")
+            .env("GMAIL_EMAIL", "dest@gmail.com")
+            .env("NAVER_APP_PASSWORD", "private-example")
+            .env("GMAIL_APP_PASSWORD", "invalid-example")
+            .output()
+            .unwrap()
+    };
+    for (cmd, code, hint) in [
+        (
+            "check-config",
+            "gmail-app-password-invalid",
+            "Google 앱 비밀번호",
+        ),
+        ("status", "state-missing-restore-required", "백업"),
+    ] {
+        let human = run(&[cmd, "--human"]);
+        let msg = String::from_utf8(human.stderr).unwrap();
+        assert!(
+            !human.status.success() && msg.contains(code) && msg.contains(hint),
+            "{msg}"
+        );
+        assert!(!msg.contains("example") && !msg.contains("dest@gmail"));
+        let json = run(&[cmd, "--json"]);
+        assert!(!json.status.success());
+        assert_eq!(
+            serde_json::from_slice::<serde_json::Value>(&json.stderr).unwrap(),
+            serde_json::json!({"error":code})
+        );
+        assert_eq!(run(&[cmd]).stderr, json.stderr);
+    }
+    let recovery = run(&["recover"]);
+    assert!(!recovery.status.success());
+    assert!(
+        String::from_utf8(recovery.stderr)
+            .unwrap()
+            .contains("recovery-terminal-required")
+    );
+    assert!(!config.state_dir.exists());
+}

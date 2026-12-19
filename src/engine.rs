@@ -21,6 +21,8 @@ pub struct Report {
     pub recovered: usize,
     pub read_events: usize,
     #[serde(skip_serializing_if = "is_zero")]
+    pub confirmed_reads: usize,
+    #[serde(skip_serializing_if = "is_zero")]
     pub moved_to_trash: usize,
     #[serde(skip_serializing_if = "is_zero")]
     pub confirmed_trash_moves: usize,
@@ -46,6 +48,7 @@ impl Report {
             ("기존 Gmail 메일과 연결", self.linked),
             ("이전에 보낸 메일의 Gmail 도착 확인", self.recovered),
             ("네이버에 읽음 반영", self.read_events),
+            ("네이버에서 이미 읽은 메일 확인", self.confirmed_reads),
             ("네이버 휴지통으로 이동", self.moved_to_trash),
             (
                 "네이버 휴지통에서 이동 확인 완료",
@@ -147,7 +150,7 @@ pub async fn selected_folders<S: Source>(source: &mut S, config: &Config) -> Res
 }
 
 /// Configured folders plus smart mailboxes already tracked on older installations.
-pub(crate) fn known_folders(state: &State, config: &Config) -> Result<Vec<String>> {
+pub fn known_folders(state: &State, config: &Config) -> Result<Vec<String>> {
     let mut names = config.folders.clone();
     if config.smart_folders {
         for name in SMART_FOLDERS.map(mailbox_name) {
@@ -686,6 +689,7 @@ pub async fn cycle_with_updates<S: Source, D: Destination>(
     };
     cycle.discover(state, source, auto).await?;
     cycle.deliver(state, source, dest, copy_label).await?;
+    cycle.confirm_reads(state, source).await?;
     let gmail_reads = cycle.observe_gmail(state, source, dest).await?;
     cycle
         .apply_naver_events(state, source, dest, &gmail_reads)
@@ -933,7 +937,12 @@ impl<F: FnMut(&State, CycleUpdate<'_>) -> Result<()>> Cycle<'_, F> {
                                 | "reserved-header-present"
                         ))
                 {
-                    let next = if stage == "retry_requested" {
+                    // A file request can refer to an excluded source that was
+                    // never sent. A missing or changed original cancels the
+                    // request. Never dispatch a new envelope for that UID.
+                    let next = if stage == "retry_requested"
+                        && state.get(&crate::recovery::file_key(&job))?.is_none()
+                    {
                         "in_flight"
                     } else {
                         "held"
@@ -954,6 +963,58 @@ impl<F: FnMut(&State, CycleUpdate<'_>) -> Result<()>> Cycle<'_, F> {
             }
         }
 
+        Ok(())
+    }
+
+    // STORE may have succeeded even if its reply was lost. Only observe, never
+    // repeat it: an unread message may have been deliberately marked unread.
+    async fn confirm_reads(&mut self, state: &State, source: &mut impl Source) -> Result<()> {
+        if self.report.account_error.is_some() {
+            return Ok(());
+        }
+        let mut jobs = state.jobs(
+            "id IN (SELECT copy_id FROM events WHERE stage='uncertain'
+                    AND action IN ('read','trash-read','trash-if-read'))
+             AND internal_date IS NOT NULL AND digest<>''
+             AND EXISTS(SELECT 1 FROM folders f WHERE f.name=copies.folder
+                        AND f.epoch=copies.epoch AND NOT f.blocked)",
+            i64::MAX,
+        )?;
+        jobs.retain(|j| self.checked_folders.contains(j.folder.as_str()));
+        // A permanently missing receipt must not starve later checks.
+        let rotate = jobs.len() > self.max_copies;
+        if rotate {
+            let last = state
+                .get("read-review-cursor")?
+                .and_then(|n| n.parse().ok())
+                .unwrap_or(0);
+            let start = jobs.partition_point(|j| j.id <= last);
+            jobs.rotate_left(start);
+        }
+        for job in jobs.into_iter().take(self.max_copies) {
+            (self.progress)(state, CycleUpdate::Working(Work::NaverRead))?;
+            if rotate {
+                state.set("read-review-cursor", &job.id.to_string())?;
+            }
+            match source.fetch(&job.folder, job.epoch, job.uid).await {
+                Ok(Some(m))
+                    if m.seen
+                        && Some(m.internal_date) == job.internal_date
+                        && hash(&m.raw) == job.digest =>
+                {
+                    state.confirm_read(&job)?;
+                    self.report.confirmed_reads += 1;
+                }
+                Ok(_) => (),
+                Err(e) if e.fatal() || e.blocks_account() => return Err(e),
+                Err(e) => {
+                    (self.progress)(
+                        state,
+                        CycleUpdate::Queue(self.names, Some(e.timeout_at("naver-fetch-timeout"))),
+                    )?;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1227,6 +1288,9 @@ impl<F: FnMut(&State, CycleUpdate<'_>) -> Result<()>> Cycle<'_, F> {
                             params![stage, e.0, event_id],
                         )?;
                         if trash_policy.is_some() {
+                            if dispatched && !moving && !historic {
+                                state.set(&format!("read-link:{}", job.operation), "1")?;
+                            }
                             state.stage(
                                 job.id,
                                 "held",
@@ -1363,15 +1427,25 @@ async fn copy<S: Source, D: Destination>(
     if job.stage == "label_pending" {
         let label = state.job_label(job.id)?.ok_or(Error("state-corrupt"))?;
         let id = job.gmail_id.as_deref().ok_or(Error("state-corrupt"))?;
-        dest.complete_copy_label(job, &label)
+        dest.complete_copy_label(&crate::recovery::destination_job(state, job)?, &label)
             .await
             .map_err(|e| e.timeout_at("gmail-label-timeout"))?;
         state.finish_copy(job, id)?;
         return Ok(CopyOutcome::Recovered);
     }
     // Ordinary arrivals after activation keep their own identity, even if an older delivery repeats.
-    let historical = config.gmail_transport == GmailTransport::Imap
-        && state.is_initial(job, folder.activated)?;
+    let file = if matches!(job.stage.as_str(), "retry_requested" | "in_flight") {
+        state.get(&crate::recovery::file_key(job))?
+    } else {
+        None
+    };
+    if file.is_some() && job.stage == "in_flight" {
+        // Only the operation marker of the envelope can confirm a previous save.
+        return Err(Error("copy-outcome-unknown"));
+    }
+    let historical = file.is_none()
+        && config.gmail_transport == GmailTransport::Imap
+        && (job.stage == "retry_requested" || state.is_initial(job, folder.activated)?);
     if job.stage == "in_flight" && config.gmail_transport != GmailTransport::Imap {
         return Err(Error("copy-outcome-unknown"));
     }
@@ -1428,18 +1502,45 @@ async fn copy<S: Source, D: Destination>(
         }
     } else if !job.digest.is_empty() {
         return Err(Error("source-content-changed"));
-    } else if mail.internal_date <= folder.activated {
-        return Err(Error("ambiguous-arrival"));
     }
-    let collisions: i64 = state.db.query_row(
-        "SELECT count(*) FROM copies WHERE digest=? AND internal_date=? AND id<>?",
-        params![digest, mail.internal_date, job.id],
-        |r| r.get(0),
-    )?;
-    if collisions > 0 {
-        return Err(Error("ambiguous-arrival"));
+    // Bind excluded receipts before offering a later manual preview. In
+    // particular an epoch-zero mailbox may reuse the UID while we are stopped.
+    let exclude = |code| -> Result<CopyOutcome> {
+        if matches!(job.stage.as_str(), "pending" | "prepared") {
+            state.db.execute(
+                "UPDATE copies SET digest=?,internal_date=?,initial_seen=?,stage='held',error=? WHERE id=?",
+                params![digest, mail.internal_date, mail.seen, code, job.id],
+            )?;
+        }
+        Err(Error(code))
+    };
+    if job.internal_date.is_none() && mail.internal_date <= folder.activated {
+        return exclude("ambiguous-arrival");
     }
-    let raw = marked(&mail.raw, &job.operation)?;
+    // Test uniqueness when binding a new source. A later excluded twin also
+    // stores its fingerprint, but cannot invalidate this receipt on retry.
+    if job.digest.is_empty()
+        && state.db.query_row(
+            "SELECT EXISTS(SELECT 1 FROM copies WHERE digest=? AND internal_date=? AND id<>?)",
+            params![digest, mail.internal_date, job.id],
+            |r| r.get::<_, bool>(0),
+        )?
+    {
+        return exclude("ambiguous-arrival");
+    }
+    let (raw, delivery_digest) = if let Some(expected) = &file {
+        let bytes = crate::recovery::envelope(&job.operation, &mail, config.max_message_bytes)?;
+        if hash(&bytes) != *expected {
+            return Err(Error("source-content-changed"));
+        }
+        (marked(&bytes, &job.operation)?, expected)
+    } else {
+        let raw = match marked(&mail.raw, &job.operation) {
+            Ok(raw) => raw,
+            Err(e) => return exclude(e.0),
+        };
+        (raw, &digest)
+    };
     if matches!(job.stage.as_str(), "pending" | "prepared") {
         state.db.execute(
             "UPDATE copies SET stage='prepared',digest=?,initial_seen=?,internal_date=? WHERE id=?",
@@ -1522,6 +1623,22 @@ async fn copy<S: Source, D: Destination>(
         .insert_with_intent(&delivery, label.as_deref(), before_write)
         .await
     {
+        Err(e @ Error("gmail-append-not-sent" | "gmail-append-rejected")) => {
+            // Restore permission to send only when this specific APPEND did not
+            // store a message. All other failures retain the durable intent.
+            let stage = if job.stage == "retry_requested" {
+                "retry_requested"
+            } else {
+                "prepared"
+            };
+            if state.db.execute(
+                "UPDATE copies SET stage=?,error=? WHERE id=? AND stage='in_flight' AND gmail_id IS NULL",
+                params![stage, e.0, job.id],
+            )? != 1 {
+                return Err(Error("state-corrupt"));
+            }
+            return Err(e);
+        }
         Err(
             e @ Error(
                 "copy-content-unverified"
@@ -1529,7 +1646,8 @@ async fn copy<S: Source, D: Destination>(
                 | "incomplete-destination-body"
                 | "gmail-appended-lookup-timeout",
             ),
-        ) if !historical
+        ) if file.is_none()
+            && !historical
             && config.gmail_transport == GmailTransport::Imap
             && crate::gmail_sent::from_account(&mail.raw, &config.gmail_account) =>
         {
@@ -1548,7 +1666,7 @@ async fn copy<S: Source, D: Destination>(
         || !message
             .raw
             .as_ref()
-            .is_some_and(|raw| owned(raw, &job.operation, &digest))
+            .is_some_and(|raw| owned(raw, &job.operation, delivery_digest))
     {
         return Err(Error("copy-content-unverified"));
     }
@@ -1563,9 +1681,10 @@ enum Recovery {
 }
 
 async fn recover<D: Destination>(state: &State, dest: &mut D, job: &Job) -> Result<Recovery> {
+    let target = crate::recovery::destination_job(state, job)?;
     let label = state.job_label(job.id)?;
     let messages = dest
-        .reconcile(job, label.as_deref())
+        .reconcile(&target, label.as_deref())
         .await
         .map_err(|e| e.timeout_at("gmail-recovery-timeout"))?;
     if messages.is_empty() {
@@ -1578,7 +1697,7 @@ async fn recover<D: Destination>(state: &State, dest: &mut D, job: &Job) -> Resu
     if !message
         .raw
         .as_ref()
-        .is_some_and(|raw| owned(raw, &job.operation, &job.digest))
+        .is_some_and(|raw| owned(raw, &job.operation, &target.digest))
     {
         return Err(Error("copy-content-unverified"));
     }
